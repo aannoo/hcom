@@ -95,6 +95,54 @@ const fn p(
 const DL: &[&str] = &["Darwin", "Linux"];
 const DLW: &[&str] = &["Darwin", "Linux", "Windows"];
 
+/// Drives Ghostty's macOS scripting API. See the file for the commands it takes.
+const GHOSTTY_SCRIPT: &str = include_str!("ghostty_terminal.js");
+const GHOSTTY_CLOSE: ArgvTemplate = &[
+    "osascript",
+    "-l",
+    "JavaScript",
+    "-e",
+    GHOSTTY_SCRIPT,
+    "close",
+    "{pane_id}",
+];
+
+const fn ghostty_macos(open: ArgvTemplate) -> TerminalPreset {
+    p(
+        None,
+        Some("Ghostty"),
+        argv(open),
+        argv(GHOSTTY_CLOSE),
+        None,
+        &["Darwin"],
+    )
+}
+
+/// `ghostty` picks the placement. GTK Ghostty has no targeted split or close,
+/// and none of its launch commands return a pane ID, so Linux is open-only.
+const GHOSTTY: TerminalPreset = if cfg!(target_os = "macos") {
+    ghostty_macos(&[
+        "osascript",
+        "-l",
+        "JavaScript",
+        "-e",
+        GHOSTTY_SCRIPT,
+        "open",
+        "auto",
+        "{script}",
+        "{cwd}",
+    ])
+} else {
+    p(
+        Some("ghostty"),
+        None,
+        argv(&["ghostty", "-e", "bash", "{script}"]),
+        NONE_ARGV,
+        None,
+        &["Linux"],
+    )
+};
+
 /// kitty-window starts a fresh kitty instance per agent. It gets its own
 /// remote-control socket so `hcom kill` can close the window without the user
 /// configuring `listen_on`, and on macOS it quits with its last window instead
@@ -137,24 +185,48 @@ pub static TERMINAL_PRESETS: LazyLock<Vec<(&'static str, TerminalPreset)>> = Laz
                 &["Darwin"],
             ),
         ),
+        ("ghostty", GHOSTTY),
         (
-            "ghostty",
-            p(
-                None,
-                None,
-                argv(&[
-                    "open",
-                    "-na",
-                    "Ghostty.app",
-                    "--args",
-                    "-e",
-                    "bash",
-                    "{script}",
-                ]),
-                NONE_ARGV,
-                None,
-                &["Darwin"],
-            ),
+            "ghostty-split",
+            ghostty_macos(&[
+                "osascript",
+                "-l",
+                "JavaScript",
+                "-e",
+                GHOSTTY_SCRIPT,
+                "open",
+                "split",
+                "{script}",
+                "{cwd}",
+            ]),
+        ),
+        (
+            "ghostty-tab",
+            ghostty_macos(&[
+                "osascript",
+                "-l",
+                "JavaScript",
+                "-e",
+                GHOSTTY_SCRIPT,
+                "open",
+                "tab",
+                "{script}",
+                "{cwd}",
+            ]),
+        ),
+        (
+            "ghostty-window",
+            ghostty_macos(&[
+                "osascript",
+                "-l",
+                "JavaScript",
+                "-e",
+                GHOSTTY_SCRIPT,
+                "open",
+                "window",
+                "{script}",
+                "{cwd}",
+            ]),
         ),
         (
             "cmux",
@@ -649,7 +721,7 @@ mod tests {
 
     #[test]
     fn test_terminal_presets_count() {
-        assert_eq!(TERMINAL_PRESETS.len(), 29);
+        assert_eq!(TERMINAL_PRESETS.len(), 32);
     }
 
     #[test]

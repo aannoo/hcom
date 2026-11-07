@@ -1563,11 +1563,11 @@ pub fn terminal_help_text(show_current: bool) -> String {
     // Managed parents and their variants. A preset is "managed" when it
     // defines `close` — hcom can shut its agent window down on kill. The
     // built-in list is hand-curated here for ordering and human-readable
-    // descriptions, but `is_managed_preset` below is the source of truth for
-    // section bucketing so a new managed preset never gets mis-listed under
-    // "Other (opens window only)".
+    // descriptions; merged close commands determine section membership so
+    // user overrides are reflected too.
     const MANAGED_PARENTS: &[(&str, &str)] = &[
         ("kitty", "auto split/tab/window"),
+        ("ghostty", "auto split/tab"),
         ("wezterm", "auto tab/split/window"),
         ("tmux", "detached sessions"),
         ("cmux", "workspaces"),
@@ -1577,6 +1577,10 @@ pub fn terminal_help_text(show_current: bool) -> String {
     ];
     const MANAGED_VARIANTS: &[(&str, &[&str])] = &[
         ("kitty", &["kitty-window", "kitty-tab", "kitty-split"]),
+        (
+            "ghostty",
+            &["ghostty-window", "ghostty-tab", "ghostty-split"],
+        ),
         (
             "wezterm",
             &["wezterm-window", "wezterm-tab", "wezterm-split"],
@@ -1595,41 +1599,6 @@ pub fn terminal_help_text(show_current: bool) -> String {
             }
         }
         s
-    };
-
-    // Check binary availability
-    let is_available = |preset_name: &str| -> bool {
-        let preset = TERMINAL_PRESETS.iter().find(|(n, _)| *n == preset_name);
-        let Some((_name, p)) = preset else {
-            return false;
-        };
-        if p.binary
-            .is_some_and(|bin| crate::terminal::which_bin(bin).is_some())
-        {
-            return true;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let app = p.app_name.unwrap_or(_name);
-            // Handle preset names that already end in .app
-            let bundle = if app.ends_with(".app") {
-                app.to_string()
-            } else {
-                format!("{app}.app")
-            };
-            for dir in [
-                "/Applications",
-                "/Applications/Utilities",
-                "/System/Applications",
-                "/System/Applications/Utilities",
-            ] {
-                let path = format!("{dir}/{bundle}");
-                if std::path::Path::new(&path).exists() {
-                    return true;
-                }
-            }
-        }
-        false
     };
 
     let mut lines = Vec::new();
@@ -1668,39 +1637,69 @@ pub fn terminal_help_text(show_current: bool) -> String {
             .iter()
             .find(|(n, _)| n == parent)
             .is_some_and(|(_n, p)| p.platforms.is_empty() || p.platforms.contains(&platform));
-        if !on_platform {
+        if !on_platform
+            || !crate::config::get_merged_preset(parent).is_some_and(|p| p.has_close(cfg!(windows)))
+        {
             continue;
         }
-        let mark = if is_available(parent) { "[+]" } else { "[-]" };
+        let mark = if crate::terminal::is_preset_available(parent) {
+            "[+]"
+        } else {
+            "[-]"
+        };
         lines.push(format!("  {mark} {:<14} {desc}", parent));
+    }
+    // Include managed built-ins supplied by configuration or added outside the
+    // curated parent/variant groups.
+    for (name, preset) in TERMINAL_PRESETS.iter() {
+        if all_managed.contains(name)
+            || (!preset.platforms.is_empty() && !preset.platforms.contains(&platform))
+            || !crate::config::get_merged_preset(name).is_some_and(|p| p.has_close(cfg!(windows)))
+        {
+            continue;
+        }
+        let mark = if crate::terminal::is_preset_available(name) {
+            "[+]"
+        } else {
+            "[-]"
+        };
+        lines.push(format!("  {mark} {name}"));
     }
     lines.push(String::new());
     lines.push("  Variants:".to_string());
     for (parent, variants) in MANAGED_VARIANTS {
-        let on_platform = TERMINAL_PRESETS
+        let available: Vec<&str> = variants
             .iter()
-            .find(|(n, _)| n == parent)
-            .is_some_and(|(_n, p)| p.platforms.is_empty() || p.platforms.contains(&platform));
-        if !on_platform {
-            continue;
+            .copied()
+            .filter(|variant| {
+                TERMINAL_PRESETS
+                    .iter()
+                    .find(|(n, _)| n == variant)
+                    .is_some_and(|(_n, p)| {
+                        p.platforms.is_empty() || p.platforms.contains(&platform)
+                    })
+            })
+            .collect();
+        if !available.is_empty() {
+            lines.push(format!("    {parent}: {}", available.join(", ")));
         }
-        lines.push(format!("    {parent}: {}", variants.join(", ")));
     }
 
-    // Other (open-only, platform-filtered). Bucket by `close` presence rather
-    // than the hand-curated MANAGED_PARENTS list, so any built-in preset that
-    // grows a close command later doesn't silently land in the wrong section.
+    // Bucket by the merged configuration so user overrides are reflected.
     lines.push(String::new());
     lines.push("Other (opens window only):".to_string());
     for (name, preset) in TERMINAL_PRESETS.iter() {
-        let has_close = preset.close.default.is_some() || preset.close.windows.is_some();
-        if all_managed.contains(name) || has_close {
+        if crate::config::get_merged_preset(name).is_some_and(|p| p.has_close(cfg!(windows))) {
             continue;
         }
         if !preset.platforms.is_empty() && !preset.platforms.contains(&platform) {
             continue;
         }
-        let mark = if is_available(name) { "[+]" } else { "[-]" };
+        let mark = if crate::terminal::is_preset_available(name) {
+            "[+]"
+        } else {
+            "[-]"
+        };
         lines.push(format!("  {mark} {name}"));
     }
 
@@ -2449,6 +2448,29 @@ mod tests {
 
         assert!(managed.contains("cmux"));
         assert!(!other.contains("cmux"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    #[cfg(target_os = "macos")]
+    fn test_terminal_help_text_lists_preset_with_close_override_as_managed() {
+        let (_dir, hcom_dir, _project_dir, _guard) =
+            crate::hooks::test_helpers::isolated_test_env();
+        std::fs::write(
+            hcom_dir.join("config.toml"),
+            "[terminal.presets.alacritty]\nclose = ['osascript', 'close.scpt', '{id}']\n",
+        )
+        .unwrap();
+        let help = terminal_help_text(false);
+        let (managed, other) = help.split_once("Other (opens window only):").unwrap();
+        assert!(managed.lines().any(|line| line.ends_with(" alacritty")));
+        assert!(!other.lines().any(|line| line.ends_with(" alacritty")));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_terminal_help_text_hides_macos_only_ghostty_variants() {
+        assert!(!terminal_help_text(false).contains("ghostty-tab"));
     }
 
     #[test]

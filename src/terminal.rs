@@ -75,6 +75,12 @@ fn format_close_command(argv: &[String]) -> String {
 
 /// `format_close_command`, with the env vars the command needs set first, in
 /// the shell syntax the retry hint is printed for.
+/// The command to offer after a failed close. A preset with an inline script
+/// has none: it would print the whole script at the user or agent.
+fn close_retry_command(env: &[(&str, &str)], argv: &[String]) -> Option<String> {
+    (!argv.iter().any(|arg| arg.contains('\n'))).then(|| format_command_with_env(env, argv))
+}
+
 fn format_command_with_env(env: &[(&str, &str)], argv: &[String]) -> String {
     let command = format_close_command(argv);
     if env.is_empty() {
@@ -506,16 +512,14 @@ fn normalize_terminal_mode_for_launch(
     if opens_new_window {
         if terminal_mode == "default"
             && let Some(detected) = detect_terminal_from_env()
-            // Ptyxis is commonly installed as a Flatpak. Such shells export
-            // PTYXIS_VERSION even when no host-side `ptyxis` launcher exists,
-            // so environment detection alone is not enough to launch a new
-            // window. Keep `default` in that case and use the normal Linux
-            // fallback selection below. A configured `ptyxis.binary` override
-            // (for example, a wrapper around `flatpak run`) is honored.
-            && (detected != "ptyxis"
-                || crate::config::get_merged_preset("ptyxis")
-                    .and_then(|preset| preset.binary)
-                    .is_some_and(|binary| which_bin(&binary).is_some()))
+            // These terminals' env vars can outlive a usable launcher: Ptyxis
+            // is commonly a Flatpak with no host-side `ptyxis`, and Ghostty's
+            // SSH integration carries TERM_PROGRAM to remote hosts. Keep
+            // `default` in that case and use the normal fallback selection
+            // below. A configured `binary` override (for example, a wrapper
+            // around `flatpak run`) is honored.
+            && (!matches!(detected.as_str(), "ptyxis" | "ghostty")
+                || is_preset_available(&detected))
         {
             terminal_mode = detected;
         }
@@ -1192,6 +1196,27 @@ fn pick_wezterm_split(json: &str, launcher_pane: &str) -> Option<(String, &'stat
     Some((pane_id(target)?, if wide { "--right" } else { "--bottom" }))
 }
 
+/// Whether a preset's launcher exists here, honoring `binary` and `app_name`
+/// overrides. A preset with neither has nothing to check, so it counts as
+/// available unless it's a built-in macOS app.
+pub fn is_preset_available(name: &str) -> bool {
+    let Some(preset) = crate::config::get_merged_preset(name) else {
+        return false;
+    };
+    let macos = platform::platform_name() == "Darwin";
+    let app_name = preset.app_name.as_deref();
+    match preset.binary.as_deref() {
+        Some(binary) => {
+            which_bin(binary).is_some()
+                || (macos && resolve_binary_path(binary, app_name, name).is_some())
+        }
+        None if macos && crate::shared::terminal_presets::get_terminal_preset(name).is_some() => {
+            find_macos_app(app_name.unwrap_or(name)).is_some()
+        }
+        None => true,
+    }
+}
+
 /// Get terminal presets for current platform with availability status.
 pub fn get_available_presets() -> Vec<(String, bool)> {
     let mut result = vec![("default".to_string(), true)];
@@ -1203,21 +1228,7 @@ pub fn get_available_presets() -> Vec<(String, bool)> {
             continue;
         }
 
-        let available = if let Some(binary) = preset.binary {
-            let in_path = which_bin(binary).is_some();
-            if !in_path && system == "Darwin" {
-                resolve_binary_path(binary, preset.app_name, name).is_some()
-            } else {
-                in_path
-            }
-        } else if system == "Darwin" {
-            let app_name = preset.app_name.unwrap_or(name);
-            find_macos_app(app_name).is_some()
-        } else {
-            true
-        };
-
-        result.push((name.to_string(), available));
+        result.push((name.to_string(), is_preset_available(name)));
         seen.insert(name.to_string());
     }
 
@@ -1226,16 +1237,10 @@ pub fn get_available_presets() -> Vec<(String, bool)> {
     if let Some(presets_val) = crate::config::load_toml_presets(&toml_path)
         && let Some(table) = presets_val.as_table()
     {
-        for (name, preset_val) in table {
-            if seen.contains(name) {
-                continue;
+        for name in table.keys() {
+            if !seen.contains(name) {
+                result.push((name.clone(), is_preset_available(name)));
             }
-            let available = preset_val
-                .get("binary")
-                .and_then(|v| v.as_str())
-                .map(|b| which_bin(b).is_some())
-                .unwrap_or(true);
-            result.push((name.clone(), available));
         }
     }
 
@@ -2009,16 +2014,22 @@ fn get_windows_terminal_argv() -> Vec<String> {
 ///
 /// Returns (success, stdout_first_line) — stdout captured for {id} in close commands.
 fn is_external_terminal_launcher(argv: &[String]) -> bool {
-    let Some(cmd) = argv.first().map(|s| s.as_str()) else {
+    let Some(cmd) = argv
+        .first()
+        .and_then(|bin| Path::new(bin).file_stem())
+        .and_then(|stem| stem.to_str())
+    else {
         return false;
     };
 
     matches!(
         cmd,
         "open"
+            | "osascript"
             | "tmux"
             | "kitty"
             | "kitten"
+            | "ghostty"
             | "wezterm"
             | "alacritty"
             | "cmux"
@@ -2033,7 +2044,6 @@ fn is_external_terminal_launcher(argv: &[String]) -> bool {
             | "zellij"
             | "wsh"
             | "wt"
-            | "wt.exe"
             | "mintty"
             | "herdr"
     )
@@ -2100,6 +2110,23 @@ pub fn is_zellij_merged(preset: &crate::config::MergedPreset) -> bool {
         || preset.open_windows.as_deref().is_some_and(is_zellij_argv0)
         || preset.close.as_deref().is_some_and(is_zellij_argv0)
         || preset.close_windows.as_deref().is_some_and(is_zellij_argv0)
+}
+
+/// Set when a launcher fell back to a window hcom can't track, so the launch
+/// summary doesn't call a managed preset's window closable.
+static OPENED_UNMANAGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Reports and clears whether a launch fell back since the last call.
+pub fn take_opened_unmanaged() -> bool {
+    OPENED_UNMANAGED.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Launcher stderr is normally noise. Our own scripts use this prefix to report
+/// a fallback from a launch that otherwise succeeded.
+fn launcher_warnings(stderr: &str) -> impl Iterator<Item = &str> {
+    stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("hcom: "))
 }
 
 fn validate_terminal_launch_output(
@@ -2206,6 +2233,11 @@ fn spawn_terminal_process(argv: &[String], inside_ai_tool: bool) -> Result<(bool
 
     validate_terminal_launch_output(argv, &output, inside_ai_tool)?;
 
+    for warning in launcher_warnings(&String::from_utf8_lossy(&output.stderr)) {
+        eprintln!("Warning: {warning}");
+        OPENED_UNMANAGED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     let captured = String::from_utf8_lossy(&output.stdout)
         .lines()
         .next()
@@ -2228,7 +2260,9 @@ fn opens_own_window(argv: &[String]) -> bool {
         .unwrap_or("");
     match stem {
         "wezterm" => argv.get(1).map(String::as_str) != Some("cli"),
-        "kitten" | "tmux" | "zellij" | "cmux" | "herdr" | "wsh" | "open" | "ttab" => false,
+        "kitten" | "tmux" | "zellij" | "cmux" | "herdr" | "wsh" | "open" | "ttab" | "osascript" => {
+            false
+        }
         // Terminal emulators and unknown custom commands may block.
         _ => true,
     }
@@ -2968,10 +3002,10 @@ pub fn close_terminal_pane(pid: u32, info: &TerminalInfo) -> PaneCloseResult {
     } else {
         Vec::new()
     };
-    let retry_command = format_command_with_env(&close_env, &argv);
+    let retry_command = close_retry_command(&close_env, &argv);
     let failed = || PaneCloseResult {
         closed: false,
-        retry_command: Some(retry_command.clone()),
+        retry_command: retry_command.clone(),
     };
 
     // Run the close command directly (no shell) so it works on Windows too.
@@ -3023,7 +3057,7 @@ pub fn close_terminal_pane(pid: u32, info: &TerminalInfo) -> PaneCloseResult {
             && zellij_terminal_pane_exists(zellij_session_name, effective_pane_id) == Some(false);
         return PaneCloseResult {
             closed,
-            retry_command: (!closed).then_some(retry_command),
+            retry_command: retry_command.filter(|_| !closed),
         };
     }
 
@@ -3142,6 +3176,14 @@ pub fn resolve_terminal_info(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        // A slow launcher can report its ID after the child has finished waiting
+        // and bound, which leaves it only in the file it was written to.
+        if info.pane_id.is_empty() && info.terminal_id.is_empty() && !info.process_id.is_empty() {
+            let id_file = paths::hcom_path(&[".tmp", "terminal_ids", &info.process_id]);
+            if let Ok(terminal_id) = fs::read_to_string(id_file) {
+                info.terminal_id = terminal_id.trim().to_string();
+            }
+        }
         if is_zellij_preset(&info.preset_name)
             && let Some(pane_id) = zellij_pane_id_from_terminal_id(&info.terminal_id)
         {
@@ -3334,6 +3376,28 @@ mod tests {
         assert_eq!(info.pane_id, "pane-1");
         assert_eq!(info.process_id, "proc-1");
         assert_eq!(info.terminal_id, "term-1");
+    }
+
+    #[test]
+    #[serial]
+    fn test_resolve_terminal_info_recovers_id_written_after_binding() {
+        let (_dir, hcom_dir, _project_dir, _guard) =
+            crate::hooks::test_helpers::isolated_test_env();
+        let ids_dir = hcom_dir.join(".tmp").join("terminal_ids");
+        std::fs::create_dir_all(&ids_dir).unwrap();
+        std::fs::write(ids_dir.join("proc-1"), "late-id\n").unwrap();
+
+        let late = resolve_terminal_info(Some("ghostty"), Some(r#"{"process_id":"proc-1"}"#));
+        assert_eq!(late.terminal_id, "late-id");
+
+        let bound = resolve_terminal_info(
+            Some("ghostty"),
+            Some(r#"{"process_id":"proc-1","pane_id":"bound-id"}"#),
+        );
+        assert_eq!(bound.terminal_id, "");
+
+        let unknown = resolve_terminal_info(Some("ghostty"), Some(r#"{"process_id":"proc-2"}"#));
+        assert_eq!(unknown.terminal_id, "");
     }
 
     #[test]
@@ -3740,6 +3804,127 @@ mod tests {
 
     #[test]
     #[serial]
+    fn test_auto_detected_ghostty_keeps_default_without_usable_launcher() {
+        let _env = EnvVarGuard::remove(TERMINAL_CONTEXT_VARS);
+        let _detect = EnvVarGuard::remove(DETECT_ONLY_VARS);
+        let (_dir, hcom_dir, _project_dir, _guard) =
+            crate::hooks::test_helpers::isolated_test_env();
+        std::fs::write(
+            hcom_dir.join("config.toml"),
+            "[terminal.presets.ghostty]\nbinary = '/nonexistent/ghostty'\n",
+        )
+        .unwrap();
+        unsafe {
+            std::env::set_var("GHOSTTY_RESOURCES_DIR", "/usr/share/ghostty");
+        }
+
+        let (mode, _) = normalize_terminal_mode_for_launch("default".to_string(), true, false);
+
+        assert_eq!(mode, "default");
+    }
+
+    #[test]
+    #[serial]
+    fn test_preset_availability_honors_binary_override() {
+        let (_dir, hcom_dir, _project_dir, _guard) =
+            crate::hooks::test_helpers::isolated_test_env();
+        std::fs::write(
+            hcom_dir.join("config.toml"),
+            "[terminal.presets.kitty-tab]\nbinary = '/nonexistent/kitten'\n\
+             [terminal.presets.xterm]\nbinary = 'sh'\n",
+        )
+        .unwrap();
+
+        assert!(!is_preset_available("kitty-tab"));
+        assert!(is_preset_available("xterm"));
+        assert!(!is_preset_available("no-such-preset"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    #[serial]
+    fn test_launcher_warning_marks_launch_unmanaged_once() {
+        take_opened_unmanaged();
+        let quiet = ["sh", "-c", "echo noise >&2"].map(String::from);
+        spawn_terminal_process(&quiet, false).unwrap();
+        assert!(!take_opened_unmanaged());
+
+        let warned = ["sh", "-c", "echo 'hcom: fell back' >&2"].map(String::from);
+        spawn_terminal_process(&warned, false).unwrap();
+        assert!(take_opened_unmanaged());
+        assert!(!take_opened_unmanaged());
+    }
+
+    #[test]
+    fn test_launcher_warnings_keep_only_prefixed_lines() {
+        let stderr = "noise\nhcom: first\n  hcom: indented\nhcom: second\n";
+        assert_eq!(
+            launcher_warnings(stderr).collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn ghostty_script_argv(preset: &str) -> (Vec<&'static str>, Vec<&'static str>) {
+        let preset = crate::shared::terminal_presets::get_terminal_preset(preset).unwrap();
+        (
+            preset.open.select(false).unwrap().to_vec(),
+            preset.close.select(false).unwrap().to_vec(),
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_ghostty_presets_pick_their_mode_and_close_by_pane_id() {
+        for (preset, mode) in [
+            ("ghostty", "auto"),
+            ("ghostty-split", "split"),
+            ("ghostty-tab", "tab"),
+            ("ghostty-window", "window"),
+        ] {
+            let (open, close) = ghostty_script_argv(preset);
+            assert_eq!(open[5..], ["open", mode, "{script}", "{cwd}"], "{preset}");
+            assert_eq!(close[5..], ["close", "{pane_id}"], "{preset}");
+        }
+    }
+
+    /// Every argv element goes through placeholder substitution, including the
+    /// inline script, so a literal placeholder there would corrupt the code.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_ghostty_script_contains_no_placeholders() {
+        let (open, _) = ghostty_script_argv("ghostty");
+        for placeholder in [
+            "{script}",
+            "{cwd}",
+            "{id}",
+            "{pane_id}",
+            "{process_id}",
+            "{instance_name}",
+            "{tool}",
+            "{pane_title}",
+        ] {
+            assert!(!open[4].contains(placeholder), "{placeholder}");
+        }
+    }
+
+    /// Reaches the usage error without contacting Ghostty, so this also proves
+    /// the embedded script parses.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_ghostty_script_rejects_unknown_command() {
+        let (open, _) = ghostty_script_argv("ghostty");
+        let output = Command::new("osascript")
+            .args(&open[1..5])
+            .arg("bogus")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Usage: open"));
+    }
+
+    #[test]
+    #[serial]
     fn test_detect_terminal_from_ptyxis_version() {
         let _env = EnvVarGuard::remove(TERMINAL_CONTEXT_VARS);
         let _detect = EnvVarGuard::remove(DETECT_ONLY_VARS);
@@ -4093,14 +4278,19 @@ mod tests {
     }
 
     #[test]
-    fn test_maybe_append_ai_tool_launch_hint_for_wsh() {
-        let message = maybe_append_ai_tool_launch_hint(
-            "Failed to spawn terminal process: operation not permitted".to_string(),
-            &["wsh".to_string(), "launch".to_string()],
-            true,
-        );
-        assert!(message.contains("managed AI tool session"));
-        assert!(message.contains("Rerun it with approval/escalation."));
+    fn test_maybe_append_ai_tool_launch_hint_for_pane_launchers() {
+        for launcher in ["wsh", "osascript", "/usr/bin/osascript"] {
+            let message = maybe_append_ai_tool_launch_hint(
+                "Failed to spawn terminal process: operation not permitted".to_string(),
+                &[launcher.to_string(), "launch".to_string()],
+                true,
+            );
+            assert!(message.contains("managed AI tool session"), "{launcher}");
+            assert!(
+                message.contains("Rerun it with approval/escalation."),
+                "{launcher}"
+            );
+        }
     }
 
     #[cfg(not(windows))]
@@ -4128,6 +4318,8 @@ mod tests {
             &["wezterm", "cli", "spawn", "--", "bash"],
             &["tmux", "split-window"],
             &["open", "-a", "Terminal"],
+            &["osascript", "-l", "JavaScript", "ghostty-terminal.js"],
+            &["/usr/bin/osascript", "ghostty.applescript"],
         ] {
             assert!(!opens_own_window(&argv(cmd)), "{cmd:?}");
         }
@@ -4541,6 +4733,15 @@ mod tests {
         assert!(!is("zellij"));
         assert!(!is("herdr-wrapper"));
         assert!(!is_herdr_argv(&[]));
+    }
+
+    #[test]
+    fn test_close_retry_command_skips_inline_scripts() {
+        let inline = ["osascript", "-e", "first\nsecond", "close", "id"].map(String::from);
+        assert_eq!(close_retry_command(&[], &inline), None);
+
+        let plain = ["kitten", "@", "close-window"].map(String::from);
+        assert!(close_retry_command(&[], &plain).is_some());
     }
 
     #[test]
