@@ -1711,7 +1711,6 @@ pub fn run_delivery_loop(
         let mut first_pass = true;
         // Mail is waiting for the TUI to come up; poll its screen.
         let mut awaiting_ready = false;
-        let loop_started = Instant::now();
         let mut was_idle = true;
         let mut stall_since: Option<Instant> = None;
         let mut stall_warned = false;
@@ -1747,10 +1746,8 @@ pub fn run_delivery_loop(
                 &mut launch_outcome,
             );
 
-            // Claude needs a few seconds to start and load the mod; reporting
-            // before then flashes a false "unavailable" on every launch.
+            // report_health waits for SessionStart and the mod's connect grace.
             if claude_mod
-                && loop_started.elapsed() >= crate::hooks::claude_mod::CONNECT_GRACE
                 && let Err(error) =
                     crate::hooks::claude_mod::report_health(db, &process_id, &current_name)
             {
