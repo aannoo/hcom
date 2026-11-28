@@ -64,6 +64,8 @@ pub fn run(argv: &[String], flags: &GlobalFlags) -> Result<i32> {
             tag: tag.as_deref(),
             cwd: dir_override.as_deref(),
             terminal: terminal.as_deref(),
+            run_here: hcom_flags.run_here == Some(true),
+            remote: remote_device.is_some(),
             config: &hcom_config,
             show_config_args: remote_device.is_none(),
             notes: if remote_device.is_some() { &notes } else { &[] },
@@ -336,6 +338,10 @@ pub(crate) struct LaunchPreview<'a> {
     pub tag: Option<&'a str>,
     pub cwd: Option<&'a str>,
     pub terminal: Option<&'a str>,
+    /// Run in this terminal instead of opening a new one.
+    pub run_here: bool,
+    /// Launching on another device, whose terminal this device can't resolve.
+    pub remote: bool,
     pub config: &'a HcomConfig,
     pub show_config_args: bool,
     pub notes: &'a [&'a str],
@@ -376,6 +382,19 @@ pub(crate) fn print_launch_preview(preview: LaunchPreview<'_>) {
         .map(|s| s.to_string())
         .or_else(|| std::env::var("HCOM_TERMINAL").ok())
         .unwrap_or_else(|| preview.config.terminal.clone());
+    // What `default` or a smart preset like `kitty` becomes here, as the
+    // launch would pick it.
+    let resolved_terminal = (!preview.remote)
+        .then(|| {
+            crate::terminal::resolve_terminal_mode_for_tips(
+                Some(&terminal),
+                &terminal,
+                preview.background,
+                preview.run_here,
+            )
+            .0
+        })
+        .filter(|resolved| *resolved != terminal);
 
     if preview.json {
         let notes: Vec<&str> = preview
@@ -394,6 +413,7 @@ pub(crate) fn print_launch_preview(preview: LaunchPreview<'_>) {
                 "mode": mode,
                 "dir": cwd,
                 "terminal": terminal,
+                "terminal_resolved": resolved_terminal.as_deref().unwrap_or(&terminal),
                 "tag": preview.tag,
                 "notes": notes,
                 "config_args": env_args,
@@ -413,7 +433,10 @@ pub(crate) fn print_launch_preview(preview: LaunchPreview<'_>) {
         preview.tool, preview.count, mode
     );
     println!("Directory: {}", cwd);
-    println!("Terminal: {}", terminal);
+    match &resolved_terminal {
+        Some(resolved) => println!("Terminal: {terminal} → {resolved}"),
+        None => println!("Terminal: {terminal}"),
+    }
     if let Some(t) = preview.tag {
         println!("Tag: {} (names will be {}-*)", t, t);
     }

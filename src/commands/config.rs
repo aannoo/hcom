@@ -1937,6 +1937,10 @@ fn config_terminal(argv: &[String], setup_mode: bool) -> i32 {
             println!("Terminal set to: {preset_name}");
             if preset_name.starts_with("kitty") {
                 if setup_mode {
+                    if preset_name == "kitty-window" {
+                        println!("kitty-window needs no kitty setup");
+                        return 0;
+                    }
                     return kitty_setup();
                 }
                 show_kitty_status(preset_name);
@@ -1958,143 +1962,209 @@ fn config_terminal(argv: &[String], setup_mode: bool) -> i32 {
     }
 }
 
-/// Show kitty remote control socket status after setting a kitty preset.
-/// Diagnoses missing socket and hints at --setup if needed.
+/// After setting a kitty preset, say whether its tabs and splits will work.
+/// `kitty-window` needs no remote control, so it gets no report.
 fn show_kitty_status(preset_name: &str) {
-    if let Some(socket) = find_kitty_socket() {
+    if preset_name == "kitty-window" {
+        return;
+    }
+    if let Some(remote) = crate::terminal::find_user_kitty_remote() {
         if preset_name == "kitty" {
+            let placement = if remote.window_id.is_some() {
+                "splits beside this window"
+            } else {
+                "tabs"
+            };
             println!(
-                "  Socket found ({}) — splits/tabs available",
-                socket.display()
+                "  Remote control OK ({}): agents open as {placement}",
+                remote.socket
             );
         }
         return;
     }
-
-    // No socket — diagnose why
-    let conf = match find_kitty_conf() {
-        Some(c) => c,
-        None => {
-            println!("  No kitty.conf found");
-            println!("  Run: hcom config terminal kitty --setup");
-            return;
-        }
+    let without = if preset_name == "kitty" {
+        "agents open in new kitty windows"
+    } else {
+        "launches will fail"
     };
-
-    let has_rc = kitty_conf_has(&conf, "allow_remote_control");
-    let has_listen = kitty_conf_has(&conf, "listen_on");
-
-    match (has_rc.as_deref(), &has_listen) {
-        (Some("yes" | "socket"), Some(_)) => {
-            println!("  Config OK but no socket — restart kitty");
+    let conf = kitty_conf_path();
+    match conf.as_deref().map(kitty_remote_config) {
+        Some(KittyRemoteConfig::Ready) => {
+            println!(
+                "  kitty.conf enables remote control, but no kitty is listening: restart kitty"
+            );
         }
-        (Some(val), _) if val != "yes" && val != "socket" => {
-            println!("  allow_remote_control is '{val}' — needs 'yes' or 'socket'");
-            println!("  Edit {} manually, then restart kitty", conf.display());
+        Some(KittyRemoteConfig::Refused(value) | KittyRemoteConfig::Invalid(value)) => {
+            println!("  No kitty remote control, so {without}");
+            println!(
+                "  allow_remote_control is '{value}' in {}: set it to socket-only, then restart kitty",
+                conf.as_deref().unwrap_or(Path::new("kitty.conf")).display()
+            );
         }
         _ => {
-            println!("  Remote control not configured");
+            println!("  No kitty remote control, so {without}");
             println!("  Run: hcom config terminal kitty --setup");
         }
     }
 }
 
-// ── Kitty Setup (C4) ─────────────────────────────────────────────────────
+// ── Kitty Setup ──────────────────────────────────────────────────────────
 
-/// Find kitty.conf path.
-fn find_kitty_conf() -> Option<PathBuf> {
-    let candidates = [
-        dirs::config_dir().map(|d| d.join("kitty/kitty.conf")),
-        dirs::home_dir().map(|h| h.join(".config/kitty/kitty.conf")),
-    ];
-    candidates.into_iter().flatten().find(|p| p.exists())
-}
-
-/// Find kitty remote control socket.
-fn find_kitty_socket() -> Option<PathBuf> {
-    let candidates = [PathBuf::from("/tmp/kitty"), PathBuf::from("/tmp/mykitty")];
-    candidates.into_iter().find(|p| p.exists())
-}
-
-/// Check if kitty.conf contains a specific key (exact match via whitespace split).
-fn kitty_conf_has(path: &Path, key: &str) -> Option<String> {
-    let content = std::fs::read_to_string(path).ok()?;
-    for line in content.lines() {
-        let line = line.trim();
-        if line.starts_with('#') {
-            continue;
-        }
-        let mut parts = line.splitn(2, |c: char| c.is_whitespace());
-        if let (Some(k), Some(v)) = (parts.next(), parts.next())
-            && k == key
-        {
-            return Some(v.trim().to_string());
-        }
+/// Where kitty reads kitty.conf from, in the order kitty's launcher checks
+/// (`kitty/launcher/utils.h`): the first existing file in a writable
+/// directory, else where kitty would create one.
+fn kitty_conf_path() -> Option<PathBuf> {
+    let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let home = dirs::home_dir();
+    let expand = |dir: &str| match (dir.strip_prefix('~'), &home) {
+        (Some(rest), Some(home)) => home.join(rest.trim_start_matches('/')),
+        _ => PathBuf::from(dir),
+    };
+    if let Some(dir) = env("KITTY_CONFIG_DIRECTORY") {
+        return Some(expand(&dir).join("kitty.conf"));
     }
-    None
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    dirs.extend(env("XDG_CONFIG_HOME").map(|d| expand(&d)));
+    dirs.extend(home.as_ref().map(|h| h.join(".config")));
+    if cfg!(target_os = "macos") {
+        dirs.extend(home.as_ref().map(|h| h.join("Library/Preferences")));
+    }
+    if let Some(list) = env("XDG_CONFIG_DIRS") {
+        dirs.extend(list.split(':').filter(|d| !d.is_empty()).map(expand));
+    }
+    let usable = |dir: &Path| dir.join("kitty.conf").exists() && dir_is_writable(dir);
+    if let Some(dir) = dirs.iter().map(|d| d.join("kitty")).find(|d| usable(d)) {
+        return Some(dir.join("kitty.conf"));
+    }
+    let base = env("XDG_CONFIG_HOME")
+        .map(|d| expand(&d))
+        .or_else(|| home.as_ref().map(|h| h.join(".config")))?;
+    Some(base.join("kitty/kitty.conf"))
+}
+
+/// Whether this process may create files in `dir` (kitty uses `access(W_OK)`).
+fn dir_is_writable(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        nix::unistd::access(dir, nix::unistd::AccessFlags::W_OK).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        true
+    }
+}
+
+/// The value kitty uses for `key`: the last uncommented setting wins.
+fn kitty_conf_value(content: &str, key: &str) -> Option<String> {
+    content
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.trim().splitn(2, char::is_whitespace);
+            (parts.next() == Some(key)).then(|| parts.next().unwrap_or("").trim().to_string())
+        })
+        .next_back()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum KittyRemoteConfig {
+    /// Remote control over a socket is on and kitty listens on one.
+    Ready,
+    /// `allow_remote_control` is set to something that refuses hcom's
+    /// socket requests (`no`, or `password`, which hcom can't answer).
+    Refused(String),
+    /// `allow_remote_control` has a value kitty rejects, leaving it off.
+    Invalid(String),
+    /// Missing settings, to add.
+    Missing {
+        allow_remote_control: bool,
+        listen_on: bool,
+    },
+}
+
+/// Read kitty.conf (absent is fine) for remote control over a socket.
+fn kitty_remote_config(conf: &Path) -> KittyRemoteConfig {
+    let content = std::fs::read_to_string(conf).unwrap_or_default();
+    // kitty lowercases this value before checking it.
+    let rc = kitty_conf_value(&content, "allow_remote_control").map(|v| v.to_lowercase());
+    let listen = kitty_conf_value(&content, "listen_on").filter(|v| v != "none");
+    match rc.as_deref() {
+        Some("yes" | "y" | "true" | "socket" | "socket-only") if listen.is_some() => {
+            KittyRemoteConfig::Ready
+        }
+        Some(value @ ("no" | "n" | "false" | "password")) => {
+            KittyRemoteConfig::Refused(value.to_string())
+        }
+        Some(value) if !matches!(value, "yes" | "y" | "true" | "socket" | "socket-only") => {
+            KittyRemoteConfig::Invalid(value.to_string())
+        }
+        _ => KittyRemoteConfig::Missing {
+            allow_remote_control: rc.is_none(),
+            listen_on: listen.is_none(),
+        },
+    }
 }
 
 /// Configure kitty for remote control (splits/tabs).
 fn kitty_setup() -> i32 {
-    if let Some(socket) = find_kitty_socket() {
-        println!(
-            "Kitty remote control already working ({})",
-            socket.display()
-        );
+    if let Some(remote) = crate::terminal::find_user_kitty_remote() {
+        println!("Kitty remote control already working ({})", remote.socket);
         return 0;
     }
-
-    let conf = match find_kitty_conf() {
-        Some(c) => c,
-        None => {
-            eprintln!("Error: Could not find kitty.conf");
+    let Some(conf) = kitty_conf_path() else {
+        eprintln!("Error: Could not find where kitty keeps kitty.conf");
+        return 1;
+    };
+    let (add_rc, add_listen) = match kitty_remote_config(&conf) {
+        KittyRemoteConfig::Ready => {
+            println!(
+                "Config OK ({}) but no kitty is listening: restart kitty",
+                conf.display()
+            );
+            return 0;
+        }
+        KittyRemoteConfig::Refused(value) | KittyRemoteConfig::Invalid(value) => {
+            eprintln!(
+                "Error: allow_remote_control is '{value}' in {}",
+                conf.display()
+            );
+            eprintln!("  Change it to socket-only, then restart kitty");
             return 1;
         }
+        KittyRemoteConfig::Missing {
+            allow_remote_control,
+            listen_on,
+        } => (allow_remote_control, listen_on),
     };
 
-    let has_rc = kitty_conf_has(&conf, "allow_remote_control");
-    let has_listen = kitty_conf_has(&conf, "listen_on");
-
-    if matches!(has_rc.as_deref(), Some("yes" | "socket")) && has_listen.is_some() {
-        println!(
-            "Config OK ({}) but no socket — restart kitty",
-            conf.display()
-        );
-        return 0;
-    }
-
-    if let Some(ref rc_val) = has_rc
-        && rc_val != "yes"
-        && rc_val != "socket"
-    {
-        eprintln!(
-            "Error: allow_remote_control is '{rc_val}' in {}",
-            conf.display()
-        );
-        eprintln!("  Change to 'yes' or 'socket', then restart kitty");
-        return 1;
-    }
-
+    // hcom always talks to kitty over its socket, so nothing running in a
+    // kitty window gets control through the terminal.
     let mut lines_to_add = Vec::new();
-    if has_rc.is_none() {
-        lines_to_add.push("allow_remote_control yes");
+    if add_rc {
+        lines_to_add.push("allow_remote_control socket-only");
     }
-    if has_listen.is_none() {
+    if add_listen {
         lines_to_add.push("listen_on unix:/tmp/kitty");
     }
 
-    match std::fs::OpenOptions::new().append(true).open(&conf) {
-        Ok(mut file) => {
+    let written = conf
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| {
             use std::io::Write;
-            let _ = writeln!(file, "\n# Added by hcom for remote control (splits/tabs)");
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&conf)?;
+            writeln!(file, "\n# Added by hcom for remote control (splits/tabs)")?;
             for line in &lines_to_add {
-                let _ = writeln!(file, "{line}");
+                writeln!(file, "{line}")?;
             }
-        }
-        Err(e) => {
-            eprintln!("Error: Failed to write {}: {e}", conf.display());
-            return 1;
-        }
+            Ok(())
+        });
+    if let Err(e) = written {
+        eprintln!("Error: Failed to write {}: {e}", conf.display());
+        return 1;
     }
 
     println!("Added to {}:", conf.display());
@@ -2190,6 +2260,115 @@ fn update_auto_approve_permissions() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kitty_conf_value_takes_the_last_uncommented_setting() {
+        let conf = "# allow_remote_control yes\nallow_remote_control no\nallow_remote_control socket-only\n";
+        assert_eq!(
+            kitty_conf_value(conf, "allow_remote_control").as_deref(),
+            Some("socket-only")
+        );
+        assert_eq!(kitty_conf_value(conf, "listen_on"), None);
+    }
+
+    #[test]
+    fn kitty_remote_config_accepts_every_socket_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("kitty.conf");
+        for value in ["yes", "Yes", "y", "true", "socket", "SOCKET-ONLY"] {
+            std::fs::write(
+                &conf,
+                format!("allow_remote_control {value}\nlisten_on unix:/tmp/kitty\n"),
+            )
+            .unwrap();
+            assert_eq!(
+                kitty_remote_config(&conf),
+                KittyRemoteConfig::Ready,
+                "{value}"
+            );
+        }
+        for value in ["no", "password"] {
+            std::fs::write(&conf, format!("allow_remote_control {value}\n")).unwrap();
+            assert_eq!(
+                kitty_remote_config(&conf),
+                KittyRemoteConfig::Refused(value.to_string())
+            );
+        }
+        std::fs::write(
+            &conf,
+            "allow_remote_control socket_only\nlisten_on unix:/tmp/kitty\n",
+        )
+        .unwrap();
+        assert_eq!(
+            kitty_remote_config(&conf),
+            KittyRemoteConfig::Invalid("socket_only".to_string())
+        );
+        std::fs::write(&conf, "allow_remote_control yes\nlisten_on none\n").unwrap();
+        assert_eq!(
+            kitty_remote_config(&conf),
+            KittyRemoteConfig::Missing {
+                allow_remote_control: false,
+                listen_on: true
+            }
+        );
+        assert_eq!(
+            kitty_remote_config(&dir.path().join("absent.conf")),
+            KittyRemoteConfig::Missing {
+                allow_remote_control: true,
+                listen_on: true
+            }
+        );
+    }
+
+    #[test]
+    #[cfg(unix)] // dirs::home_dir ignores HOME on Windows
+    #[serial_test::serial]
+    fn kitty_conf_path_follows_kittys_lookup_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let xdg = dir.path().join("xdg");
+        let _env = crate::hooks::test_helpers::EnvVarGuard::remove([
+            "HOME",
+            "KITTY_CONFIG_DIRECTORY",
+            "XDG_CONFIG_HOME",
+            "XDG_CONFIG_DIRS",
+        ]);
+        unsafe { std::env::set_var("HOME", &home) };
+        // Nothing usable yet: where kitty would create it. A system config
+        // in a directory kitty can't write to doesn't count.
+        let dot_config = home.join(".config/kitty/kitty.conf");
+        let system = dir.path().join("etc-xdg");
+        let system_conf = system.join("kitty/kitty.conf");
+        std::fs::create_dir_all(system_conf.parent().unwrap()).unwrap();
+        std::fs::write(&system_conf, "").unwrap();
+        unsafe { std::env::set_var("XDG_CONFIG_DIRS", &system) };
+        let set_mode = |mode| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                system_conf.parent().unwrap(),
+                std::fs::Permissions::from_mode(mode),
+            )
+            .unwrap();
+        };
+        set_mode(0o555);
+        assert_eq!(kitty_conf_path(), Some(dot_config.clone()));
+        set_mode(0o755);
+        assert_eq!(kitty_conf_path(), Some(system_conf));
+
+        // An existing file wins, in kitty's order.
+        std::fs::create_dir_all(dot_config.parent().unwrap()).unwrap();
+        std::fs::write(&dot_config, "").unwrap();
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", &xdg) };
+        assert_eq!(kitty_conf_path(), Some(dot_config));
+        let xdg_conf = xdg.join("kitty/kitty.conf");
+        std::fs::create_dir_all(xdg_conf.parent().unwrap()).unwrap();
+        std::fs::write(&xdg_conf, "").unwrap();
+        assert_eq!(kitty_conf_path(), Some(xdg_conf));
+
+        let custom = dir.path().join("custom");
+        unsafe { std::env::set_var("KITTY_CONFIG_DIRECTORY", &custom) };
+        assert_eq!(kitty_conf_path(), Some(custom.join("kitty.conf")));
+    }
 
     #[test]
     fn test_unique_instance_prefix_requires_one_literal_match() {

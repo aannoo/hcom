@@ -450,68 +450,163 @@ fn find_kitten_binary() -> Option<String> {
     None
 }
 
-/// Find a reachable kitty remote control socket.
-pub fn find_kitty_socket() -> String {
-    let kitten = match find_kitten_binary() {
-        Some(k) => k,
-        None => return String::new(),
-    };
-
-    // Find candidate sockets
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(entries) = fs::read_dir("/tmp") {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            // `hcom-kitty-*`: kitty-window instances' own sockets.
-            if name.starts_with("kitty") || name.starts_with("hcom-kitty-") {
-                candidates.push(entry.path());
-            }
-        }
-    }
-    // The user's own kitty first, kitty-window agents' instances only as a
-    // last resort; newest first within each (names carry PIDs, not age).
-    candidates.sort_by_key(|path| {
-        let agent_owned = path
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().starts_with("hcom-kitty-"));
-        let modified = fs::metadata(path).and_then(|m| m.modified()).ok();
-        (agent_owned, std::cmp::Reverse(modified))
-    });
-
-    for sock_path in &candidates {
-        // Skip anything that isn't a Unix-domain socket
-        if !crate::sys::fs::is_socket(sock_path) {
-            continue;
-        }
-
-        let socket_uri = format!("unix:{}", sock_path.display());
-        if let Ok(output) = Command::new(&kitten)
-            .args(["@", "--to", &socket_uri, "ls"])
-            .output()
-            && output.status.success()
-        {
-            return socket_uri;
-        }
-    }
-    String::new()
+/// A kitty that answered remote control, and where `kitten @ launch` may aim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KittyRemote {
+    /// Address passed as `kitten @ --to`.
+    pub socket: String,
+    /// The launcher's `KITTY_WINDOW_ID`, kept only when `socket` belongs to
+    /// the kitty that window lives in. Window IDs restart at 1 in every kitty,
+    /// so pinning one against another kitty would target an unrelated window.
+    pub window_id: Option<String>,
 }
 
-fn resolve_kitty_remote_socket(kitty_socket: &str) -> String {
-    if !kitty_socket.is_empty() {
-        return kitty_socket.to_string();
+/// Socket name prefix of the kitty instances `kitty-window` starts.
+const HCOM_KITTY_SOCKET_PREFIX: &str = "hcom-kitty-";
+
+/// Find a kitty that accepts remote control over a socket.
+///
+/// Inside kitty, the window ID is kept only with a socket of that same kitty:
+/// `KITTY_LISTEN_ON`, or one named `...-{KITTY_PID}` (kitty appends its PID to
+/// a kitty.conf `listen_on`). Any other reachable kitty is returned without a
+/// window, the user's own ahead of `kitty-window` agents' instances.
+pub fn find_kitty_remote() -> Option<KittyRemote> {
+    find_kitty_remote_where(|_| true)
+}
+
+/// [`find_kitty_remote`] limited to the user's own kitty, leaving out the
+/// instances `kitty-window` starts for agents: those answer remote control
+/// whatever the user's kitty.conf says.
+pub fn find_user_kitty_remote() -> Option<KittyRemote> {
+    find_kitty_remote_where(|socket| !is_hcom_kitty_socket(socket))
+}
+
+fn find_kitty_remote_where(allowed: impl Fn(&str) -> bool) -> Option<KittyRemote> {
+    let kitten = find_kitten_binary()?;
+    let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    resolve_kitty_remote(
+        env("KITTY_WINDOW_ID").as_deref(),
+        env("KITTY_LISTEN_ON").as_deref(),
+        env("KITTY_PID").as_deref(),
+        kitty_socket_candidates,
+        |socket| {
+            allowed(socket)
+                && kitty_window_listing(&[kitten.clone(), "@".into(), "--to".into(), socket.into()])
+                    .is_some()
+        },
+    )
+}
+
+fn is_hcom_kitty_socket(socket: &str) -> bool {
+    Path::new(socket.trim_start_matches("unix:"))
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with(HCOM_KITTY_SOCKET_PREFIX))
+}
+
+fn resolve_kitty_remote(
+    window_id: Option<&str>,
+    listen_on: Option<&str>,
+    kitty_pid: Option<&str>,
+    candidates: impl FnOnce() -> Vec<String>,
+    reachable: impl Fn(&str) -> bool,
+) -> Option<KittyRemote> {
+    // `fd:` addresses only work from inside the process kitty handed them to.
+    let reachable = |socket: &str| !socket.starts_with("fd:") && reachable(socket);
+    // Checked rather than trusted: a tmux server that outlived its kitty
+    // still carries that kitty's address.
+    if let Some(socket) = listen_on.filter(|s| reachable(s)) {
+        return Some(KittyRemote {
+            socket: socket.to_string(),
+            window_id: window_id.map(str::to_string),
+        });
     }
-    std::env::var("KITTY_LISTEN_ON")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(find_kitty_socket)
+    let candidates = candidates();
+    if let (Some(window_id), Some(pid)) = (window_id, kitty_pid)
+        && let Some(socket) = candidates
+            .iter()
+            .find(|s| kitty_socket_pid(s) == Some(pid) && reachable(s))
+    {
+        return Some(KittyRemote {
+            socket: socket.clone(),
+            window_id: Some(window_id.to_string()),
+        });
+    }
+    candidates
+        .into_iter()
+        .find(|s| reachable(s))
+        .map(|socket| KittyRemote {
+            socket,
+            window_id: None,
+        })
+}
+
+/// The PID kitty appended to a kitty.conf `listen_on` (`unix:/tmp/kitty-123`).
+fn kitty_socket_pid(socket: &str) -> Option<&str> {
+    let (_, pid) = socket.rsplit_once('-')?;
+    (!pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())).then_some(pid)
+}
+
+/// This user's kitty sockets to probe, most likely first.
+///
+/// kitty.conf `listen_on` paths are usually absolute (`/tmp/...`), and
+/// relative ones land in kitty's temp dir (`$TMPDIR`, which on macOS isn't
+/// `/tmp`). Linux abstract sockets (`unix:@name`) aren't searched: nothing
+/// shows who owns one, and inside kitty `KITTY_LISTEN_ON` names it anyway.
+fn kitty_socket_candidates() -> Vec<String> {
+    let mut dirs = vec![PathBuf::from("/tmp")];
+    let temp = std::env::temp_dir();
+    if !dirs.iter().any(|d| same_dir(d, &temp)) {
+        dirs.push(temp);
+    }
+    let mut sockets: Vec<(bool, Option<std::time::SystemTime>, String)> = Vec::new();
+    for dir in &dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let path = entry.path();
+            if !name.contains("kitty") || !crate::sys::fs::is_socket(&path) {
+                continue;
+            }
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            // Anyone can create a socket in /tmp; only talk to our own.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                // SAFETY: geteuid has no preconditions and cannot fail.
+                if meta.uid() != unsafe { libc::geteuid() } {
+                    continue;
+                }
+            }
+            sockets.push((
+                name.starts_with(HCOM_KITTY_SOCKET_PREFIX),
+                meta.modified().ok(),
+                format!("unix:{}", path.display()),
+            ));
+        }
+    }
+    // The user's own kitty first, `kitty-window` agents' instances only as a
+    // last resort; newest first within each (names carry PIDs, not age).
+    sockets.sort_by_key(|(agent_owned, modified, _)| (*agent_owned, std::cmp::Reverse(*modified)));
+    sockets.into_iter().map(|(_, _, socket)| socket).collect()
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
 }
 
 fn normalize_terminal_mode_for_launch(
     mut terminal_mode: String,
     opens_new_window: bool,
     run_here: bool,
-) -> (String, String) {
-    let mut kitty_socket = String::new();
+) -> (String, Option<KittyRemote>) {
+    let mut kitty = None;
 
     if opens_new_window {
         if terminal_mode == "default"
@@ -525,25 +620,24 @@ fn normalize_terminal_mode_for_launch(
             && (!matches!(detected.as_str(), "ptyxis" | "ghostty")
                 || is_preset_available(&detected))
         {
-            terminal_mode = detected;
+            // A split needs remote control, which kitty has off by default;
+            // pick like the `kitty` preset: a tab in another reachable kitty
+            // (possibly an earlier agent's `kitty-window` instance), else a
+            // new window.
+            terminal_mode = if detected == "kitty-split" {
+                "kitty".to_string()
+            } else {
+                detected
+            };
         }
         if terminal_mode == "kitty" {
-            if std::env::var("KITTY_WINDOW_ID")
-                .ok()
-                .filter(|v| !v.is_empty())
-                .is_some()
-            {
-                // Inside kitty — use split, but still need socket for --to injection
-                kitty_socket = resolve_kitty_remote_socket(&kitty_socket);
-                terminal_mode = "kitty-split".to_string();
-            } else {
-                kitty_socket = find_kitty_socket();
-                terminal_mode = if kitty_socket.is_empty() {
-                    "kitty-window".to_string()
-                } else {
-                    "kitty-tab".to_string()
-                };
+            kitty = find_kitty_remote();
+            terminal_mode = match &kitty {
+                Some(remote) if remote.window_id.is_some() => "kitty-split",
+                Some(_) => "kitty-tab",
+                None => "kitty-window",
             }
+            .to_string();
         } else if terminal_mode == "wezterm" {
             if std::env::var("WEZTERM_PANE")
                 .ok()
@@ -556,10 +650,8 @@ fn normalize_terminal_mode_for_launch(
             } else {
                 terminal_mode = "wezterm-window".to_string();
             }
-        }
-
-        if terminal_mode == "kitty-tab" || terminal_mode == "kitty-split" {
-            kitty_socket = resolve_kitty_remote_socket(&kitty_socket);
+        } else if terminal_mode == "kitty-tab" || terminal_mode == "kitty-split" {
+            kitty = find_kitty_remote();
         }
     } else if run_here {
         // The agent runs in this terminal, so only the terminal detected here
@@ -569,7 +661,7 @@ fn normalize_terminal_mode_for_launch(
         terminal_mode = detect_terminal_from_env().unwrap_or_else(|| "default".to_string());
     }
 
-    (terminal_mode, kitty_socket)
+    (terminal_mode, kitty)
 }
 
 pub fn resolve_terminal_mode_for_tips(
@@ -1137,10 +1229,17 @@ fn splice_kitten_to_socket(argv: &mut Vec<String>, kitty_socket: &str) {
     }
 }
 
-/// Pin launches to the inherited Kitty window only while it still exists.
-/// Long-lived sessions can retain an ID for a window that has since closed.
-/// Without a match, Kitty launches in its active tab.
-fn splice_kitty_target(argv: &mut Vec<String>, window_id: &str) {
+/// Aim a `kitten @ launch` and keep it from taking focus.
+///
+/// `window_id` pins the launch to the inherited kitty window while it still
+/// exists. Long-lived sessions can retain an ID for a window that has since
+/// closed; without a match, kitty launches in its active tab.
+///
+/// `--keep-focus` is added only while kitty has focus. When another app has
+/// it, kitty would answer `--keep-focus` by refocusing its previously active
+/// window, which on macOS brings kitty to the front. A plain launch in the
+/// background raises nothing.
+fn splice_kitty_launch(argv: &mut Vec<String>, window_id: Option<&str>) {
     if !argv
         .first()
         .and_then(|arg| Path::new(arg).file_stem())
@@ -1152,25 +1251,39 @@ fn splice_kitty_target(argv: &mut Vec<String>, window_id: &str) {
     let Some(launch) = argv.iter().position(|arg| arg == "launch") else {
         return;
     };
-    if argv
-        .iter()
-        .any(|arg| arg == "--match" || arg.starts_with("--match="))
+    let listing = kitty_window_listing(&argv[..launch]);
+    if let Some(window_id) = window_id
+        && !argv
+            .iter()
+            .any(|arg| arg == "--match" || arg.starts_with("--match="))
+        && let Some(sep) = argv.iter().position(|arg| arg == "--")
+        // Preserve the target if inspection fails; only a confirmed missing
+        // window should change which tab receives the launch.
+        && listing
+            .as_deref()
+            .and_then(|json| kitty_window_exists(json, window_id))
+            != Some(false)
     {
-        return;
-    }
-    let Some(sep) = argv.iter().position(|arg| arg == "--") else {
-        return;
-    };
-    // Preserve the target if inspection fails; only a confirmed missing
-    // window should change which tab receives the launch.
-    let exists = kitty_window_listing(&argv[..launch])
-        .and_then(|json| kitty_window_exists(&json, window_id));
-    if exists != Some(false) {
         argv.splice(
             sep..sep,
             ["--match".to_string(), format!("window_id:{window_id}")],
         );
     }
+    if listing.as_deref().and_then(kitty_has_focus) == Some(true)
+        && !argv.iter().any(|arg| arg == "--keep-focus")
+    {
+        argv.insert(launch + 1, "--keep-focus".to_string());
+    }
+}
+
+/// Whether one of kitty's OS windows has focus, i.e. kitty is the app in use.
+fn kitty_has_focus(json: &[u8]) -> Option<bool> {
+    let os_windows = serde_json::from_slice::<Vec<serde_json::Value>>(json).ok()?;
+    Some(
+        os_windows
+            .iter()
+            .any(|os_window| os_window["is_focused"].as_bool() == Some(true)),
+    )
 }
 
 fn kitty_window_listing(prefix: &[String]) -> Option<Vec<u8>> {
@@ -2635,13 +2748,13 @@ pub fn launch_terminal(
     let opens_new_window = !background && !run_here;
 
     // Resolve smart terminal shortcuts
-    let (terminal_mode_resolved, kitty_socket) =
+    let (terminal_mode_resolved, kitty) =
         normalize_terminal_mode_for_launch(terminal_mode, opens_new_window, run_here);
     terminal_mode = terminal_mode_resolved;
 
     let mut final_env = config_and_instance_env;
-    if opens_new_window && !kitty_socket.is_empty() {
-        final_env.insert("KITTY_LISTEN_ON".to_string(), kitty_socket.clone());
+    if opens_new_window && let Some(remote) = &kitty {
+        final_env.insert("KITTY_LISTEN_ON".to_string(), remote.socket.clone());
     }
 
     if terminal_mode != "default" && terminal_mode != "print" {
@@ -2781,30 +2894,18 @@ pub fn launch_terminal(
                 platform::platform_name()
             );
         }
-        // Known preset — check kitty remote control requirements
-        if terminal_mode == "kitty-tab" || terminal_mode == "kitty-split" {
-            let listen_on = std::env::var("KITTY_LISTEN_ON")
-                .ok()
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| kitty_socket.clone());
-            if listen_on.is_empty() {
-                bail!(
-                    "{} requires remote control.\n\
-                     Add to ~/.config/kitty/kitty.conf:\n\
-                     allow_remote_control yes\n\
-                     listen_on unix:/tmp/kitty\n\
-                     Then restart kitty.",
-                    terminal_mode
-                );
-            }
-        }
+        // Known preset — kitty tabs and splits are driven over remote control
         let mut argv = resolve_terminal_open_argv(&terminal_mode).unwrap_or_default();
-        splice_kitten_to_socket(&mut argv, &kitty_socket);
-        if (terminal_mode == "kitty-tab" || terminal_mode == "kitty-split")
-            && let Ok(wid) = std::env::var("KITTY_WINDOW_ID")
-            && !wid.is_empty()
-        {
-            splice_kitty_target(&mut argv, &wid);
+        if terminal_mode == "kitty-tab" || terminal_mode == "kitty-split" {
+            let Some(remote) = &kitty else {
+                bail!(
+                    "{terminal_mode} needs kitty remote control, and no kitty answered.\n\
+                     Run: hcom config terminal {terminal_mode} --setup (then restart kitty)\n\
+                     Or use --terminal kitty-window, which needs no setup."
+                );
+            };
+            splice_kitten_to_socket(&mut argv, &remote.socket);
+            splice_kitty_launch(&mut argv, remote.window_id.as_deref());
         }
         if (terminal_mode == "wezterm-tab" || terminal_mode == "wezterm-split")
             && let Ok(pane) = std::env::var("WEZTERM_PANE")
@@ -3903,18 +4004,35 @@ mod tests {
 
     #[test]
     #[serial]
-    fn test_normalize_terminal_mode_for_launch_resolves_socket_for_auto_detected_kitty() {
+    fn auto_detected_kitty_without_remote_control_opens_a_window() {
         let _env = EnvVarGuard::remove(TERMINAL_CONTEXT_VARS);
         let _detect = EnvVarGuard::remove(DETECT_ONLY_VARS);
+        let _path = EnvVarGuard::unset("PATH");
+        let empty_path = tempfile::tempdir().unwrap();
         unsafe {
-            std::env::set_var("KITTY_WINDOW_ID", "window-1");
-            std::env::set_var("KITTY_LISTEN_ON", "unix:/tmp/kitty-test");
+            std::env::set_var("KITTY_WINDOW_ID", "1");
+            std::env::set_var("PATH", empty_path.path());
+        }
+        // No kitten, so no kitty can answer. (macOS may still find kitty.app,
+        // where the result depends on the host; only check the no-kitty case.)
+        if find_kitten_binary().is_some() {
+            return;
         }
 
-        let (mode, socket) = normalize_terminal_mode_for_launch("default".to_string(), true, false);
+        let (mode, kitty) = normalize_terminal_mode_for_launch("default".to_string(), true, false);
+        assert_eq!(mode, "kitty-window");
+        assert!(kitty.is_none());
 
-        assert_eq!(mode, "kitty-split");
-        assert_eq!(socket, "unix:/tmp/kitty-test");
+        let (mode, auto) = resolve_terminal_mode_for_tips(None, "default", false, false);
+        assert_eq!(mode, "kitty-window");
+        assert!(auto);
+    }
+
+    fn remote(socket: &str, window_id: Option<&str>) -> Option<KittyRemote> {
+        Some(KittyRemote {
+            socket: socket.to_string(),
+            window_id: window_id.map(str::to_string),
+        })
     }
 
     #[test]
@@ -3935,19 +4053,82 @@ mod tests {
     }
 
     #[test]
-    #[serial]
-    fn test_resolve_terminal_mode_for_tips_uses_normalized_auto_detected_mode() {
-        let _env = EnvVarGuard::remove(TERMINAL_CONTEXT_VARS);
-        let _detect = EnvVarGuard::remove(DETECT_ONLY_VARS);
-        unsafe {
-            std::env::set_var("KITTY_WINDOW_ID", "window-1");
-            std::env::set_var("KITTY_LISTEN_ON", "unix:/tmp/kitty-test");
-        }
+    fn kitty_remote_uses_a_live_listen_on_with_its_window() {
+        let found = resolve_kitty_remote(
+            Some("7"),
+            Some("unix:/tmp/kitty-100"),
+            Some("100"),
+            || panic!("no search needed"),
+            |s| s == "unix:/tmp/kitty-100",
+        );
+        assert_eq!(found, remote("unix:/tmp/kitty-100", Some("7")));
+    }
 
-        let (mode, auto) = resolve_terminal_mode_for_tips(None, "default", false, false);
+    #[test]
+    fn kitty_remote_searches_past_a_stale_listen_on() {
+        let found = resolve_kitty_remote(
+            None,
+            Some("unix:/tmp/kitty-99999"),
+            None,
+            || vec!["unix:/tmp/kitty-200".to_string()],
+            |s| s == "unix:/tmp/kitty-200",
+        );
+        assert_eq!(found, remote("unix:/tmp/kitty-200", None));
+    }
 
-        assert_eq!(mode, "kitty-split");
-        assert!(auto);
+    #[test]
+    fn kitty_remote_keeps_the_window_only_for_the_same_kitty() {
+        let candidates = || {
+            vec![
+                "unix:/tmp/hcom-kitty-abc".to_string(),
+                "unix:/tmp/kitty-100".to_string(),
+            ]
+        };
+        // KITTY_PID names this kitty's socket: the window ID applies to it.
+        let found = resolve_kitty_remote(Some("1"), None, Some("100"), candidates, |_| true);
+        assert_eq!(found, remote("unix:/tmp/kitty-100", Some("1")));
+
+        // This kitty has no socket. Another kitty's window 1 is unrelated.
+        let found = resolve_kitty_remote(Some("1"), None, Some("100"), candidates, |s| {
+            s == "unix:/tmp/hcom-kitty-abc"
+        });
+        assert_eq!(found, remote("unix:/tmp/hcom-kitty-abc", None));
+    }
+
+    #[test]
+    fn kitty_remote_skips_fd_addresses_and_dead_sockets() {
+        let found = resolve_kitty_remote(
+            Some("1"),
+            Some("fd:3"),
+            Some("100"),
+            || vec!["unix:/tmp/kitty-100".to_string()],
+            |_| false,
+        );
+        assert_eq!(found, None);
+    }
+
+    #[test]
+    fn kitty_has_focus_reads_os_window_focus() {
+        let focused = br#"[{"id":1,"is_focused":false},{"id":2,"is_focused":true}]"#;
+        let background = br#"[{"id":1,"is_focused":false}]"#;
+        assert_eq!(kitty_has_focus(focused), Some(true));
+        assert_eq!(kitty_has_focus(background), Some(false));
+        assert_eq!(kitty_has_focus(b"invalid json"), None);
+    }
+
+    #[test]
+    fn hcom_kitty_sockets_are_told_apart() {
+        assert!(is_hcom_kitty_socket("unix:/tmp/hcom-kitty-d697"));
+        assert!(!is_hcom_kitty_socket("unix:/tmp/kitty-53760"));
+        assert!(!is_hcom_kitty_socket("unix:/tmp/hcom-kitty-dir/kitty-1"));
+    }
+
+    #[test]
+    fn kitty_socket_pid_reads_the_appended_pid() {
+        assert_eq!(kitty_socket_pid("unix:/tmp/kitty-53760"), Some("53760"));
+        assert_eq!(kitty_socket_pid("unix:@mykitty-12"), Some("12"));
+        assert_eq!(kitty_socket_pid("unix:/tmp/kitty"), None);
+        assert_eq!(kitty_socket_pid("unix:/tmp/kitty-"), None);
     }
 
     #[test]
@@ -4160,10 +4341,10 @@ mod tests {
             std::env::set_var("PATH", empty_path.path());
         }
 
-        let (mode, socket) = normalize_terminal_mode_for_launch("default".to_string(), true, false);
+        let (mode, kitty) = normalize_terminal_mode_for_launch("default".to_string(), true, false);
 
         assert_eq!(mode, "default");
-        assert!(socket.is_empty());
+        assert!(kitty.is_none());
     }
 
     #[test]
