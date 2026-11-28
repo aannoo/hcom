@@ -265,6 +265,21 @@ fn is_codex_loading(lines: &[String]) -> bool {
         .any(|pair| pair[0].contains(">_ OpenAI Codex") && pair[1].trim() == "loading")
 }
 
+/// Antigravity's agent-mode hint, drawn in the empty prompt box, such as
+/// `Auto mode: edits & safe commands auto-approved (shift+tab to cycle)`.
+/// Since 1.5.16 Auto is the default mode, so an idle agent shows it on launch.
+/// A narrow terminal cuts the end off with `...`. The text alone does not
+/// prove it is a placeholder: the caller must also check how it is styled.
+fn is_antigravity_mode_hint(text: &str) -> bool {
+    let Some((label, rest)) = text.split_once(" mode: ") else {
+        return false;
+    };
+    let mut chars = label.chars();
+    chars.next().is_some_and(|c| c.is_ascii_uppercase())
+        && chars.all(|c| c.is_ascii_alphabetic() || c == '-')
+        && (rest.ends_with(" to cycle)") || rest.ends_with("...") || rest.ends_with('…'))
+}
+
 fn is_codex_modal_footer(line: &str) -> bool {
     let line = line.trim_start();
     line.starts_with("enter ") && line.contains(" \u{b7} esc ")
@@ -730,6 +745,39 @@ impl ScreenTracker {
         Some(!(non_dim_count > 0 && non_dim_count > dim_count))
     }
 
+    /// Whether every visible cell after the prompt is dim or has a non-default
+    /// foreground color. Antigravity colors its placeholder hints rather than
+    /// dimming them, while typed and pasted text keeps the default color.
+    /// Returns `None` if the prompt glyph can't be located on the row.
+    fn is_styled_after_prompt(&self, row: u16, prompt_char: &str) -> Option<bool> {
+        let screen = self.parser.screen();
+        let (_, cols) = screen_size(screen);
+        let prompt_col = (0..cols).find(|&col| {
+            screen
+                .cell(row, col)
+                .is_some_and(|cell| cell.contents() == prompt_char)
+        })?;
+
+        let mut visible = 0u32;
+        for col in prompt_col + 2..cols {
+            let Some(cell) = screen.cell(row, col) else {
+                continue;
+            };
+            let contents = cell.contents();
+            if contents
+                .chars()
+                .all(|c| c.is_whitespace() || c == '\u{00A0}')
+            {
+                continue;
+            }
+            if !cell.dim() && cell.fgcolor() == vt100::Color::Default {
+                return Some(false);
+            }
+            visible += 1;
+        }
+        Some(visible > 0)
+    }
+
     /// Render the non-whitespace cells after a prompt as char:style pairs for
     /// debug logs. D means dim and - means normal intensity.
     fn debug_cell_attrs_after_prompt(&self, row: u16, prompt_char: &str) -> Option<String> {
@@ -1141,6 +1189,12 @@ impl ScreenTracker {
             Some((row_idx, trim_with_nbsp(after)))
         }) {
             if text.is_empty() {
+                return Some(String::new());
+            }
+
+            if is_antigravity_mode_hint(text)
+                && self.is_styled_after_prompt(row_idx as u16, ">") == Some(true)
+            {
                 return Some(String::new());
             }
 
@@ -2594,6 +2648,77 @@ mod tests {
             t.get_antigravity_input_text(),
             Some("<hcom>test</hcom>".to_string())
         );
+    }
+
+    /// Prompt row as agy 1.5.18 draws it: blue `>`, then the hint in color 109.
+    fn agy_hint_row(hint: &str) -> String {
+        format!("\x1b[38;5;111m>\x1b[39m \x1b[38;5;109m{hint}\x1b[39m\r\n")
+    }
+
+    const AGY_FOOTER: &str = "\x1b[38;5;109m? for shortcuts\x1b[39m\r\n";
+
+    #[test]
+    fn antigravity_colored_mode_hints_are_empty() {
+        for hint in [
+            "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+            "Plan mode: research & plan only (shift+tab to cycle)",
+            "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+            // 45 columns wide: agy cuts the hint off with `...`.
+            "Plan mode: research & plan only (shift+...",
+        ] {
+            let mut t = make_tracker(24, 80, "? for shortcuts");
+            t.process(agy_hint_row(hint).as_bytes());
+            t.process(AGY_FOOTER.as_bytes());
+            assert_eq!(
+                t.get_antigravity_input_text(),
+                Some(String::new()),
+                "{hint}"
+            );
+            assert!(t.is_prompt_empty("antigravity"), "{hint}");
+        }
+    }
+
+    #[test]
+    fn antigravity_typed_mode_hint_text_is_a_draft() {
+        // Typed text keeps the default color, even when it reads like a hint.
+        let draft = "Plan mode: research & plan only (shift+tab to cycle)";
+        let mut t = make_tracker(24, 80, "? for shortcuts");
+        t.process(format!("\x1b[38;5;111m>\x1b[39m {draft}\r\n").as_bytes());
+        t.process(AGY_FOOTER.as_bytes());
+        assert_eq!(t.get_antigravity_input_text(), Some(draft.to_string()));
+        assert!(!t.is_prompt_empty("antigravity"));
+    }
+
+    #[test]
+    fn antigravity_colored_text_that_is_not_a_hint_is_a_draft() {
+        for text in [
+            "[Pasted text #1 +20 lines]",
+            "deploy mode: now",
+            "Auto mode: edits & safe commands auto-approved (shift+tab to cycle) and ship",
+        ] {
+            let mut t = make_tracker(24, 80, "? for shortcuts");
+            t.process(agy_hint_row(text).as_bytes());
+            t.process(AGY_FOOTER.as_bytes());
+            assert_eq!(
+                t.get_antigravity_input_text(),
+                Some(text.to_string()),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_mode_hint_shape() {
+        assert!(is_antigravity_mode_hint(
+            "Accept-edits mode: file edits auto-approved (meta+m to cycle)"
+        ));
+        assert!(is_antigravity_mode_hint("Auto mode: edits & safe…"));
+        assert!(!is_antigravity_mode_hint("Plan mo..."));
+        assert!(!is_antigravity_mode_hint(
+            "auto mode: lower case (x to cycle)"
+        ));
+        assert!(!is_antigravity_mode_hint("Two words mode: x (y to cycle)"));
+        assert!(!is_antigravity_mode_hint("Plan mode: no ending"));
     }
 
     #[test]
