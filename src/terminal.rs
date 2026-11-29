@@ -562,11 +562,11 @@ fn normalize_terminal_mode_for_launch(
             kitty_socket = resolve_kitty_remote_socket(&kitty_socket);
         }
     } else if run_here {
-        if let Some(detected) = detect_terminal_from_env() {
-            terminal_mode = detected;
-        } else if terminal_mode == "here" {
-            terminal_mode = "default".to_string();
-        }
+        // The agent runs in this terminal, so only the terminal detected here
+        // can close its pane on kill. A configured or requested preset names
+        // where new windows open; recording it would have kill try to close a
+        // pane in a terminal the agent never ran in.
+        terminal_mode = detect_terminal_from_env().unwrap_or_else(|| "default".to_string());
     }
 
     (terminal_mode, kitty_socket)
@@ -3915,6 +3915,23 @@ mod tests {
 
         assert_eq!(mode, "kitty-split");
         assert_eq!(socket, "unix:/tmp/kitty-test");
+    }
+
+    #[test]
+    #[serial]
+    fn test_run_here_records_only_the_detected_terminal() {
+        let _env = EnvVarGuard::remove(TERMINAL_CONTEXT_VARS);
+        let _detect = EnvVarGuard::remove(DETECT_ONLY_VARS);
+
+        // Undetected terminal: the configured preset was never used.
+        let (mode, _) = normalize_terminal_mode_for_launch("kitty".to_string(), false, true);
+        assert_eq!(mode, "default");
+
+        unsafe {
+            std::env::set_var("TMUX_PANE", "%3");
+        }
+        let (mode, _) = normalize_terminal_mode_for_launch("kitty".to_string(), false, true);
+        assert_eq!(mode, "tmux-split");
     }
 
     #[test]
