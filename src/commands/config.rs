@@ -792,15 +792,15 @@ pub fn cmd_config(db: &HcomDb, args: &ConfigArgs, ctx: Option<&CommandContext>) 
         .chain(args.extra.iter().cloned())
         .collect();
 
-    // --setup: only valid with 'terminal kitty' (C4 fix)
+    // --setup: only for terminals hcom can configure
     if setup_mode {
         let positional: Vec<&String> = argv.iter().filter(|a| !a.starts_with('-')).collect();
-        let is_kitty_terminal = positional.len() >= 2
+        let has_setup = positional.len() >= 2
             && positional[0] == "terminal"
-            && positional[1].starts_with("kitty");
-        if !is_kitty_terminal {
+            && (positional[1].starts_with("kitty") || positional[1].starts_with("rex"));
+        if !has_setup {
             eprintln!(
-                "Error: --setup is only valid with kitty: hcom config terminal kitty --setup"
+                "Error: --setup is only valid with kitty or rex: hcom config terminal <kitty|rex> --setup"
             );
             return 1;
         }
@@ -1574,6 +1574,7 @@ pub fn terminal_help_text(show_current: bool) -> String {
         ("zellij", "panes"),
         ("waveterm", "blocks"),
         ("herdr", "panes"),
+        ("rex", "tabs (--setup: resume after restart)"),
     ];
     const MANAGED_VARIANTS: &[(&str, &[&str])] = &[
         ("kitty", &["kitty-window", "kitty-tab", "kitty-split"]),
@@ -1586,6 +1587,7 @@ pub fn terminal_help_text(show_current: bool) -> String {
             &["wezterm-window", "wezterm-tab", "wezterm-split"],
         ),
         ("tmux", &["tmux-split"]),
+        ("rex", &["rex-split"]),
     ];
 
     let all_managed: std::collections::HashSet<&str> = {
@@ -1935,9 +1937,16 @@ fn config_terminal(argv: &[String], setup_mode: bool) -> i32 {
             println!("Terminal set to: {preset_name}");
             if preset_name.starts_with("kitty") {
                 if setup_mode {
-                    kitty_setup();
-                } else {
-                    show_kitty_status(preset_name);
+                    return kitty_setup();
+                }
+                show_kitty_status(preset_name);
+            } else if preset_name.starts_with("rex") {
+                if setup_mode {
+                    return rex_setup();
+                }
+                if !crate::terminal::rex_trusts_hcom() {
+                    println!("  Agents won't resume after Rex restarts until Rex trusts hcom");
+                    println!("  Run: hcom config terminal {preset_name} --setup");
                 }
             }
             0
@@ -2093,6 +2102,68 @@ fn kitty_setup() -> i32 {
         println!("  {line}");
     }
     println!("\nRestart kitty to apply changes");
+    0
+}
+
+/// Add the rule that lets Rex resume hcom agents (`hcom r <name>`) to its
+/// config, then have the running server read it.
+fn rex_setup() -> i32 {
+    let Some(before) = crate::terminal::rex_config() else {
+        eprintln!("Error: Rex not found (no rex command on PATH or in Rex.app)");
+        return 1;
+    };
+    if before.trusts_hcom {
+        println!("Rex already resumes hcom agents");
+        return 0;
+    }
+    let conf = before.path;
+    let original = std::fs::read(&conf).ok();
+    let rule = crate::terminal::REX_TRUST_RULE;
+    let mut text = original
+        .as_deref()
+        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+        .unwrap_or_default();
+    if !text.is_empty() {
+        text.push_str(if text.ends_with('\n') { "\n" } else { "\n\n" });
+    }
+    text.push_str("-- Added by hcom: resume hcom agents after Rex restarts\n");
+    text.push_str(rule);
+    text.push('\n');
+    let written = conf
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&conf, &text));
+    if let Err(e) = written {
+        eprintln!("Error: Failed to write {}: {e}", conf.display());
+        return 1;
+    }
+
+    // A file can end in a way that leaves the appended line out, such as a
+    // `return`. Put it back as it was rather than leave Rex a broken file.
+    let after = crate::terminal::rex_config();
+    if !after.as_ref().is_some_and(|config| config.trusts_hcom) {
+        let _ = match &original {
+            Some(bytes) => std::fs::write(&conf, bytes),
+            None => std::fs::remove_file(&conf),
+        };
+        eprintln!(
+            "Error: Rex didn't load the rule from {}; left the file as it was",
+            conf.display()
+        );
+        for diagnostic in after.iter().flat_map(|c| &c.diagnostics) {
+            eprintln!("  {diagnostic}");
+        }
+        eprintln!("Add it yourself where Rex will run it:\n  {rule}");
+        return 1;
+    }
+
+    println!("Added to {}:", conf.display());
+    println!("  {rule}");
+    if crate::terminal::rex_reload_config() {
+        println!("Rex reloaded its config");
+    } else {
+        println!("Rex reads it when its server next starts (or run: rex config reload)");
+    }
     0
 }
 

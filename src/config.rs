@@ -1839,6 +1839,7 @@ mod tests {
             "tmux",
             "alacritty",
             "ptyxis",
+            "rex",
             "terminal.app",
             "iterm",
         ] {

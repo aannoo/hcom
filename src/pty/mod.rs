@@ -13,6 +13,8 @@ mod console_input;
 #[cfg(unix)]
 mod forward;
 mod inject;
+#[cfg(unix)]
+mod program_resume;
 pub mod screen;
 #[cfg(any(unix, windows))]
 mod shared;
@@ -629,7 +631,7 @@ pub struct Proxy {
     config: ProxyConfig,
     pty_master: OwnedFd,
     child: Child,
-    _terminal_guard: TerminalGuard,
+    terminal_guard: TerminalGuard,
     screen: ScreenTracker,
     inject_server: InjectServer,
     last_user_input: Instant,
@@ -687,6 +689,7 @@ impl Proxy {
                         .iter()
                         .map(|(k, v)| (k.as_str(), v.as_str())),
                 )
+                .env_remove(program_resume::TOKEN_ENV)
                 .pre_exec(move || {
                     // Create new session
                     if libc::setsid() == -1 {
@@ -806,7 +809,7 @@ impl Proxy {
             config,
             pty_master: pty.master,
             child,
-            _terminal_guard: terminal_guard,
+            terminal_guard,
             screen,
             inject_server,
             last_user_input: Instant::now(),
@@ -836,6 +839,13 @@ impl Proxy {
 
         // Check if stdout is a TTY before writing escape sequences
         let stdout_is_tty = unsafe { libc::isatty(libc::STDOUT_FILENO) == 1 };
+        let mut resume = stdout_is_tty
+            .then(program_resume::ResumeReporter::from_env)
+            .flatten();
+        let launch_parent = self
+            .terminal_guard
+            .took_foreground()
+            .then(nix::unistd::getppid);
 
         let mut buf = [0u8; 65536];
         let mut ready_signaled = false;
@@ -898,6 +908,13 @@ impl Proxy {
             if SIGHUP_RECEIVED.swap(false, Ordering::AcqRel) {
                 // Terminal closed - break to trigger cleanup (Drop runs)
                 // Don't forward SIGHUP to child - it will get its own when terminal closes
+                EXIT_WAS_KILLED.store(true, Ordering::Release);
+                break;
+            }
+            // Out of the job's process group, a signal to the job (`kill %1`,
+            // `timeout`) reaches the launch script but not us. Its death
+            // reparents us: go with it.
+            if launch_parent.is_some_and(|parent| nix::unistd::getppid() != parent) {
                 EXIT_WAS_KILLED.store(true, Ordering::Release);
                 break;
             }
@@ -998,6 +1015,10 @@ impl Proxy {
             } else {
                 10000u16 // 10s, allows runtime debug flag check
             };
+            // Notice a dead launch script within a second (see `launch_parent`).
+            if launch_parent.is_some() {
+                poll_timeout = poll_timeout.min(1000);
+            }
             // During a one-iteration listener backoff (macOS spurious POLLIN workaround)
             // the inject listener is excluded from the poll set. Cap the timeout short
             // so an inject connection arriving while we're backed off doesn't wait the
@@ -1471,6 +1492,18 @@ impl Proxy {
                     last_written_status = status;
                 }
             }
+
+            // Same safe point for the resume report, which the title mode
+            // doesn't govern. A rebind to another name reports again.
+            if let Some(reporter) = resume.as_mut()
+                && !output_eof
+                && terminal_output.len() + output_writer.len() < QUEUE_LIMIT
+                && title_write_safe(pending_utf8, pending_escape)
+                && let Ok(name) = self.current_name.read()
+                && let Some(report) = reporter.report(&name)
+            {
+                terminal_output.push(report.as_bytes());
+            }
         }
 
         // Normal EOF drains through the control loop above. Forced termination
@@ -1481,6 +1514,16 @@ impl Proxy {
         // screen model, preserving the tool's final error for launch failure
         // diagnostics even after the terminal pane closes.
         let exit_code = self.drain_and_wait_child()?;
+
+        // The tool ended on its own, so the user ended the agent. A signal
+        // means the terminal is going away, which is what the record is for.
+        if !EXIT_WAS_KILLED.load(Ordering::Acquire)
+            && let Some(clear) = resume.as_ref().and_then(|r| r.clear())
+        {
+            let mut stdout = io::stdout();
+            let _ = io::Write::write_all(&mut stdout, clear.as_bytes());
+            let _ = io::Write::flush(&mut stdout);
+        }
 
         if !EXIT_WAS_KILLED.load(Ordering::Acquire) {
             // A crash prints its error above the stack trace, so keep a long tail.

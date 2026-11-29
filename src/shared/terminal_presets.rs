@@ -160,6 +160,18 @@ const KITTY_WINDOW_OPEN: &[&str] = &[
     "{script}",
 ];
 
+/// The close never starts a Rex server: one that isn't running has no pane to close.
+const fn rex(open: ArgvTemplate) -> TerminalPreset {
+    p(
+        Some("rex"),
+        None,
+        argv(open),
+        argv(&["rex", "block", "close", "--autostart=false", "{pane_id}"]),
+        Some("REX_BLOCK"),
+        DL,
+    )
+}
+
 pub static TERMINAL_PRESETS: LazyLock<Vec<(&'static str, TerminalPreset)>> = LazyLock::new(|| {
     vec![
         // macOS native
@@ -629,6 +641,37 @@ pub static TERMINAL_PRESETS: LazyLock<Vec<(&'static str, TerminalPreset)>> = Laz
                 DL,
             ),
         ),
+        // Rex. `rex run` opens a tab in the launcher's session and `rex split`
+        // a pane beside the launcher's (see `launch_terminal`), without taking
+        // focus from whatever the user is typing in. The CLI finds the session from
+        // `REX_BLOCK`, which `spawn_terminal_process` keeps for it. Both print
+        // the new block's ID, and Rex sets `REX_BLOCK` inside it.
+        (
+            "rex",
+            rex(&[
+                "rex",
+                "run",
+                "--focus=false",
+                "--label",
+                "{instance_name}",
+                "--",
+                "bash",
+                "{script}",
+            ]),
+        ),
+        (
+            "rex-split",
+            rex(&[
+                "rex",
+                "split",
+                "--focus=false",
+                "--label",
+                "{instance_name}",
+                "--",
+                "bash",
+                "{script}",
+            ]),
+        ),
         // Herdr workspace manager. Launched natively in two steps (see
         // `launch_herdr_two_step` in `terminal.rs`): first this `tab create`
         // opens a pane (its stdout JSON carries the pane id), then
@@ -699,6 +742,7 @@ pub const TERMINAL_ENV_MAP: &[(&str, &str)] = &[
     ("CMUX_WORKSPACE_ID", "cmux"),
     ("TMUX_PANE", "tmux-split"),
     ("ZELLIJ_PANE_ID", "zellij"),
+    ("REX_BLOCK", "rex"),
     // GPU/rich terminals with split APIs
     ("WEZTERM_PANE", "wezterm-split"),
     ("KITTY_WINDOW_ID", "kitty-split"),
@@ -721,7 +765,7 @@ mod tests {
 
     #[test]
     fn test_terminal_presets_count() {
-        assert_eq!(TERMINAL_PRESETS.len(), 32);
+        assert_eq!(TERMINAL_PRESETS.len(), 34);
     }
 
     #[test]

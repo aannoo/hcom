@@ -123,6 +123,24 @@ pub fn print_launch_tips(db: &HcomDb, ctx: LaunchTipsContext<'_>) {
         ctx.terminal_mode
     ));
 
+    // Only for a configured Rex terminal: --setup also sets the terminal, and
+    // following the tip shouldn't turn auto-detection off.
+    let configured = crate::config::load_config_snapshot().core.terminal;
+    if ctx.terminal_mode.starts_with("rex")
+        && configured.starts_with("rex")
+        && !crate::terminal::rex_trusts_hcom()
+    {
+        once(
+            db,
+            &mut tips,
+            ctx.launcher_name,
+            "terminal:rex_resume",
+            &format!(
+                "[tip] Let Rex resume agents after it restarts: hcom config terminal {configured} --setup"
+            ),
+        );
+    }
+
     // --- Always-shown (batch-specific) ---
 
     if let Some(t) = ctx.tag {

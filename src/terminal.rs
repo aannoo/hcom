@@ -99,20 +99,20 @@ fn format_command_with_env(env: &[(&str, &str)], argv: &[String]) -> String {
     format!("{assignments}{command}")
 }
 
-/// True if `argv` runs the herdr CLI (`herdr`, `herdr.exe` or a full path).
-fn is_herdr_argv(argv: &[String]) -> bool {
+/// True if `argv` runs the `name` CLI (`name`, `name.exe` or a full path).
+fn argv_runs(argv: &[String], name: &str) -> bool {
     argv.first()
         .and_then(|bin| std::path::Path::new(bin).file_stem())
         .and_then(|stem| stem.to_str())
-        .is_some_and(|stem| stem.eq_ignore_ascii_case("herdr"))
+        .is_some_and(|stem| stem.eq_ignore_ascii_case(name))
 }
 
-/// True if `argv` runs the wezterm CLI (`wezterm`, `wezterm.exe` or a full path).
+fn is_herdr_argv(argv: &[String]) -> bool {
+    argv_runs(argv, "herdr")
+}
+
 fn is_wezterm_argv(argv: &[String]) -> bool {
-    argv.first()
-        .and_then(|bin| std::path::Path::new(bin).file_stem())
-        .and_then(|stem| stem.to_str())
-        .is_some_and(|stem| stem.eq_ignore_ascii_case("wezterm"))
+    argv_runs(argv, "wezterm")
 }
 
 /// True if `argv` runs the tmux CLI (`tmux` or a full path).
@@ -261,6 +261,10 @@ pub(crate) const TERMINAL_CONTEXT_VARS: &[&str] = &[
     "KITTY_LISTEN_ON",
     "WEZTERM_PANE",
     "WAVETERM_BLOCKID",
+    // `rex` gets its pane back in `spawn_terminal_process`. The resume token
+    // belongs to this pane's pty and must not reach another terminal.
+    "REX_BLOCK",
+    "OSC7577_TOKEN",
     // Bare terminal emulators
     "GHOSTTY_RESOURCES_DIR",
     "ITERM_SESSION_ID",
@@ -870,6 +874,9 @@ fn resolve_binary_path(binary: &str, app_name: Option<&str>, preset_name: &str) 
     if which_bin(binary).is_some() {
         return None; // Already on PATH
     }
+    if binary == "rex" {
+        return rex_cli_path();
+    }
     if !cfg!(target_os = "macos") {
         return None;
     }
@@ -880,6 +887,112 @@ fn resolve_binary_path(binary: &str, app_name: Option<&str>, preset_name: &str) 
     } else {
         None
     }
+}
+
+/// The rex CLI when it isn't on PATH. Rex panes name its directory in
+/// `REX_BIN_DIR`. On macOS it also ships inside the server app, never as
+/// `Rex.app/Contents/MacOS/rex`: on a case-insensitive volume that is the app.
+fn rex_cli_path() -> Option<String> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("REX_BIN_DIR")
+        .map(PathBuf::from)
+        .into_iter()
+        .collect();
+    if cfg!(target_os = "macos") {
+        if let Some(home) = dirs::home_dir() {
+            dirs.push(home.join(
+                "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS",
+            ));
+        }
+        dirs.push(PathBuf::from(
+            "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS",
+        ));
+    }
+    dirs.into_iter()
+        .map(|dir| dir.join("rex"))
+        .find(|path| path.is_file())
+        .map(|path| path.to_string_lossy().into_owned())
+}
+
+/// The rule that lets Rex resume agents from the `hcom r <name>` that `hcom pty`
+/// reports (OSC 7577). Base names are `[a-z0-9_]+`, which `rex.match.id` covers.
+pub const REX_TRUST_RULE: &str =
+    r#"rex.set("resume.trust.hcom", { command = { "hcom", "r", rex.match.id } })"#;
+
+/// The rex CLI, on PATH or where Rex installs it.
+pub fn rex_cli() -> Option<String> {
+    which_bin("rex").or_else(rex_cli_path)
+}
+
+/// What Rex makes of its config file, from `rex config check`.
+pub struct RexConfig {
+    /// The file Rex reads.
+    pub path: PathBuf,
+    /// A resume rule named `hcom` is in force.
+    pub trusts_hcom: bool,
+    /// Errors and warnings, as `source: message`.
+    pub diagnostics: Vec<String>,
+}
+
+/// Ask Rex, so comments, `require`d files and mistakes in the file count as
+/// Rex counts them. `None` without a rex CLI.
+pub fn rex_config() -> Option<RexConfig> {
+    let output = Command::new(rex_cli()?)
+        .args(["config", "check", "--json", "--autostart=false"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    parse_rex_config(&output.stdout)
+}
+
+fn parse_rex_config(json: &[u8]) -> Option<RexConfig> {
+    let value: serde_json::Value = serde_json::from_slice(json).ok()?;
+    let path = PathBuf::from(value.get("path")?.as_str()?);
+    let trusts_hcom = value
+        .get("resume_rules")
+        .and_then(|rules| rules.as_array())
+        .is_some_and(|rules| {
+            rules
+                .iter()
+                .any(|rule| rule.get("name").and_then(|n| n.as_str()) == Some("hcom"))
+        });
+    let diagnostics = value
+        .get("diagnostics")
+        .and_then(|d| d.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .map(|d| {
+                    let field = |k| d.get(k).and_then(|v| v.as_str()).unwrap_or("");
+                    format!("{}: {}", field("source"), field("message"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(RexConfig {
+        path,
+        trusts_hcom,
+        diagnostics,
+    })
+}
+
+/// Whether Rex has a trust rule for hcom in force.
+pub fn rex_trusts_hcom() -> bool {
+    rex_config().is_some_and(|config| config.trusts_hcom)
+}
+
+/// Have a running Rex server read its config again. Never starts one.
+pub fn rex_reload_config() -> bool {
+    let Some(rex) = rex_cli() else {
+        return false;
+    };
+    Command::new(rex)
+        .args(["config", "reload", "--autostart=false"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 /// True if `tok` names a bash-family interpreter — its file stem is `bash`
@@ -972,13 +1085,17 @@ pub fn resolve_terminal_open_argv(preset_name: &str) -> Option<Vec<String>> {
     let mut open_argv = merged.open_argv(cfg!(windows));
     let app_name = merged.app_name.as_deref().unwrap_or(preset_name);
 
+    // App bundles are macOS-only, but `resolve_binary_path` also finds a rex
+    // that isn't on PATH elsewhere.
     if let Some(ref binary) = merged.binary
         && which_bin(binary).is_none()
-        && cfg!(target_os = "macos")
     {
         // New-window presets have hardcoded fallbacks using `open -a`
         for &(name, fallback) in MACOS_APP_FALLBACKS {
-            if name == preset_name && find_macos_app(app_name).is_some() {
+            if cfg!(target_os = "macos")
+                && name == preset_name
+                && find_macos_app(app_name).is_some()
+            {
                 let mut argv: Vec<String> = fallback.iter().map(|s| s.to_string()).collect();
                 rewrite_macos_open_app_argv(&mut argv, app_name);
                 return Some(argv);
@@ -1207,8 +1324,7 @@ pub fn is_preset_available(name: &str) -> bool {
     let app_name = preset.app_name.as_deref();
     match preset.binary.as_deref() {
         Some(binary) => {
-            which_bin(binary).is_some()
-                || (macos && resolve_binary_path(binary, app_name, name).is_some())
+            which_bin(binary).is_some() || resolve_binary_path(binary, app_name, name).is_some()
         }
         None if macos && crate::shared::terminal_presets::get_terminal_preset(name).is_some() => {
             find_macos_app(app_name.unwrap_or(name)).is_some()
@@ -2046,6 +2162,7 @@ fn is_external_terminal_launcher(argv: &[String]) -> bool {
             | "wt"
             | "mintty"
             | "herdr"
+            | "rex"
     )
 }
 
@@ -2165,7 +2282,13 @@ fn validate_terminal_launch_output(
 }
 
 fn spawn_terminal_process(argv: &[String], inside_ai_tool: bool) -> Result<(bool, String)> {
-    let launcher_env = get_launcher_env();
+    let mut launcher_env = get_launcher_env();
+    // The rex CLI opens tabs in the session that holds the caller's pane.
+    if argv_runs(argv, "rex")
+        && let Ok(block) = std::env::var("REX_BLOCK")
+    {
+        launcher_env.insert("REX_BLOCK".to_string(), block);
+    }
     let env_vec: Vec<(String, String)> = launcher_env.into_iter().collect();
 
     #[cfg(windows)]
@@ -2260,9 +2383,8 @@ fn opens_own_window(argv: &[String]) -> bool {
         .unwrap_or("");
     match stem {
         "wezterm" => argv.get(1).map(String::as_str) != Some("cli"),
-        "kitten" | "tmux" | "zellij" | "cmux" | "herdr" | "wsh" | "open" | "ttab" | "osascript" => {
-            false
-        }
+        "kitten" | "tmux" | "zellij" | "cmux" | "herdr" | "rex" | "wsh" | "open" | "ttab"
+        | "osascript" => false,
         // Terminal emulators and unknown custom commands may block.
         _ => true,
     }
@@ -2689,6 +2811,15 @@ pub fn launch_terminal(
             && !pane.is_empty()
         {
             splice_wezterm_target(&mut argv, &pane, wezterm_list_panes);
+        }
+        // `rex split` splits the focused pane by default, which may be one the
+        // user is working in elsewhere. Split the launcher's own pane.
+        if terminal_mode == "rex-split"
+            && let Ok(block) = std::env::var("REX_BLOCK")
+            && !block.is_empty()
+            && let Some(at) = argv.iter().position(|arg| arg == "split")
+        {
+            argv.splice(at + 1..at + 1, ["-b".to_string(), block]);
         }
         Some(argv)
     } else {
@@ -3933,6 +4064,71 @@ mod tests {
         }
 
         assert_eq!(detect_terminal_from_env().as_deref(), Some("ptyxis"));
+    }
+
+    #[test]
+    #[serial]
+    fn test_detect_terminal_from_rex_block() {
+        let _env = EnvVarGuard::remove(TERMINAL_CONTEXT_VARS);
+        let _detect = EnvVarGuard::remove(DETECT_ONLY_VARS);
+        unsafe {
+            std::env::set_var("REX_BLOCK", "block:01a223f5-95fb-7989-b3b6-12823f237ac8");
+        }
+
+        assert_eq!(detect_terminal_from_env().as_deref(), Some("rex"));
+    }
+
+    #[test]
+    fn test_launcher_env_strips_rex_pane_and_resume_token() {
+        let env = get_launcher_env_from(vec![
+            ("REX_BLOCK".into(), "block:abc".into()),
+            ("OSC7577_TOKEN".into(), "secret".into()),
+            ("REX_SERVER".into(), "unix:///tmp/rex.sock".into()),
+        ]);
+        assert!(!env.contains_key("REX_BLOCK"));
+        assert!(!env.contains_key("OSC7577_TOKEN"));
+        assert_eq!(
+            env.get("REX_SERVER").map(String::as_str),
+            Some("unix:///tmp/rex.sock")
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn test_rex_cli_path_prefers_rex_bin_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let rex = dir.path().join("rex");
+        fs::write(&rex, "").unwrap();
+        let _env = EnvVarGuard::set("REX_BIN_DIR", dir.path().to_str().unwrap());
+
+        assert_eq!(rex_cli_path(), Some(rex.to_string_lossy().into_owned()));
+    }
+
+    #[test]
+    fn test_parse_rex_config_reads_rules_and_diagnostics() {
+        let json = br#"{"path":"/home/u/.config/rex/init.lua","resume_rules":[{"name":"claude"},{"name":"hcom"}],"diagnostics":[{"severity":"error","source":"init.lua:3","message":"syntax error near 'rex'"}]}"#;
+        let config = parse_rex_config(json).unwrap();
+        assert_eq!(config.path, PathBuf::from("/home/u/.config/rex/init.lua"));
+        assert!(config.trusts_hcom);
+        assert_eq!(config.diagnostics, ["init.lua:3: syntax error near 'rex'"]);
+
+        let json = br#"{"path":"/x/init.lua","resume_rules":[{"name":"claude"}],"diagnostics":[]}"#;
+        assert!(!parse_rex_config(json).unwrap().trusts_hcom);
+    }
+
+    #[test]
+    fn test_rex_presets_open_with_rex_cli_and_close_by_block() {
+        for (name, verb) in [("rex", "run"), ("rex-split", "split")] {
+            let preset = crate::shared::terminal_presets::get_terminal_preset(name).unwrap();
+            let open = preset.open.select(false).unwrap();
+            assert_eq!(&open[..2], &["rex", verb]);
+            assert_eq!(&open[open.len() - 3..], &["--", "bash", "{script}"]);
+            assert_eq!(preset.pane_id_env, Some("REX_BLOCK"));
+            assert_eq!(
+                preset.close.select(false),
+                Some(&["rex", "block", "close", "--autostart=false", "{pane_id}"] as ArgvTemplate)
+            );
+        }
     }
 
     #[test]
