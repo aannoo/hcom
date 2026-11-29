@@ -2,6 +2,29 @@
 
 UTC release dates from [PyPI](https://pypi.org/project/hcom/#history).
 
+## Unreleased
+
+### Added
+
+- Added `rex` and `rex-split` terminal presets for the Rex terminal. Agents open in a new tab of the launcher's Rex session or beside the launcher's pane without taking focus, the preset is auto-detected inside Rex, and `hcom kill` closes the pane. Rex resumes agents with `hcom r <name>` after a restart once it trusts hcom: run `hcom config terminal rex --setup`.
+- Added `ghostty-split`, `ghostty-tab` and `ghostty-window` presets on macOS, driven through Ghostty's scripting API, so `hcom kill` closes the pane. `ghostty` now splits the launcher's tab, or opens a tab from outside Ghostty, instead of starting a new Ghostty instance per agent. If macOS Automation access is refused, the launch falls back to the old behavior and says the window is unmanaged.
+
+### Changed
+
+- Made `hcom pty` lead the terminal's foreground process group, so terminals that name a pane after its foreground process show hcom's title instead of `bash`.
+- Made kitty tab and split launches keep focus only while kitty has it; with another app focused, `--keep-focus` raised kitty.
+- Showed the terminal a launch will actually use in the launch preview.
+
+### Fixed
+
+- Fixed agents that were killed or crashed leaving the terminal in alternate screen, mouse reporting, bracketed paste, kitty keyboard or other modes they had switched on.
+- Fixed `hcom kill` reporting a failed close for agents launched in the current terminal when the configured terminal preset wasn't the one they ran in.
+- Fixed Ghostty launches on Linux, and auto-detection rejecting Ghostty when it has no usable launcher.
+- Fixed `hcom kill` missing the pane of a preset whose launcher reports its pane ID late, and cmux and herdr showing as unmanaged.
+- Fixed kitty launches failing on a stale `KITTY_LISTEN_ON`, splitting into another kitty instance's window, and erroring inside kitty without remote control instead of opening a tab or window. `hcom config terminal kitty --setup` now finds kitty's real socket (kitty appends `-PID` to `listen_on`), reads `allow_remote_control` the way kitty does, creates kitty.conf if missing, and exits non-zero on failure.
+- Fixed a slow-booting Claude agent being reported as "never connected" by the mod health check and then rejecting every hook.
+- Fixed Antigravity delivery blocking on an idle agent because its mode hint (`Auto mode: … to cycle)`) read as a typed draft.
+
 ## 0.7.31 — 2026-10-21
 
 ### Breaking changes
