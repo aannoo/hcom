@@ -21,6 +21,8 @@ mod shared;
 #[cfg(windows)]
 mod stdout_queue;
 #[cfg(unix)]
+mod term_modes;
+#[cfg(unix)]
 mod terminal;
 #[cfg(windows)]
 mod trace;
@@ -67,6 +69,8 @@ use forward::{ChildInput, InputOrigin, PendingWrite, QUEUE_LIMIT, TerminalOutput
 use inject::InjectServer;
 #[cfg(unix)]
 use screen::ScreenTracker;
+#[cfg(unix)]
+use term_modes::TerminalModes;
 #[cfg(unix)]
 use terminal::TerminalGuard;
 
@@ -875,6 +879,10 @@ impl Proxy {
         // Stateful title OSC filter — strips tool's title sequences across read boundaries
         let mut title_filter = TitleOscFilter::new();
 
+        // Modes the child switched on in the terminal, undone when it's gone.
+        let mut terminal_modes = TerminalModes::default();
+        let mut terminal_gone = false;
+
         // Whether to include stdin in the poll set. Set to false when stdin is a non-TTY
         // that reaches EOF (e.g. /dev/null in headless mode), to avoid busy-waiting.
         let mut poll_stdin = true;
@@ -909,6 +917,7 @@ impl Proxy {
                 // Terminal closed - break to trigger cleanup (Drop runs)
                 // Don't forward SIGHUP to child - it will get its own when terminal closes
                 EXIT_WAS_KILLED.store(true, Ordering::Release);
+                terminal_gone = true;
                 break;
             }
             // Out of the job's process group, a signal to the job (`kill %1`,
@@ -931,6 +940,7 @@ impl Proxy {
 
             child_exited |= self.child.try_wait()?.is_some();
             if output_writer.pump(&mut terminal_output).is_err() {
+                terminal_gone = true;
                 break; // Terminal closed: preserve the existing cleanup path.
             }
             if output_eof && terminal_output.is_empty() && output_writer.len() == 0 {
@@ -1128,6 +1138,7 @@ impl Proxy {
                 .is_some_and(|events| events.contains(PollFlags::POLLIN))
                 && output_writer.pump(&mut terminal_output).is_err()
             {
+                terminal_gone = true;
                 break;
             }
             if let Some(idx) = master_idx
@@ -1231,6 +1242,7 @@ impl Proxy {
 
                     // Single write of all coalesced data
                     if !coalesced.is_empty() {
+                        terminal_modes.observe(&coalesced);
                         terminal_output.push(&coalesced);
                         pending_utf8 = pending_utf8_bytes(&coalesced);
                         pending_escape = if coalesced.contains(&0x1b) {
@@ -1308,7 +1320,9 @@ impl Proxy {
 
                     if hit_eof {
                         output_eof = true;
-                        terminal_output.push(&title_filter.flush());
+                        let held = title_filter.flush();
+                        terminal_modes.observe(&held);
+                        terminal_output.push(&held);
                     }
                     if let Some(e) = hit_error {
                         bail!("read from pty failed: {}", e);
@@ -1330,6 +1344,7 @@ impl Proxy {
                     if nix::unistd::isatty(unsafe { BorrowedFd::borrow_raw(stdin_raw) })
                         .unwrap_or(false)
                     {
+                        terminal_gone = true;
                         break;
                     }
                     // Non-TTY stdin (e.g. /dev/null or a closed pipe) is not a
@@ -1509,8 +1524,18 @@ impl Proxy {
         // Normal EOF drains through the control loop above. Forced termination
         // or a disconnected terminal may abandon output rather than delay exit.
 
-        // Reap first so EOF/HUP races cannot make try_wait() miss a fast child
-        // exit. drain_and_wait_child also feeds trailing PTY bytes into the
+        // A tool killed or crashed mid-session never switched off what it
+        // turned on; the shell taking the terminal back would inherit mouse
+        // reporting, its keyboard protocol, the alternate screen. Nothing more
+        // of the child's reaches the terminal, so this need not wait for the
+        // child to be reaped, which can take seconds after SIGTERM.
+        if stdout_is_tty && !terminal_gone {
+            terminal_output.push(&terminal_modes.restore());
+            flush_terminal_output(&output_writer, &mut terminal_output);
+        }
+
+        // Reap before the exit checks so EOF/HUP races cannot make try_wait()
+        // miss a fast child exit. drain_and_wait_child also feeds trailing PTY bytes into the
         // screen model, preserving the tool's final error for launch failure
         // diagnostics even after the terminal pane closes.
         let exit_code = self.drain_and_wait_child()?;
@@ -1722,6 +1747,25 @@ impl Drop for Proxy {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
         }
+    }
+}
+
+/// Write what is still queued for the terminal, giving up after a short wait so
+/// a stalled terminal cannot hold up exit.
+#[cfg(unix)]
+fn flush_terminal_output(writer: &TerminalOutput, queue: &mut PendingWrite) {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        if writer.pump(queue).is_err() || (queue.is_empty() && writer.len() == 0) {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        let mut wake = [PollFd::new(writer.wake_fd(), PollFlags::POLLIN)];
+        let wait_ms = remaining.as_millis().min(u16::MAX as u128) as u16;
+        let _ = poll(&mut wake, PollTimeout::from(wait_ms));
     }
 }
 
