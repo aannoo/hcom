@@ -890,7 +890,6 @@ use crate::tools::args_common::shell_quote;
 /// `hcom list --stopped [name] [--all] [--last N]` — show stopped instances from life events.
 /// Without a name: shows recent stopped (default last 20, use --all for unlimited).
 /// With a name: shows details for that specific stopped instance.
-/// Uses human-friendly formatting rather than raw JSON for readability.
 fn cmd_list_stopped(db: &HcomDb, args: &ListArgs) -> i32 {
     use rusqlite::params;
 
@@ -956,10 +955,13 @@ fn cmd_list_stopped(db: &HcomDb, args: &ListArgs) -> i32 {
     .collect();
 
     if entries.is_empty() {
-        if let Some(name) = filter_name {
-            println!("No stopped events found for '{name}'");
-        } else {
-            println!("No recently stopped agents (last 60m)");
+        match (args.json, filter_name) {
+            (true, Some(name)) => {
+                println!("{}", serde_json::json!({"name": name, "stopped": false}));
+            }
+            (true, None) => println!("[]"),
+            (false, Some(name)) => println!("No stopped events found for '{name}'"),
+            (false, None) => println!("No recently stopped agents (last 60m)"),
         }
         return 0;
     }
@@ -1049,6 +1051,24 @@ fn cmd_list_stopped(db: &HcomDb, args: &ListArgs) -> i32 {
                 println!("    {age} ago  [{reason}{by_part}]{marker}");
             }
         }
+    } else if args.json {
+        let rows: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                let data: serde_json::Value = serde_json::from_str(&entry.data).unwrap_or_default();
+                let snapshot = &data["snapshot"];
+                serde_json::json!({
+                    "name": entry.instance,
+                    "timestamp": entry.timestamp,
+                    "tool": snapshot["tool"].as_str().unwrap_or("?"),
+                    "tag": snapshot["tag"].as_str().unwrap_or(""),
+                    "reason": data["reason"].as_str().unwrap_or(""),
+                    "by": data["by"].as_str().unwrap_or(""),
+                    "directory": snapshot["directory"].as_str().unwrap_or(""),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::Value::Array(rows));
     } else {
         // Summary table
         let header = if show_all {
