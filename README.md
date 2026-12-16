@@ -202,7 +202,9 @@ hcom f <session_id>   # Fork a session in hcom
 Run `hcom dsh web` with the `dsh` CLI on PATH. Start a new chat in that
 dedicated Web process. The first new root agent owns the mailbox for the
 life of the chat. Use one process per participant and keep the Web sign-in
-URL private. Incoming mail can start a model turn and consume API credits.
+URL private. DSH output is shown only on the interactive terminal, so it
+does not appear in startup logs or `hcom term`. Incoming mail can start a
+model turn and consume API credits.
 
 The Cordis plugin loads through a per-run `--patch`. It queues mail when the
 agent is idle and advances the read cursor when DSH records the input.

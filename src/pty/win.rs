@@ -584,7 +584,10 @@ impl Proxy {
             // then captures the launch-failure tail and does a final snapshot.
         });
 
-        let stdout = StdoutQueue::spawn(std::io::stdout(), |b| trace::bytes(Hop::Stdout, b));
+        let trace_target = target.clone();
+        let stdout = StdoutQueue::spawn(std::io::stdout(), move |b| {
+            trace::bytes(Hop::Stdout, trace_target.output_for(b, false))
+        });
         let cutoff = stdout.cutoff();
         let handle = thread::spawn(move || {
             let mut screen =
@@ -695,8 +698,9 @@ impl Proxy {
                     }
                     Ok(data) => {
                         let data = data.as_slice();
-                        trace::bytes(Hop::Output, data);
-                        trace.on_output(data);
+                        let captured = target.output_for(data, false);
+                        trace::bytes(Hop::Output, captured);
+                        trace.on_output(captured);
                         // A genuine keystroke / injected answer flagged a pending
                         // approval for clearing; the reader owns the tracker.
                         if approval_clear_requested.swap(false, Ordering::AcqRel) {
@@ -749,9 +753,9 @@ impl Proxy {
                                 }
                             }
                         }
-                        stdout.write(&scratch[written..]);
+                        stdout.write(target.output_for(&scratch[written..], !headless));
 
-                        screen.process(data);
+                        screen.process(captured);
                         mouse_tracking.store(screen.mouse_tracking() as u8, Ordering::Relaxed);
 
                         // Refresh the `hcom term` snapshot, throttled to ≤10Hz so
