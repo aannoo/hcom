@@ -1006,6 +1006,25 @@ fn bind_sessionstart(
         None
     };
 
+    // Never promote another running conversation from a picker selection.
+    if source == "resume" && ctx.is_launched && ctx.is_pty_mode {
+        let ours = evidence.process_owner.as_deref();
+        if ours.is_none()
+            || evidence
+                .session_owner
+                .as_deref()
+                .is_some_and(|name| Some(name) != ours)
+            || selected_owner.is_some_and(|(name, _, _)| Some(name) != ours)
+        {
+            log::log_warn(
+                "hooks",
+                "sessionstart.resume_conflict",
+                "different or missing process owner",
+            );
+            return (0, String::new());
+        }
+    }
+
     if let Some((owner, bind_failed_event, selected_event)) = selected_owner {
         if let Err(error) = bind_lineage_owner(
             db,
@@ -1037,7 +1056,14 @@ fn bind_sessionstart(
         return bootstrap_for_existing_owner(db, ctx, owner);
     }
 
-    let result_output = match bind_and_bootstrap(db, ctx, session_id, transcript_path, process_id) {
+    let result_output = match bind_and_bootstrap(
+        db,
+        ctx,
+        session_id,
+        transcript_path,
+        process_id,
+        source == "resume",
+    ) {
         Ok(result) => result,
         Err(error) => {
             log::log_error(
@@ -1148,6 +1174,59 @@ fn handle_compact_recovery(
     }))
 }
 
+// Check and bind under one writer lock. In particular, do not fall back
+// to orphan creation after a bind failure or a competing resume.
+fn bind_picker(db: &HcomDb, process: &str, session: &str) -> anyhow::Result<String> {
+    db.with_immediate_transaction(|tx| {
+        let (sid, owner) = db
+            .get_process_binding_full(process)?
+            .ok_or_else(|| anyhow::anyhow!("missing picker process"))?;
+        anyhow::ensure!(sid.as_deref().is_none_or(|id| id == session));
+        anyhow::ensure!(db.get_instance_full(&owner)?.is_some());
+        anyhow::ensure!(
+            db.get_session_binding(session)?
+                .is_none_or(|name| name == owner)
+        );
+        let foreign: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM instances WHERE session_id=?1 AND name<>?2)",
+            rusqlite::params![session, owner],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(!foreign, "conversation already open");
+        let stopped = db.find_stopped_event_by_session_id(session)?;
+        if let Some((name, _)) = &stopped {
+            anyhow::ensure!(
+                name == &owner || db.get_instance_full(name)?.is_none(),
+                "former address in use"
+            );
+        }
+        let bound = instance_binding::bind_session_to_process(db, session, Some(process))
+            .ok_or_else(|| anyhow::anyhow!("picker binding failed"))?;
+        // Recreating the row starts at the launch cursor. For a return in
+        // this PTY, preserve consumed messages up to the old cursor only.
+        // Never advance past a queued request just because it predates stop.
+        if let Some((name, event)) = stopped
+            && name == bound
+            && name != owner
+        {
+            tx.execute(
+                "UPDATE instances SET last_event_id = MAX(last_event_id,
+                    (SELECT json_extract(data, '$.snapshot.last_event_id') FROM events WHERE id=?1))
+                 WHERE name=?2 AND session_id=?3 AND EXISTS (
+                    SELECT 1 FROM events WHERE id=?1 AND instance=?2
+                      AND json_extract(data, '$.reason')='exit:resume'
+                      AND json_extract(data, '$.snapshot.pid')=instances.pid
+                      AND json_extract(data, '$.snapshot.tool')='claude'
+                      AND json_type(data, '$.snapshot.last_event_id')='integer'
+                      AND json_extract(data, '$.snapshot.last_event_id') BETWEEN 0 AND ?1
+                 )",
+                rusqlite::params![event, bound, session],
+            )?;
+        }
+        Ok(bound)
+    })
+}
+
 /// Bind session to process and inject bootstrap for hcom-launched instances.
 fn bind_and_bootstrap(
     db: &HcomDb,
@@ -1155,9 +1234,13 @@ fn bind_and_bootstrap(
     session_id: &str,
     transcript_path: &str,
     process_id: &str,
+    resume: bool,
 ) -> Result<Option<Value>, String> {
-    let mut instance_name =
-        instance_binding::bind_session_to_process(db, session_id, Some(process_id));
+    let mut instance_name = if resume && ctx.is_launched && ctx.is_pty_mode {
+        Some(bind_picker(db, process_id, session_id).map_err(|err| err.to_string())?)
+    } else {
+        instance_binding::bind_session_to_process(db, session_id, Some(process_id))
+    };
 
     // Orphaned PTY: process_id exists but no binding (e.g., after /clear)
     if instance_name.is_none() {
@@ -2050,7 +2133,8 @@ fn handle_sessionend(
     // row to the PTY exit path: it records launch_failed with Claude's own
     // output, then stops the row. Stopping it here first would hand launch
     // waiters a bare `exit:other` instead.
-    if std::env::var("HCOM_PTY_MODE").as_deref() == Ok("1")
+    if reason != "resume"
+        && std::env::var("HCOM_PTY_MODE").as_deref() == Ok("1")
         && std::env::var("HCOM_LAUNCHED").as_deref() == Ok("1")
         && let Ok(batch_id) = std::env::var("HCOM_LAUNCH_BATCH_ID")
         && !common::launch_reached_ready(db, instance_name, &batch_id)
@@ -2065,7 +2149,23 @@ fn handle_sessionend(
         return (0, String::new());
     }
 
-    common::finalize_session(
+    let handoff = (reason == "resume"
+        && std::env::var("HCOM_PTY_MODE").as_deref() == Ok("1")
+        && std::env::var("HCOM_LAUNCHED").as_deref() == Ok("1"))
+    .then(|| {
+        let process = std::env::var("HCOM_PROCESS_ID").ok()?;
+        let (sid, owner) = db.get_process_binding_full(&process).ok()??;
+        let old = db.get_instance_full(instance_name).ok()??;
+        let pid = u32::try_from(old.pid?).ok()?;
+        let identity = old.pid_identity()?;
+        (sid.as_deref() == Some(session_id)
+            && owner == instance_name
+            && old.status_context != "exit:killed"
+            && crate::db::observe_pid_identity(pid).ok()?? == identity)
+            .then_some((process, old, pid, identity))
+    })
+    .flatten();
+    let outcome = common::finalize_session(
         db,
         instance_name,
         reason,
@@ -2076,6 +2176,43 @@ fn handle_sessionend(
         },
     );
 
+    if let Some((process, old, pid, identity)) = handoff
+        && outcome == common::StopOutcome::Stopped
+    {
+        let result = crate::instance_names::with_name_generation_lock(db, || {
+            db.with_immediate_transaction(|_| {
+                anyhow::ensure!(db.get_process_binding_full(&process)?.is_none());
+                // Initialize a new row directly. A pre-reserved row would skip
+                // the timeout and hint fields in the initializer.
+                let name = crate::instance_names::allocate_unreserved_name(db)?;
+                anyhow::ensure!(instance_binding::initialize_instance_in_position_file(
+                    db,
+                    &name,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some("claude"),
+                    false,
+                    old.tag.as_deref(),
+                    old.wait_timeout,
+                    old.subagent_timeout,
+                    old.hints.as_deref(),
+                    Some(&old.directory),
+                ));
+                // The initializer tolerates write failures. Do not bind a missing row.
+                anyhow::ensure!(db.get_instance_full(&name)?.is_some());
+                if let Some(context) = &old.launch_context {
+                    db.store_launch_context(&name, context)?;
+                }
+                db.update_instance_pid_with_identity(&name, pid, Some(&identity))?;
+                db.set_process_binding(&process, "", &name)?;
+                Ok(name)
+            })
+        });
+        log::log_info("hooks", "sessionend.resume_handoff", &format!("{result:?}"));
+    }
     cleanup_sessionend_scoped_state(db, session_id);
 
     (0, String::new())
@@ -6840,6 +6977,120 @@ mod tests {
         .unwrap();
         handle_sessionend(&db, "nova", "sess-1", &raw, &serde_json::Map::new());
         assert!(db.get_instance_full("nova").unwrap().is_none());
+    }
+
+    #[test]
+    #[serial]
+    fn native_picker_rebinds_on_repeated_switches() {
+        use crate::hooks::test_helpers::EnvVarGuard;
+        crate::config::Config::init();
+        let (_dir, _guard, db) = make_isolated_test_db();
+        let _pty = EnvVarGuard::set("HCOM_PTY_MODE", "1");
+        let _launched = EnvVarGuard::set("HCOM_LAUNCHED", "1");
+        let _proc = EnvVarGuard::set("HCOM_PROCESS_ID", "process-test");
+        let _batch = EnvVarGuard::set("HCOM_LAUNCH_BATCH_ID", "initial");
+        let _cursor = EnvVarGuard::set("HCOM_LAUNCH_EVENT_ID", "0");
+        let mut ctx = make_ctx();
+        ctx.is_launched = true;
+        ctx.is_pty_mode = true;
+        let pid = std::process::id();
+        let identity = crate::db::observe_pid_identity(pid).unwrap().unwrap();
+        db.conn().execute_batch(
+            "INSERT INTO instances (name, session_id, tool, status, status_time, created_at, last_event_id, tag)
+             VALUES ('nova', 'first', 'claude', 'listening', 0, 0, 0, 'dev');"
+        ).unwrap();
+        db.update_instance_pid_with_identity("nova", pid, Some(&identity))
+            .unwrap();
+        db.conn().execute(
+            "UPDATE instances SET wait_timeout=123, subagent_timeout=456, hints='picker test' WHERE name='nova'", [],
+        ).unwrap();
+        db.store_launch_context("nova", r#"{"terminal_id":"kitty-99","pane_id":"kitty-99"}"#)
+            .unwrap();
+        bind_validated_session(&db, "first", "nova");
+        db.log_event(
+            "life",
+            "nova",
+            &serde_json::json!({"action":"ready","batch_id":"initial"}),
+        )
+        .unwrap();
+        let consumed = db
+            .log_event(
+                "message",
+                "peer",
+                &serde_json::json!({"text":"read","mentions":["nova"]}),
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE instances SET last_event_id=?1 WHERE name='nova'",
+                [consumed],
+            )
+            .unwrap();
+        db.log_event(
+            "message",
+            "peer",
+            &serde_json::json!({"text":"queued","mentions":["nova"]}),
+        )
+        .unwrap();
+        let mut owner = String::from("nova");
+        for (from, to) in [("first", "second"), ("second", "first")] {
+            handle_sessionend(
+                &db,
+                &owner,
+                from,
+                &serde_json::json!({"reason":"resume"}),
+                &serde_json::Map::new(),
+            );
+            assert!(db.get_instance_full(&owner).unwrap().is_none());
+            handle_sessionstart(&db, &ctx, to, None, &serde_json::json!({"source":"resume"}));
+            owner = db
+                .get_session_binding(to)
+                .unwrap()
+                .expect("resumed session");
+            let row = db.get_instance_full(&owner).unwrap().unwrap();
+            assert_eq!(row.wait_timeout, Some(123));
+            assert_eq!(row.subagent_timeout, Some(456));
+            assert_eq!(row.hints.as_deref(), Some("picker test"));
+            let launch: serde_json::Value =
+                serde_json::from_str(row.launch_context.as_deref().unwrap()).unwrap();
+            assert_eq!(launch["pane_id"], "kitty-99");
+            assert_eq!(launch["terminal_id"], "kitty-99");
+            assert_eq!(row.pid_identity().as_ref(), Some(&identity));
+            assert_eq!(row.tag.as_deref(), Some("dev"));
+            assert_eq!(
+                db.get_process_binding("process-test").unwrap(),
+                Some(owner.clone())
+            );
+        }
+        assert_eq!(owner, "nova");
+        assert_eq!(
+            db.get_instance_full(&owner).unwrap().unwrap().last_event_id,
+            consumed
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn picker_does_not_replace_a_foreign_owner() {
+        crate::config::Config::init();
+        let (_dir, _guard, db) = make_isolated_test_db();
+        db.conn().execute_batch(
+            "INSERT INTO instances (name, session_id, tool, status, status_time, created_at, last_event_id)
+             VALUES ('nova', 'target', 'claude', 'listening', 0, 0, 0),
+                    ('luna', NULL, 'claude', 'listening', 0, 0, 0);"
+        ).unwrap();
+        db.set_process_binding("picker", "", "luna").unwrap();
+        db.set_process_binding("live", "target", "nova").unwrap();
+        assert!(bind_picker(&db, "picker", "target").is_err());
+        bind_validated_session(&db, "target", "nova");
+        assert!(bind_picker(&db, "picker", "target").is_err());
+        assert!(bind_picker(&db, "gone", "other").is_err());
+        assert!(bind_picker(&db, "live", "other").is_err());
+        assert_eq!(
+            db.get_session_binding("target").unwrap().as_deref(),
+            Some("nova")
+        );
+        assert_eq!(bind_picker(&db, "picker", "other").unwrap(), "luna");
     }
 
     /// A delayed SessionEnd from a historical Claude session must not finalize

@@ -374,7 +374,12 @@ pub fn generate_unique_name(db: &HcomDb) -> Result<String> {
     reserve_generated_name(db)
 }
 
-pub(crate) fn reserve_generated_name(db: &HcomDb) -> Result<String> {
+/// Take the same lock as an ordinary launch before opening a write transaction.
+/// The caller must reserve the name before releasing the lock.
+pub(crate) fn with_name_generation_lock<T>(
+    db: &HcomDb,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
     use std::fs::{File, create_dir_all};
 
     let lock_path = db
@@ -397,7 +402,11 @@ pub(crate) fn reserve_generated_name(db: &HcomDb) -> Result<String> {
     crate::sys::fs::lock_exclusive(&lock_file)
         .map_err(|e| anyhow::anyhow!("flock failed: {}", e))?;
 
-    let result = (|| -> Result<String> {
+    f()
+}
+
+pub(crate) fn reserve_generated_name(db: &HcomDb) -> Result<String> {
+    with_name_generation_lock(db, || {
         let name = allocate_unreserved_name(db)?;
 
         // Reserve with placeholder row
@@ -419,12 +428,7 @@ pub(crate) fn reserve_generated_name(db: &HcomDb) -> Result<String> {
         db.save_instance_reservation(&name, &data)?;
 
         Ok(name)
-    })();
-
-    // Lock released when `lock_file` is dropped at function scope end.
-    drop(lock_file);
-
-    result
+    })
 }
 
 /// Sanitize agent_type for use in a structured subagent name:
