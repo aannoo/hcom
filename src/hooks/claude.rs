@@ -2179,28 +2179,37 @@ fn handle_sessionend(
     if let Some((process, old, pid, identity)) = handoff
         && outcome == common::StopOutcome::Stopped
     {
-        let result = db.with_immediate_transaction(|_| {
-            anyhow::ensure!(db.get_process_binding_full(&process)?.is_none());
-            let name = crate::instance_names::generate_unique_name(db)?;
-            anyhow::ensure!(instance_binding::initialize_instance_in_position_file(
-                db,
-                &name,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some("claude"),
-                false,
-                old.tag.as_deref(),
-                old.wait_timeout,
-                old.subagent_timeout,
-                old.hints.as_deref(),
-                Some(&old.directory),
-            ));
-            db.update_instance_pid_with_identity(&name, pid, Some(&identity))?;
-            db.set_process_binding(&process, "", &name)?;
-            Ok(name)
+        let result = crate::instance_names::with_name_generation_lock(db, || {
+            db.with_immediate_transaction(|_| {
+                anyhow::ensure!(db.get_process_binding_full(&process)?.is_none());
+                // Initialize a new row directly. A pre-reserved row would skip
+                // the timeout and hint fields in the initializer.
+                let name = crate::instance_names::allocate_unreserved_name(db)?;
+                anyhow::ensure!(instance_binding::initialize_instance_in_position_file(
+                    db,
+                    &name,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some("claude"),
+                    false,
+                    old.tag.as_deref(),
+                    old.wait_timeout,
+                    old.subagent_timeout,
+                    old.hints.as_deref(),
+                    Some(&old.directory),
+                ));
+                // The initializer tolerates write failures. Do not bind a missing row.
+                anyhow::ensure!(db.get_instance_full(&name)?.is_some());
+                if let Some(context) = &old.launch_context {
+                    db.store_launch_context(&name, context)?;
+                }
+                db.update_instance_pid_with_identity(&name, pid, Some(&identity))?;
+                db.set_process_binding(&process, "", &name)?;
+                Ok(name)
+            })
         });
         log::log_info("hooks", "sessionend.resume_handoff", &format!("{result:?}"));
     }
@@ -6992,6 +7001,11 @@ mod tests {
         ).unwrap();
         db.update_instance_pid_with_identity("nova", pid, Some(&identity))
             .unwrap();
+        db.conn().execute(
+            "UPDATE instances SET wait_timeout=123, subagent_timeout=456, hints='picker test' WHERE name='nova'", [],
+        ).unwrap();
+        db.store_launch_context("nova", r#"{"terminal_id":"kitty-99","pane_id":"kitty-99"}"#)
+            .unwrap();
         bind_validated_session(&db, "first", "nova");
         db.log_event(
             "life",
@@ -7034,6 +7048,14 @@ mod tests {
                 .unwrap()
                 .expect("resumed session");
             let row = db.get_instance_full(&owner).unwrap().unwrap();
+            assert_eq!(row.wait_timeout, Some(123));
+            assert_eq!(row.subagent_timeout, Some(456));
+            assert_eq!(row.hints.as_deref(), Some("picker test"));
+            let launch: serde_json::Value =
+                serde_json::from_str(row.launch_context.as_deref().unwrap()).unwrap();
+            assert_eq!(launch["pane_id"], "kitty-99");
+            assert_eq!(launch["terminal_id"], "kitty-99");
+            assert_eq!(row.pid_identity().as_ref(), Some(&identity));
             assert_eq!(row.tag.as_deref(), Some("dev"));
             assert_eq!(
                 db.get_process_binding("process-test").unwrap(),

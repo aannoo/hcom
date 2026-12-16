@@ -480,8 +480,8 @@ fn recreate_instance_from_placeholder(
         Some(ph.tool.as_str()),
         ph.background != 0,
         ph.tag.as_deref(),
-        None,
-        None,
+        ph.wait_timeout,
+        ph.subagent_timeout,
         ph.hints.as_deref(),
         Some(ph.directory.as_str()),
     );
