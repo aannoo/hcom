@@ -8,7 +8,7 @@
   "packageManager": "npm@10.9.9",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test:plugins": "node --experimental-strip-types --experimental-test-module-mocks --test tests/plugin_delivery.test.ts"
+    "test:plugins": "node --experimental-strip-types --experimental-test-module-mocks --test tests/plugin_delivery.test.ts tests/dsh_delivery.test.mjs"
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.1.0",

@@ -2296,7 +2296,12 @@ pub fn launch(db: &HcomDb, mut params: LaunchParams) -> Result<LaunchResult> {
                                 codex_home.as_ref().map(|(path, _)| path.as_path()),
                             );
                         }
-                        Tool::OpenCode | Tool::Kilo | Tool::Pi | Tool::Omp | Tool::Hermes => {
+                        Tool::OpenCode
+                        | Tool::Kilo
+                        | Tool::Pi
+                        | Tool::Omp
+                        | Tool::Hermes
+                        | Tool::Dsh => {
                             opencode_preprocessing::preprocess_opencode_env(
                                 &mut instance_env,
                                 &instance_name,
@@ -2435,6 +2440,7 @@ pub fn launch(db: &HcomDb, mut params: LaunchParams) -> Result<LaunchResult> {
 pub(crate) fn validate_tool_args(tool: &LaunchTool, args: &[String]) -> Vec<String> {
     match tool.tool() {
         Tool::Claude | Tool::Codex | Tool::Adhoc => Vec::new(),
+        Tool::Dsh => crate::hooks::dsh::validate(args),
         Tool::Gemini => validate_rejected_args("Gemini", "hcom gemini", args, GEMINI_REJECTED_ARGS),
         Tool::Cursor => crate::tools::cursor_preprocessing::validate_cursor_args(args),
         Tool::Kimi => validate_rejected_args("Kimi", "hcom kimi", args, KIMI_REJECTED_ARGS),

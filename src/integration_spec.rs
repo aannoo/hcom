@@ -1954,6 +1954,79 @@ pub static PI: IntegrationSpec = IntegrationSpec {
     },
 };
 
+pub static DSH: IntegrationSpec = IntegrationSpec {
+    tool: Tool::Dsh,
+    name: "dsh",
+    label: "DeepSeek Harness",
+    aliases: &[],
+    cli_binary: "dsh",
+    tui_prefix: "dsh ",
+    adhoc_icon: None,
+    released: true,
+    ready_patterns: &[],
+    pty: PtySpec {
+        delivery_start_timeout_secs: 5,
+        console_input: ConsoleInput::Vt,
+        pre_enter_settle_ms: 0,
+    },
+    instance_state_env: &[],
+    detection: DetectionSpec::NONE,
+    hooks: HooksSpec {
+        names: &[
+            "dsh-start",
+            "dsh-status",
+            "dsh-read",
+            "dsh-beforetool",
+            "dsh-stop",
+        ],
+        shared_hooks_with: None,
+        invocation: HookInvocation::Argv,
+    },
+    gates: GatesSpec {
+        require_idle: false,
+        require_ready_prompt: false,
+        require_prompt_empty: false,
+        block_on_user_activity: false,
+        block_on_approval: true,
+        launch_requires_ready: true,
+        launch_ready_on_plugin_bind: true,
+    },
+    launch: LaunchSpec {
+        args_env: Some("HCOM_DSH_ARGS"),
+        config_dir_env: None,
+        initial_prompt: InitialPromptShape::Unsupported {
+            reason: "Start a new chat in the DSH web UI before sending a task.",
+        },
+        uses_pty_default: true,
+        max_launch_count: 10,
+        background: BackgroundMode::HeadlessPty,
+    },
+    args: &ArgFlags {
+        value: &[
+            "--host",
+            "--port",
+            "--patch",
+            "--public-url",
+            "--tls-cert",
+            "--tls-key",
+        ],
+        repeatable: &["--patch"],
+        boolean: &["--no-open"],
+        ..ArgFlags::EMPTY
+    },
+    resume: None,
+    help: HelpSpec {
+        unique_examples: &[("hcom dsh web --no-open", "Serve a dedicated DSH web chat")],
+        extra_env: &[],
+        notes: &["Only the first new root chat in this web process joins hcom."],
+    },
+    status_detail: StatusDetailSpec {
+        bash: &[],
+        file: &[],
+        delegate: &[],
+    },
+};
+
 pub static OMP: IntegrationSpec = IntegrationSpec {
     tool: Tool::Omp,
     name: "omp",
@@ -2379,6 +2452,7 @@ pub static ALL: &[&IntegrationSpec] = &[
     &PI,
     &OMP,
     &HERMES,
+    &DSH,
     &ANTIGRAVITY,
     &CURSOR,
     &KIMI,
@@ -2400,6 +2474,7 @@ impl Tool {
             Tool::Omp => &OMP,
             Tool::Pi => &PI,
             Tool::Hermes => &HERMES,
+            Tool::Dsh => &DSH,
             Tool::Antigravity => &ANTIGRAVITY,
             Tool::Cursor => &CURSOR,
             Tool::Kimi => &KIMI,
@@ -2591,6 +2666,7 @@ mod tests {
                 | Tool::Kilo
                 | Tool::Pi
                 | Tool::Omp
+                | Tool::Dsh
                 | Tool::Copilot
                 | Tool::Qoder
                 | Tool::Grok => true,
@@ -2616,7 +2692,10 @@ mod tests {
 
     #[test]
     fn resume_flag_tables_are_canonical() {
-        for spec in ALL.iter().filter(|s| s.tool != Tool::Adhoc) {
+        for spec in ALL
+            .iter()
+            .filter(|s| s.tool != Tool::Adhoc && s.tool != Tool::Dsh)
+        {
             let resume = spec
                 .resume
                 .as_ref()
@@ -2689,6 +2768,7 @@ mod tests {
             Tool::Pi,
             Tool::Omp,
             Tool::Hermes,
+            Tool::Dsh,
             Tool::Adhoc,
         ] {
             let spec = tool.spec();
@@ -2758,7 +2838,8 @@ mod tests {
         assert!(names.contains(&"grok"));
         assert!(names.contains(&"omp"));
         assert!(names.contains(&"hermes"));
-        assert_eq!(names.len(), 14);
+        assert!(names.contains(&"dsh"));
+        assert_eq!(names.len(), 15);
     }
 
     #[test]
@@ -2840,8 +2921,8 @@ mod tests {
                 spec.name
             );
             assert!(
-                spec.resume.is_some(),
-                "released tool {} must define a resume spec (use None only for Adhoc)",
+                spec.resume.is_some() || spec.tool == Tool::Dsh,
+                "released tool {} must define a resume spec unless its profile cannot resume",
                 spec.name
             );
         }

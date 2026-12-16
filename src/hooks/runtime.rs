@@ -133,6 +133,7 @@ pub fn adapter(tool: Tool) -> Option<&'static PerRunAdapter> {
         Tool::Qoder => Some(&crate::hooks::qoder::PER_RUN),
         Tool::Pi => Some(&crate::hooks::pi::PER_RUN),
         Tool::Omp => Some(&crate::hooks::omp::PER_RUN),
+        Tool::Dsh => Some(&crate::hooks::dsh::PER_RUN),
         Tool::OpenCode => Some(&crate::hooks::opencode::OPENCODE_PER_RUN),
         Tool::Kilo => Some(&crate::hooks::opencode::KILO_PER_RUN),
         // No hooks at all: status and delivery come over Grok's ACP.

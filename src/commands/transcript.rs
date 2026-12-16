@@ -1705,6 +1705,8 @@ View transport messages with: hcom events --remote-fetch --device ABCD --partici
         let expected: std::collections::HashSet<&str> =
             crate::integration_spec::released_tool_names()
                 .into_iter()
+                // DSH Web exposes live events, not a transcript path.
+                .filter(|name| *name != "dsh")
                 .collect();
         let actual: std::collections::HashSet<&str> = cases
             .iter()

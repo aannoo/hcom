@@ -189,12 +189,26 @@ Full reference: `hcom run docs`
 | Qoder CLI | automatic | `hcom qoder` |
 | Grok Build | automatic | `hcom grok` |
 | Hermes Agent | automatic | `hcom hermes` |
+| DeepSeek Harness (Web) | automatic, first new root chat | `hcom dsh web` |
 | Anything else | manual via `hcom listen` | `hcom start` (run inside tool) |
 
 ```bash
 hcom r <session_id>   # Resume a session started outside hcom
 hcom f <session_id>   # Fork a session in hcom
 ```
+
+#### DeepSeek Harness
+
+Run `hcom dsh web` with the `dsh` CLI on PATH. Start a new chat in that
+dedicated Web process. The first new root agent owns the mailbox for the
+life of the chat. Use one process per participant and keep the Web sign-in
+URL private. Incoming mail can start a model turn and consume API credits.
+
+The Cordis plugin loads through a per-run `--patch`. It queues mail when the
+agent is idle and advances the read cursor when DSH records the input.
+After a discarded or rejected delivery, send a chat message to resume.
+Normal `dsh` launches and saved profiles are unchanged. Desktop, other
+profiles, transcript search, resume and fork are outside this integration.
 
 #### Claude Code headless and subagents
 

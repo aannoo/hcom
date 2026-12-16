@@ -25,6 +25,7 @@ pub enum Tool {
     Pi,
     Omp,
     Hermes,
+    Dsh,
     Adhoc,
 }
 
@@ -128,7 +129,7 @@ impl Tool {
                 crate::hooks::hermes::remove_hermes_plugin().map_err(|e| format!("{e:#}"))
             }
             // Per-run from the start: never installed anything globally.
-            Tool::Qoder | Tool::Grok => Ok(false),
+            Tool::Qoder | Tool::Grok | Tool::Dsh => Ok(false),
             Tool::Gemini => persistent(installed(), crate::hooks::gemini::remove_gemini_hooks),
             Tool::Antigravity => persistent(
                 installed(),
@@ -306,6 +307,16 @@ mod tests {
     fn pi_from_str() {
         assert_eq!("pi".parse::<Tool>(), Ok(Tool::Pi));
         assert_eq!("pi-agent".parse::<Tool>(), Ok(Tool::Pi));
+    }
+
+    #[test]
+    fn dsh_routes_plugin_hooks() {
+        let tool = "dsh".parse::<Tool>().expect("DeepSeek Harness");
+        for hook in ["start", "read", "status", "beforetool", "stop"] {
+            assert_eq!(Tool::from_hook_name(&format!("dsh-{hook}")), Some(tool));
+        }
+        assert!(crate::hooks::runtime::is_per_run(tool));
+        assert!(tool.spec().resume.is_none());
     }
 
     #[test]
