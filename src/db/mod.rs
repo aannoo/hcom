@@ -291,8 +291,21 @@ impl HcomDb {
     /// fsyncs the WAL (checkpoints and FULL commits on other connections still
     /// do, and make earlier frames durable). Only for connections that commit
     /// no message, cursor or ack. Call after `open()` so a schema migration
-    /// commits FULL. The setting survives `reconnect_if_stale`.
+    /// commits FULL. The setting survives `reconnect_if_stale`. Logs one INFO
+    /// line on success, so use it for long-lived connections only; a failure
+    /// is always logged as a warning.
     pub fn relax_commit_sync(&mut self, role: &str) {
+        self.relax_commit_sync_inner(role, false);
+    }
+
+    /// Same as `relax_commit_sync` but writes no log line on success. For
+    /// short-lived, frequently spawned processes (claude-mod-poll), where one
+    /// line per spawn would flood the log. A failure is still logged.
+    pub fn relax_commit_sync_quiet(&mut self, role: &str) {
+        self.relax_commit_sync_inner(role, true);
+    }
+
+    fn relax_commit_sync_inner(&mut self, role: &str, quiet: bool) {
         self.settings.relaxed_sync = true;
         if let Err(e) = self.conn.execute_batch(if self.settings.no_sync {
             "PRAGMA synchronous=OFF;"
@@ -306,7 +319,9 @@ impl HcomDb {
             );
             return;
         }
-        crate::log::log_info("native", "db.sync_relaxed", role);
+        if !quiet {
+            crate::log::log_info("native", "db.sync_relaxed", role);
+        }
     }
 
     /// Reconnect if the DB file was replaced (e.g., by hcom reset / schema bump).
