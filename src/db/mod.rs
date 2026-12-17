@@ -287,6 +287,15 @@ impl HcomDb {
         Self::open_raw_settings(db_path, settings)
     }
 
+    /// Change this connection's busy timeout. Kept in the settings, so it
+    /// survives `reconnect_if_stale`.
+    pub fn set_busy_timeout(&mut self, ms: u32) -> Result<()> {
+        self.conn
+            .execute_batch(&format!("PRAGMA busy_timeout={ms};"))?;
+        self.settings.busy_timeout_ms = ms;
+        Ok(())
+    }
+
     /// Switch this connection to `synchronous=NORMAL`: a commit no longer
     /// fsyncs the WAL (checkpoints and FULL commits on other connections still
     /// do, and make earlier frames durable). Only for connections that commit
@@ -1305,6 +1314,17 @@ pub(super) mod tests {
         assert!(plain.reconnect_if_stale());
         assert_eq!(pragma_i64(&plain, "synchronous"), 2);
         assert_eq!(pragma_i64(&plain, "busy_timeout"), 5000);
+
+        // A timeout changed after open is kept as well.
+        kept.set_busy_timeout(8000).unwrap();
+        assert_eq!(pragma_i64(&kept, "busy_timeout"), 8000);
+        drop(HcomDb::open_raw_with(&staged, PROD).unwrap());
+        std::fs::rename(&staged, &path).unwrap();
+        let _ = std::fs::remove_file(crate::paths::sidecar_path(&path, "-wal"));
+        let _ = std::fs::remove_file(crate::paths::sidecar_path(&path, "-shm"));
+        assert!(kept.reconnect_if_stale());
+        assert_eq!(pragma_i64(&kept, "busy_timeout"), 8000);
+        assert_eq!(pragma_i64(&kept, "synchronous"), 1);
     }
 
     #[test]
