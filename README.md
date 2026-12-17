@@ -189,7 +189,7 @@ Full reference: `hcom run docs`
 | Qoder CLI | automatic | `hcom qoder` |
 | Grok Build | automatic | `hcom grok` |
 | Hermes Agent | automatic | `hcom hermes` |
-| DeepSeek Harness (Web) | automatic, first new root chat | `hcom dsh web` |
+| DeepSeek Harness (Web or TUI) | automatic, first new root chat | `hcom dsh web` or `hcom dsh tui` |
 | Anything else | manual via `hcom listen` | `hcom start` (run inside tool) |
 
 ```bash
@@ -199,12 +199,20 @@ hcom f <session_id>   # Fork a session in hcom
 
 #### DeepSeek Harness
 
-Run `hcom dsh web` with the `dsh` CLI on PATH. Start a new chat in that
-dedicated Web process. The first new root agent owns the mailbox for the
-life of the chat. Use one process per participant and keep the Web sign-in
-URL private. DSH output is shown only on the interactive terminal, so it
-does not appear in startup logs or `hcom term`. Incoming mail can start a
-model turn and consume API credits.
+With the `dsh` CLI on PATH, choose a dedicated process for each participant.
+
+- `hcom dsh web` starts the Web profile. Open a new chat and keep the sign-in
+  URL private. `hcom dsh` still defaults to Web.
+- `hcom dsh tui` starts a fresh chat in an installed `tui` profile. Check
+  `dsh tui --help` first. The profile must create a root agent at startup.
+  One example is the community [@tomowang/dsh-tui](https://github.com/tomowang/dsh-tui)
+  bundle. Review third-party code before installing it. hcom does not
+  install or modify the bundle.
+
+The first new root agent owns the mailbox for the life of that chat. Start a
+new process to switch chats. DSH output stays on the interactive terminal,
+out of startup logs and `hcom term`. Incoming mail can start a model turn
+and consume API credits.
 
 The Cordis plugin loads through a per-run `--patch`. It queues mail when the
 agent is idle and advances the read cursor when DSH records the input.

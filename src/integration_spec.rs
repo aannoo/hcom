@@ -1995,7 +1995,7 @@ pub static DSH: IntegrationSpec = IntegrationSpec {
         args_env: Some("HCOM_DSH_ARGS"),
         config_dir_env: None,
         initial_prompt: InitialPromptShape::Unsupported {
-            reason: "Start a new chat in the DSH web UI before sending a task.",
+            reason: "Start a fresh DSH Web or TUI chat before sending a task.",
         },
         uses_pty_default: true,
         max_launch_count: 10,
@@ -2003,6 +2003,7 @@ pub static DSH: IntegrationSpec = IntegrationSpec {
     },
     args: &ArgFlags {
         value: &[
+            "--agent-preset",
             "--host",
             "--port",
             "--patch",
@@ -2016,9 +2017,15 @@ pub static DSH: IntegrationSpec = IntegrationSpec {
     },
     resume: None,
     help: HelpSpec {
-        unique_examples: &[("hcom dsh web --no-open", "Serve a dedicated DSH web chat")],
+        unique_examples: &[
+            ("hcom dsh web --no-open", "Serve a dedicated DSH web chat"),
+            (
+                "hcom dsh tui",
+                "Open a fresh chat in an installed DSH tui profile",
+            ),
+        ],
         extra_env: &[],
-        notes: &["Only the first new root chat in this web process joins hcom."],
+        notes: &["Only the first new root chat in this process joins hcom."],
     },
     status_detail: StatusDetailSpec {
         bash: &[],

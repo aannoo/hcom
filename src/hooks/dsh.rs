@@ -1,4 +1,4 @@
-//! DeepSeek Harness loads a Cordis overlay for this web process only.
+//! DeepSeek Harness loads a Cordis overlay for one Web or TUI process.
 use super::pi_family::PiFamily;
 use super::runtime::{self, LaunchCtx, PerRunAdapter, RuntimeInjection};
 use crate::tool::Tool;
@@ -20,12 +20,18 @@ pub static PER_RUN: PerRunAdapter = PerRunAdapter {
 pub fn validate(args: &[String]) -> Vec<String> {
     if args
         .first()
-        .is_some_and(|s| !s.starts_with('-') && s != "web")
+        .is_some_and(|s| !s.starts_with('-') && !matches!(s.as_str(), "web" | "tui"))
         || args
             .iter()
             .any(|s| s == "--profile" || s.starts_with("--profile="))
     {
-        return vec!["Use hcom dsh web. Other DSH profiles are not supported.".into()];
+        return vec!["Use hcom dsh web or hcom dsh tui.".into()];
+    }
+    if args
+        .iter()
+        .any(|s| s == "--resume" || s.starts_with("--resume="))
+    {
+        return vec!["DSH delivery requires a fresh chat. Omit --resume.".into()];
     }
     Vec::new()
 }
@@ -38,10 +44,10 @@ fn prepare(ctx: &LaunchCtx) -> Result<RuntimeInjection> {
         serde_json::json!([{ "insert": [{ "id": "hcom", "name": plugin.canonicalize()? }] }]);
     let path = runtime::publish_file("dsh", "hcom.yml", &serde_json::to_vec(&patch)?)?;
     let mut args = ctx.args.clone();
-    if args.first().is_none_or(|s| s != "web") {
+    if !matches!(args.first().map(String::as_str), Some("web" | "tui")) {
         args.insert(0, "web".to_string());
     }
-    // The DSH launcher stops parsing overlays at the first Web app flag.
+    // The DSH launcher stops parsing overlays at the first app flag.
     let mut at = 1;
     while let Some(arg) = args.get(at) {
         if arg == "--patch" {
@@ -82,7 +88,7 @@ mod tests {
     }
 
     #[test]
-    fn only_web_is_interactive() {
+    fn only_new_web_and_tui_chats_can_join() {
         for profile in [
             "headless",
             "sdk",
@@ -95,5 +101,22 @@ mod tests {
         }
         assert!(validate(&[]).is_empty());
         assert!(validate(&["web".into(), "--no-open".into()]).is_empty());
+        assert!(validate(&["tui".into(), "--agent-preset".into(), "chat".into()]).is_empty());
+        assert!(!validate(&["tui".into(), "--resume".into()]).is_empty());
+        assert!(!validate(&["tui".into(), "--resume=old".into()]).is_empty());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn tui_keeps_profile_and_app_flags_after_the_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = crate::hooks::test_helpers::EnvVarGuard::set("HCOM_DIR", dir.path());
+        let mut ctx = LaunchCtx::ambient(Tool::Dsh, false);
+        ctx.args = ["tui", "--patch=user.yml", "--agent-preset", "chat"]
+            .map(String::from)
+            .to_vec();
+        let args = prepare(&ctx).unwrap().args;
+        assert_eq!(&args[..3], ["tui", "--patch=user.yml", "--patch"]);
+        assert_eq!(&args[4..], ["--agent-preset", "chat"]);
     }
 }

@@ -1,4 +1,4 @@
-// Cordis overlay for one dedicated DSH Web process. No profile installation.
+// Cordis overlay for one dedicated DSH Web or TUI process. No profile installation.
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
