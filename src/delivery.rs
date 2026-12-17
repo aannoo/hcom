@@ -1691,7 +1691,7 @@ pub fn run_delivery_loop(
     } else if let Ok(tool) = Tool::from_str(&config.tool)
         && (matches!(
             tool,
-            Tool::OpenCode | Tool::Kilo | Tool::Pi | Tool::Omp | Tool::Hermes
+            Tool::OpenCode | Tool::Kilo | Tool::Pi | Tool::Omp | Tool::Hermes | Tool::Dsh
         ) || claude_mod
             || copilot_extension)
     {

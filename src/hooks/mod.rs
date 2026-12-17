@@ -7,6 +7,7 @@ pub mod codex;
 pub mod common;
 pub mod copilot;
 pub mod cursor;
+pub mod dsh;
 pub mod family;
 pub mod gemini;
 pub mod hermes;

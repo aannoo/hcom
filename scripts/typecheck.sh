@@ -31,8 +31,9 @@ if [[ "$(uname -o 2>/dev/null || true)" == "Android" ]]; then
   cp "$repo_root/package.json" "$repo_root/package-lock.json" "$repo_root/tsconfig.json" \
     "$project_root/"
   cp -R "$repo_root/src/omp_plugin" "$repo_root/src/opencode_plugin" \
-    "$repo_root/src/pi_plugin" "$project_root/src/"
-  cp "$repo_root/tests/plugin_delivery.test.ts" "$repo_root/tests/plugin_types.ts" "$project_root/tests/"
+    "$repo_root/src/pi_plugin" "$repo_root/src/dsh_plugin" "$project_root/src/"
+  cp "$repo_root/tests/plugin_delivery.test.ts" "$repo_root/tests/plugin_types.ts" \
+    "$repo_root/tests/dsh_delivery.test.mjs" "$project_root/tests/"
 else
   project_root="$repo_root"
 fi

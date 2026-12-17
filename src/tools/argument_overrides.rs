@@ -192,11 +192,23 @@ mod tests {
     }
 
     #[test]
-    fn known_model_overrides_apply_to_every_launchable_tool() {
+    fn known_singleton_overrides_apply_to_every_launchable_tool() {
         for spec in crate::integration_spec::ALL
             .iter()
             .filter(|spec| spec.tool != Tool::Adhoc)
         {
+            // The Web profile selects its model in the UI.
+            if spec.tool == Tool::Dsh {
+                assert_eq!(
+                    override_args(spec.tool, &s(&["--port", "3080"]), &s(&["--port=0"])),
+                    s(&["--port=0"]),
+                );
+                assert_eq!(
+                    override_args(spec.tool, &s(&["--port=3080", "--port", "0"]), &[]),
+                    s(&["--port", "0"]),
+                );
+                continue;
+            }
             assert_eq!(
                 override_args(spec.tool, &s(&["--model", "default"]), &s(&["--model=new"])),
                 s(&["--model=new"]),

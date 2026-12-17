@@ -753,6 +753,10 @@ mod tests {
             seen.push(profile.tool);
         }
         for spec in crate::integration_spec::ALL {
+            if spec.tool == Tool::Dsh {
+                assert!(profile_for_tool(spec.tool).is_none());
+                continue;
+            }
             if spec.released {
                 assert!(
                     profile_for_tool(spec.tool).is_some(),

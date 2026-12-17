@@ -863,6 +863,9 @@ fn validate_resume_operation(tool: &str, fork: bool) -> Result<LaunchTool> {
         .map_err(|_| anyhow::anyhow!("Unknown tool '{}' in saved session metadata", tool))?;
     // Drive fork support from the spec so help text and validation can't drift.
     let spec = launch_tool.spec();
+    if spec.resume.is_none() {
+        bail!("{} does not support session resume or fork", spec.label);
+    }
     if fork && spec.resume.and_then(|r| r.fork).is_none() {
         bail!("{} does not support session forking (hcom f)", spec.label);
     }
@@ -1748,7 +1751,7 @@ fn extract_cwd_from_transcript(path: &str, tool: Tool) -> Option<String> {
             }
         }),
         // Found through their own session stores, not a transcript path.
-        Tool::OpenCode | Tool::Kilo | Tool::Hermes | Tool::Adhoc => None,
+        Tool::OpenCode | Tool::Kilo | Tool::Hermes | Tool::Dsh | Tool::Adhoc => None,
     }
 }
 
@@ -2591,6 +2594,13 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert_eq!(err, "Gemini does not support session forking (hcom f)");
+    }
+
+    #[test]
+    fn dsh_web_cannot_silently_launch_a_new_session_on_resume() {
+        for fork in [true, false] {
+            assert!(validate_resume_operation("dsh", fork).is_err());
+        }
     }
 
     #[test]

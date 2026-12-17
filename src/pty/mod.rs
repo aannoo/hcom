@@ -105,6 +105,16 @@ impl PtyTarget {
         }
     }
 
+    // DSH Web prints a private sign-in URL. It may span arbitrary reads, so
+    // do not retain any of its output in traces, screen dumps or exit tails.
+    // The Cordis plugin handles delivery without reading terminal contents.
+    fn output_for<'a>(&self, data: &'a [u8], interactive_terminal: bool) -> &'a [u8] {
+        if !interactive_terminal && matches!(self, Self::Known(Tool::Dsh)) {
+            return &[];
+        }
+        data
+    }
+
     pub(super) fn delivery_start_timeout(&self) -> Duration {
         Duration::from_secs(self.delivery_tool().spec().pty.delivery_start_timeout_secs)
     }
@@ -1165,7 +1175,9 @@ impl Proxy {
                                 read_bytes += n;
                                 eagain_retries = 0; // reset on successful read
                                 let data = &buf[..n];
-                                raw_chunks.push(data.to_vec());
+                                raw_chunks
+                                    .push(self.config.target.output_for(data, false).to_vec());
+                                let data = self.config.target.output_for(data, stdout_is_tty);
                                 // In Off mode, don't strip the tool's own titles —
                                 // let them reach the terminal untouched.
                                 let (filtered, had_title) = if stdout_is_tty && title_enabled {
@@ -1565,7 +1577,9 @@ impl Proxy {
                         saw_eof = true;
                         break;
                     }
-                    Ok(n) => self.screen.process(&buf[..n]),
+                    Ok(n) => self
+                        .screen
+                        .process(self.config.target.output_for(&buf[..n], false)),
                     Err(Errno::EAGAIN) => break,
                     Err(Errno::EIO) => {
                         saw_eof = true;
@@ -1582,7 +1596,9 @@ impl Proxy {
                     // waitpid observes exit. Give it a few milliseconds.
                     for _ in 0..3 {
                         match nix_read(&self.pty_master, &mut buf) {
-                            Ok(n) if n > 0 => self.screen.process(&buf[..n]),
+                            Ok(n) if n > 0 => self
+                                .screen
+                                .process(self.config.target.output_for(&buf[..n], false)),
                             Ok(_) | Err(Errno::EIO) => break,
                             Err(Errno::EAGAIN) => {
                                 std::thread::sleep(Duration::from_millis(10));
@@ -1806,6 +1822,17 @@ mod tests {
         let mut expected = payload;
         expected.extend_from_slice(b"tail");
         assert_eq!(received, expected);
+    }
+
+    #[test]
+    fn dsh_output_is_only_forwarded_to_an_interactive_terminal() {
+        let web = PtyTarget::Known(crate::tool::Tool::Dsh);
+        let cli = PtyTarget::Known(crate::tool::Tool::Pi);
+        for chunk in [b"sign-in link".as_slice(), b"continuation"] {
+            assert!(web.output_for(chunk, false).is_empty());
+            assert_eq!(web.output_for(chunk, true), chunk);
+            assert_eq!(cli.output_for(chunk, false), chunk);
+        }
     }
 
     #[test]
