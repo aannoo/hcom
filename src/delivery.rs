@@ -14,6 +14,7 @@ use crate::config::Config;
 use crate::db::HcomDb;
 use crate::log::{log_error, log_info, log_warn};
 use crate::notify::NotifyServer;
+use crate::shared::time::now_epoch_f64;
 use crate::shared::{ST_ACTIVE, ST_BLOCKED, ST_INACTIVE, ST_LISTENING};
 use crate::tool::Tool;
 
@@ -1512,25 +1513,155 @@ fn watch_extension_stall(db: &HcomDb, name: &str, since: &mut Option<Instant>, w
 /// Maximum number of Enter-key retries during phase 2 (text clear).
 const MAX_ENTER_ATTEMPTS: u32 = 3;
 
-/// Refresh every liveness signal a long-lived delivery loop owes the rest of the
-/// system, from any path that would otherwise only touch the heartbeat.
+/// Re-publish a liveness refresh at most this often (seconds).
+const LIVENESS_REFRESH_SECS: f64 = 10.0;
+/// Floor on the spacing between two refreshes; also dedupes a post-wait refresh
+/// from the pre-wait one of the next pass.
+const LIVENESS_MIN_SPACING_SECS: f64 = 0.5;
+/// Longest stretch an inject delivery attempt runs without a refresh chance:
+/// PHASE1 + MAX_ENTER_ATTEMPTS x PHASE2 + VERIFY.
+const INJECT_PHASES_MAX: Duration = Duration::from_secs(26);
+/// Worst age of a liveness signal the loop can produce on the native path: the
+/// 10 s throttle, one 1 s loop pass and one failed (5 s busy) attempt. Must stay
+/// below every consumer: wake beacon 30 s, TCP heartbeat 35 s, orphan prune 60 s.
+pub(crate) const LIVENESS_WORST_AGE_SECS: i64 = 16;
+const _: () = assert!(LIVENESS_WORST_AGE_SECS < 30);
+
+/// Wait between passes of the plugin-mode loop.
+fn plugin_wait(awaiting_ready: bool, claude_mod: bool) -> Duration {
+    if awaiting_ready {
+        Duration::from_millis(250)
+    } else if claude_mod {
+        Duration::from_secs(1)
+    } else {
+        IDLE_WAIT
+    }
+}
+
+/// Throttled liveness writes for a long-lived delivery loop.
 ///
-/// Two signals, same meaning ("this loop is alive and current"), different
-/// audiences: the instance heartbeat, and the wake beacon/window that
-/// short-lived processes read. A one-shot like `hcom list` reaps stale
-/// instances but cannot detect a sleep on its own — it has no earlier monotonic
-/// sample to compare against — so a poll path that heartbeats without
-/// publishing leaves a window where `hcom list` runs after wake, sees an
-/// hours-old status clock, and unlinks a live agent. Keeping both writes in one
-/// place is what stops the paths from drifting apart again.
-fn refresh_liveness(db: &HcomDb, current_name: &str) {
-    crate::instance_lifecycle::is_in_wake_grace_publishing(db);
-    if let Err(e) = db.update_heartbeat(current_name) {
-        log_warn(
-            "native",
-            "delivery.heartbeat_fail",
-            &format!("Failed to update heartbeat: {}", e),
-        );
+/// One refresh publishes every signal the loop owes the rest of the system:
+/// the wake beacon (and drift window) that short-lived processes read, the
+/// instance heartbeat, and the pty/inject endpoints. They share one write
+/// transaction on a loop-owned side connection (`synchronous=NORMAL`: nothing
+/// it commits is a message, cursor or ack) so the delivery connection stays
+/// FULL. A one-shot like `hcom list` reaps stale instances but cannot detect a
+/// sleep on its own, so the beacon must travel with the heartbeat.
+///
+/// A refresh is written when forced (first call, after `invalidate`, name/port
+/// change, pty endpoint row missing, wall clock behind) or when the last
+/// successful one is older than `max(10 s - next_gap, 0.5 s)`, where `next_gap`
+/// is the longest time until the loop gets another chance. The stamp is taken
+/// only on a commit whose heartbeat matched a row, so a failure retries.
+#[derive(Default)]
+struct LivenessRefresh {
+    side: Option<HcomDb>,
+    last_ok: Option<f64>,
+    key: Option<(String, u16, u16)>,
+}
+
+fn open_side() -> Option<HcomDb> {
+    // open() runs any schema migration, which therefore commits FULL.
+    match HcomDb::open() {
+        Ok(mut db) => {
+            db.relax_commit_sync("pty-liveness");
+            Some(db)
+        }
+        Err(e) => {
+            log_warn(
+                "native",
+                "delivery.liveness_open_fail",
+                &format!("Liveness side connection unavailable: {e}"),
+            );
+            None
+        }
+    }
+}
+
+impl LivenessRefresh {
+    fn open() -> Self {
+        Self {
+            side: open_side(),
+            ..Default::default()
+        }
+    }
+
+    #[cfg(test)]
+    fn with_side(side: Option<HcomDb>) -> Self {
+        Self {
+            side,
+            ..Default::default()
+        }
+    }
+
+    fn due(&self, key: (&str, u16, u16), now: f64, next_gap: Duration) -> bool {
+        let Some(last) = self.last_ok else {
+            return true;
+        };
+        if self
+            .key
+            .as_ref()
+            .is_none_or(|(n, p, i)| (n.as_str(), *p, *i) != key)
+        {
+            return true;
+        }
+        if now < last {
+            return true;
+        }
+        let spacing =
+            (LIVENESS_REFRESH_SECS - next_gap.as_secs_f64()).max(LIVENESS_MIN_SPACING_SECS);
+        now - last >= spacing
+    }
+
+    /// Force the next `refresh` to write (DB replaced, ownership regained).
+    fn invalidate(&mut self) {
+        self.last_ok = None;
+    }
+
+    fn refresh(
+        &mut self,
+        db: &HcomDb,
+        name: &str,
+        notify_port: u16,
+        inject_port: u16,
+        next_gap: Duration,
+        now: f64,
+    ) {
+        // Read on the delivery connection; a missing row (DB reset, recreated
+        // instance) forces a write.
+        let endpoint_ok = db.get_notify_endpoint_port(name, "pty") == Some(notify_port);
+        if endpoint_ok && !self.due((name, notify_port, inject_port), now, next_gap) {
+            return;
+        }
+        // Reopen only when a write is due.
+        if self.side.is_none() && !cfg!(test) {
+            self.side = open_side();
+        }
+        if let Some(side) = self.side.as_mut() {
+            side.reconnect_if_stale();
+        }
+        // No side connection: fall back to the FULL delivery connection, never skip.
+        let w = self.side.as_ref().unwrap_or(db);
+        let result = w.with_write_scope(|| {
+            crate::instance_lifecycle::is_in_wake_grace_publishing(w);
+            w.update_heartbeat(name)?;
+            let alive = w.conn().changes() > 0;
+            w.refresh_pty_endpoints(name, notify_port, inject_port)?;
+            Ok(alive)
+        });
+        match result {
+            Ok(true) => {
+                self.last_ok = Some(now);
+                self.key = Some((name.to_string(), notify_port, inject_port));
+            }
+            // Instance row missing: retry on the next pass.
+            Ok(false) => {}
+            Err(e) => log_warn(
+                "native",
+                "delivery.heartbeat_fail",
+                &format!("Failed to refresh liveness: {e}"),
+            ),
+        }
     }
 }
 
@@ -1695,6 +1826,7 @@ pub fn run_delivery_loop(
         ) || claude_mod
             || copilot_extension)
     {
+        let mut liveness = LivenessRefresh::open();
         log_info(
             "native",
             "delivery.plugin_mode",
@@ -1734,6 +1866,7 @@ pub fn run_delivery_loop(
             // Stopped (or mid session switch): the name may now belong to
             // another launch, so leave its row, endpoints and terminal alone.
             if !instance_owns_process_binding(db, &process_id, &current_name) {
+                liveness.invalidate();
                 notify.wait(RETRY_DELAY);
                 db.reconnect_if_stale();
                 continue;
@@ -1759,13 +1892,7 @@ pub fn run_delivery_loop(
             // Wait for notify or timeout. Native Claude monitoring also
             // notices a missing/failed mod, so it checks every second.
             if !std::mem::take(&mut first_pass) {
-                notify.wait(if awaiting_ready {
-                    Duration::from_millis(250)
-                } else if claude_mod {
-                    Duration::from_secs(1)
-                } else {
-                    IDLE_WAIT
-                });
+                notify.wait(plugin_wait(awaiting_ready, claude_mod));
             }
             if !running.load(Ordering::Acquire) {
                 break;
@@ -1797,7 +1924,9 @@ pub fn run_delivery_loop(
             }
 
             // Detect DB file replacement (hcom reset / schema bump) and reconnect
-            db.reconnect_if_stale();
+            if db.reconnect_if_stale() {
+                liveness.invalidate();
+            }
 
             // Escape fires no Stop hook, so status stays "active" and the mod
             // never wakes. Same recovery as PTY delivery, plus a visible prompt.
@@ -1829,17 +1958,15 @@ pub fn run_delivery_loop(
                 was_idle = idle;
             }
 
-            // Heartbeat + port re-registration
-            refresh_liveness(db, &current_name);
-            if let Err(e) =
-                db.refresh_pty_endpoints(&current_name, notify.port(), state.inject_port)
-            {
-                log_warn(
-                    "native",
-                    "delivery.register_endpoints_fail",
-                    &format!("{}", e),
-                );
-            }
+            // Heartbeat + port re-registration, throttled
+            liveness.refresh(
+                db,
+                &current_name,
+                notify.port(),
+                state.inject_port,
+                plugin_wait(awaiting_ready, claude_mod),
+                now_epoch_f64(),
+            );
         }
     } else {
         // Active delivery mode (existing state machine)
@@ -1856,7 +1983,7 @@ pub fn run_delivery_loop(
         // Gate block tracking for TUI status updates
         let mut block_since: Option<Instant> = None;
         let mut last_block_context: String = String::new();
-        let mut endpoints_name = String::new();
+        let mut liveness = LivenessRefresh::open();
 
         // Status tracking for terminal title updates
         let mut current_status = ST_LISTENING.to_string();
@@ -1877,7 +2004,7 @@ pub fn run_delivery_loop(
             // another launch, so leave its row, endpoints and terminal alone.
             if !instance_owns_process_binding(db, &process_id, &current_name) {
                 delivery_state = State::Idle;
-                endpoints_name.clear();
+                liveness.invalidate();
                 notify.wait(RETRY_DELAY);
                 db.reconnect_if_stale();
                 continue;
@@ -1896,24 +2023,6 @@ pub fn run_delivery_loop(
                     // Capture wall clock before wait to detect system sleep
                     let wall_before = crate::shared::time::now_epoch_i64() as u64;
 
-                    // Recheck launch readiness promptly while the TUI is still
-                    // painting its initial screen. Some tools can start the
-                    // delivery loop just before their input prompt appears.
-                    // Session switches create a new identity before it has endpoints.
-                    if endpoints_name != current_name {
-                        match db.refresh_pty_endpoints(
-                            &current_name,
-                            notify.port(),
-                            state.inject_port,
-                        ) {
-                            Ok(()) => endpoints_name = current_name.clone(),
-                            Err(e) => log_warn(
-                                "native",
-                                "delivery.register_endpoints_fail",
-                                &format!("{e}"),
-                            ),
-                        }
-                    }
                     // SessionEnd can wake us before SessionStart binds the new name.
                     let unbound = !process_id.is_empty()
                         && matches!(db.get_process_binding(&process_id), Ok(None));
@@ -1926,6 +2035,16 @@ pub fn run_delivery_loop(
                     } else {
                         IDLE_WAIT
                     };
+                    // Session switches create a new identity before it has
+                    // endpoints: the key change forces a write here.
+                    liveness.refresh(
+                        db,
+                        &current_name,
+                        notify.port(),
+                        state.inject_port,
+                        idle_wait,
+                        now_epoch_f64(),
+                    );
                     let notified = notify.wait(idle_wait);
 
                     if !running.load(Ordering::Acquire) {
@@ -1952,25 +2071,25 @@ pub fn run_delivery_loop(
                     }
 
                     // Detect DB file replacement (hcom reset / schema bump) and reconnect
-                    db.reconnect_if_stale();
+                    if db.reconnect_if_stale() {
+                        liveness.invalidate();
+                    }
 
                     // A stop + resume may have happened during the wait.
                     if !instance_owns_process_binding(db, &process_id, &current_name) {
                         continue;
                     }
 
-                    // Heartbeat (also re-asserts tcp_mode=true) + wake state.
-                    refresh_liveness(db, &current_name);
-                    // Re-register endpoints (self-heals after DB reset/instance recreation)
-                    if let Err(e) =
-                        db.refresh_pty_endpoints(&current_name, notify.port(), state.inject_port)
-                    {
-                        log_warn(
-                            "native",
-                            "delivery.register_endpoints_fail",
-                            &format!("{}", e),
-                        );
-                    }
+                    // Heartbeat (also re-asserts tcp_mode=true), wake state and
+                    // endpoint re-registration (self-heals after DB reset).
+                    liveness.refresh(
+                        db,
+                        &current_name,
+                        notify.port(),
+                        state.inject_port,
+                        INJECT_PHASES_MAX,
+                        now_epoch_f64(),
+                    );
 
                     // Check for pending messages
                     let has_pending = db.has_pending(&current_name);
@@ -2097,7 +2216,14 @@ pub fn run_delivery_loop(
                         // waiting (DB status is still "listening" until the message is
                         // delivered and hooks fire). This path can hold for a long time
                         // behind an approval prompt, so it publishes wake state too.
-                        refresh_liveness(db, &current_name);
+                        liveness.refresh(
+                            db,
+                            &current_name,
+                            notify.port(),
+                            state.inject_port,
+                            INJECT_PHASES_MAX,
+                            now_epoch_f64(),
+                        );
 
                         // Log gate failure
                         if attempt == 0 || attempt.is_multiple_of(5) {
@@ -2584,17 +2710,17 @@ pub fn run_delivery_loop(
                         break;
                     }
 
-                    db.reconnect_if_stale();
-                    refresh_liveness(db, &current_name);
-                    if let Err(e) =
-                        db.refresh_pty_endpoints(&current_name, notify.port(), state.inject_port)
-                    {
-                        log_warn(
-                            "native",
-                            "delivery.register_endpoints_fail",
-                            &format!("{}", e),
-                        );
+                    if db.reconnect_if_stale() {
+                        liveness.invalidate();
                     }
+                    liveness.refresh(
+                        db,
+                        &current_name,
+                        notify.port(),
+                        state.inject_port,
+                        IDLE_WAIT,
+                        now_epoch_f64(),
+                    );
 
                     let current_cursor = db.get_cursor(&current_name);
                     let has_pending = db.has_pending(&current_name);
@@ -2828,6 +2954,199 @@ mod tests {
             leftover_wake: false,
             startup_loading: false,
         }
+    }
+
+    // ── liveness throttle ─────────────────────────────────────────
+
+    use crate::db::ConnSettings;
+    use std::sync::atomic::AtomicUsize;
+
+    const PROD: ConnSettings = ConnSettings {
+        busy_timeout_ms: 5000,
+        relaxed_sync: false,
+        no_sync: false,
+    };
+    const T0: f64 = 1_700_000_000.0;
+    const NP: u16 = 4001;
+    const IP: u16 = 4002;
+    const GAP: Duration = Duration::from_secs(1);
+
+    struct LiveFx {
+        _dir: tempfile::TempDir,
+        path: std::path::PathBuf,
+        delivery: HcomDb,
+    }
+
+    fn live_fx() -> LiveFx {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.db");
+        let delivery = HcomDb::open_raw_with(&path, PROD).unwrap();
+        delivery.init_db().unwrap();
+        for name in ["halo", "halo2"] {
+            delivery
+                .conn()
+                .execute(
+                    "INSERT INTO instances
+                     (name, tool, status, status_context, status_time, created_at)
+                     VALUES (?1, 'claude', 'listening', 'start', 0, 0)",
+                    [name],
+                )
+                .unwrap();
+        }
+        LiveFx {
+            _dir: dir,
+            path,
+            delivery,
+        }
+    }
+
+    fn relaxed_side(path: &std::path::Path, busy_ms: u32) -> HcomDb {
+        let mut side = HcomDb::open_raw_with(
+            path,
+            ConnSettings {
+                busy_timeout_ms: busy_ms,
+                ..PROD
+            },
+        )
+        .unwrap();
+        side.relax_commit_sync("test");
+        side
+    }
+
+    fn count_commits(db: &HcomDb) -> Arc<AtomicUsize> {
+        let n = Arc::new(AtomicUsize::new(0));
+        let hook = n.clone();
+        db.conn()
+            .commit_hook(Some(move || {
+                hook.fetch_add(1, Ordering::SeqCst);
+                false
+            }))
+            .expect("install commit hook");
+        n
+    }
+
+    fn commits(n: &Arc<AtomicUsize>) -> usize {
+        n.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn liveness_due_rule() {
+        let mut lr = LivenessRefresh::default();
+        let key = ("halo", NP, IP);
+        assert!(lr.due(key, T0, GAP), "first call is always due");
+        lr.last_ok = Some(T0);
+        lr.key = Some(("halo".into(), NP, IP));
+        let due = |since: f64, gap: Duration| lr.due(key, T0 + since, gap);
+        let ms = Duration::from_millis;
+        let s = Duration::from_secs;
+        assert!(due(9.0, s(1)));
+        assert!(due(9.75, ms(250)));
+        assert!(due(1.0, s(30)));
+        assert!(due(0.6, s(26)));
+        assert!(!due(8.5, s(1)), "negative control");
+        assert!(!due(9.5, ms(250)), "negative control");
+        assert!(!due(0.4, s(30)), "negative control");
+        assert!(lr.due(("other", NP, IP), T0 + 1.0, GAP), "key change");
+        assert!(lr.due(key, T0 - 1.0, GAP), "wall clock behind");
+        assert_eq!(
+            INJECT_PHASES_MAX,
+            PHASE1_TIMEOUT + PHASE2_TIMEOUT * MAX_ENTER_ATTEMPTS + VERIFY_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn liveness_commits_once_per_window() {
+        let _guard = crate::instance_lifecycle::tests::wake_test_guard();
+        let fx = live_fx();
+        let side = relaxed_side(&fx.path, 5000);
+        let n = count_commits(&side);
+        let mut lr = LivenessRefresh::with_side(Some(side));
+        for k in 0..60 {
+            let t = T0 + k as f64;
+            lr.refresh(&fx.delivery, "halo", NP, IP, GAP, t);
+            lr.refresh(&fx.delivery, "halo", NP, IP, GAP, t + 0.5);
+        }
+        // Old code: 4 autocommits per pass x 60 passes = 240.
+        assert_eq!(commits(&n), 7, "k = 0, 9, 18, 27, 36, 45, 54");
+    }
+
+    #[test]
+    fn liveness_forced_refresh() {
+        let _guard = crate::instance_lifecycle::tests::wake_test_guard();
+        // Each case primes a commit at T0, then calls once at T0+1.
+        let run = |case: &str| -> usize {
+            let fx = live_fx();
+            let side = relaxed_side(&fx.path, 5000);
+            let n = count_commits(&side);
+            let mut lr = LivenessRefresh::with_side(Some(side));
+            lr.refresh(&fx.delivery, "halo", NP, IP, GAP, T0);
+            assert_eq!(commits(&n), 1);
+            let (mut name, mut ip) = ("halo", IP);
+            match case {
+                "name" => name = "halo2",
+                "inject" => ip = IP + 1,
+                "row" => {
+                    fx.delivery.delete_notify_endpoint("halo", "pty").unwrap();
+                }
+                "invalidate" => lr.invalidate(),
+                _ => {}
+            }
+            lr.refresh(&fx.delivery, name, NP, ip, GAP, T0 + 1.0);
+            commits(&n) - 1
+        };
+        for case in ["name", "inject", "row", "invalidate"] {
+            assert_eq!(run(case), 1, "{case} forces a write");
+        }
+        assert_eq!(run("unchanged"), 0, "negative control");
+    }
+
+    #[test]
+    fn liveness_failure_retries() {
+        let _guard = crate::instance_lifecycle::tests::wake_test_guard();
+        let fx = live_fx();
+        let side = relaxed_side(&fx.path, 50);
+        let n = count_commits(&side);
+        let mut lr = LivenessRefresh::with_side(Some(side));
+
+        let blocker = HcomDb::open_raw_with(&fx.path, PROD).unwrap();
+        blocker.conn().execute_batch("BEGIN IMMEDIATE").unwrap();
+        lr.refresh(&fx.delivery, "halo", NP, IP, GAP, T0);
+        assert_eq!(commits(&n), 0);
+        assert!(lr.last_ok.is_none(), "a busy failure takes no stamp");
+        blocker.conn().execute_batch("ROLLBACK").unwrap();
+
+        lr.refresh(&fx.delivery, "halo", NP, IP, GAP, T0 + 1.0);
+        assert_eq!(commits(&n), 1);
+        assert_eq!(lr.last_ok, Some(T0 + 1.0));
+
+        // Missing instance row: the commit lands but nothing is stamped.
+        let mut lr = LivenessRefresh::with_side(Some(relaxed_side(&fx.path, 50)));
+        lr.refresh(&fx.delivery, "ghost", NP, IP, GAP, T0 + 2.0);
+        assert!(lr.last_ok.is_none());
+    }
+
+    #[test]
+    fn liveness_side_connection_is_relaxed() {
+        let _guard = crate::instance_lifecycle::tests::wake_test_guard();
+        let fx = live_fx();
+        let side = relaxed_side(&fx.path, 5000);
+        let side_n = count_commits(&side);
+        let delivery_n = count_commits(&fx.delivery);
+        let sync = |db: &HcomDb| -> i64 {
+            db.conn()
+                .query_row("PRAGMA synchronous", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!((sync(&side), sync(&fx.delivery)), (1, 2));
+        let mut lr = LivenessRefresh::with_side(Some(side));
+        lr.refresh(&fx.delivery, "halo", NP, IP, GAP, T0);
+        assert_eq!((commits(&side_n), commits(&delivery_n)), (1, 0));
+
+        // Without a side connection the write falls back to the FULL delivery
+        // connection: liveness is never skipped.
+        let mut lr = LivenessRefresh::with_side(None);
+        lr.refresh(&fx.delivery, "halo", NP, IP, GAP, T0);
+        assert_eq!(commits(&delivery_n), 1);
     }
 
     #[test]
