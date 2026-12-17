@@ -238,6 +238,9 @@ fn poll(args: &[String]) -> Result<serde_json::Value> {
         return Ok(serde_json::json!({"wake": false}));
     };
     let mut db = HcomDb::open()?;
+    // Everything this process commits (ModState, plugin endpoint, gate status,
+    // heartbeat) is rebuilt on the next cycle; no message, cursor or ack.
+    db.relax_commit_sync_quiet("claude-mod-poll");
     if let Some(event) = args
         .windows(2)
         .find(|pair| pair[0] == "--event")
@@ -255,26 +258,51 @@ fn poll(args: &[String]) -> Result<serde_json::Value> {
         return Ok(serde_json::json!({"wake": false}));
     }
 
-    let Some(current) = load(&db, session, process)? else {
+    // A wait of up to 8 s on each of the two write locks, plus the 10 s
+    // listen, stays inside the 30 s the JS side allows.
+    db.set_busy_timeout(8000)?;
+    let observe = args.iter().any(|arg| arg == "--observe");
+    poll_cycle(&mut db, session, process, observe, |notify| {
+        notify.wait(WAIT);
+    })
+}
+
+/// One poll cycle with two write locks: lock 1 loads the state, refreshes the
+/// heartbeat and registers the plugin endpoint; lock 2 drops the endpoint and
+/// completes the cycle in `finish`. Never hold a lock across `wait`.
+fn poll_cycle(
+    db: &mut HcomDb,
+    session: &str,
+    process: &str,
+    observe: bool,
+    wait: impl FnOnce(&crate::notify::NotifyServer),
+) -> Result<serde_json::Value> {
+    let notify = crate::notify::NotifyServer::new()?;
+    let Some(current) = db.with_write_scope(|| {
+        let Some(current) = load(db, session, process)? else {
+            return Ok(None);
+        };
+        db.update_heartbeat(&current.name)?;
+        db.upsert_notify_endpoint(&current.name, "plugin", notify.port())?;
+        Ok(Some(current))
+    })?
+    else {
         return Ok(serde_json::json!({"wake": false}));
     };
-    let name = &current.name;
-    db.update_heartbeat(name)?;
-
-    let notify = crate::notify::NotifyServer::new()?;
-    db.upsert_notify_endpoint(name, "plugin", notify.port())?;
-    let observe = args.iter().any(|arg| arg == "--observe");
-    if observe || !wake_due(&db, name, &current) {
-        notify.wait(WAIT);
+    if observe || !wake_due(db, &current.name, &current) {
+        wait(&notify);
     }
     db.reconnect_if_stale();
-    db.conn().execute(
-        "DELETE FROM notify_endpoints WHERE instance = ?1 AND kind = 'plugin' AND port = ?2",
-        rusqlite::params![name, notify.port()],
-    )?;
-    // Last step: a claimed wake is only committed with the healthy cycle.
-    let wake = finish(&db, session, process, !observe)?;
-    Ok(serde_json::json!({"wake": wake}))
+    let finished = db.with_write_scope(|| {
+        db.conn().execute(
+            "DELETE FROM notify_endpoints WHERE instance = ?1 AND kind = 'plugin' AND port = ?2",
+            rusqlite::params![current.name, notify.port()],
+        )?;
+        // Last step: a claimed wake is only committed with the healthy cycle.
+        // The endpoint DELETE commits even when `finish` fails, as before.
+        Ok(finish(db, session, process, !observe))
+    })?;
+    Ok(serde_json::json!({"wake": finished?}))
 }
 
 /// Records a mod report. Reports never count as a successful cycle, so they
@@ -778,5 +806,70 @@ mod tests {
         finish(&db, "session-1", "process-1", false).unwrap();
         assert!(!finish(&db, "session-1", "process-1", true).unwrap());
         assert!(db.has_pending("nova"));
+    }
+
+    fn commit_counter(db: &HcomDb) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let n = std::sync::Arc::new(AtomicUsize::new(0));
+        let hook = n.clone();
+        db.conn()
+            .commit_hook(Some(move || {
+                hook.fetch_add(1, Ordering::SeqCst);
+                false
+            }))
+            .expect("install commit hook");
+        n
+    }
+
+    fn commits(n: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> usize {
+        n.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[test]
+    fn poll_cycle_takes_two_write_locks() {
+        let (_dir, mut db) = database();
+        db.mark_claude_session_validated("session-1", "nova")
+            .unwrap();
+        db.conn().execute(
+            "INSERT INTO events (type,timestamp,instance,data) VALUES ('message','2026-01-01T00:00:00Z','luna','{\"from\":\"luna\",\"text\":\"hello\",\"scope\":\"broadcast\"}')", [],
+        ).unwrap();
+        let n = commit_counter(&db);
+        // Mail pending and the instance idle: a wake is due, so no wait.
+        let out = poll_cycle(&mut db, "session-1", "process-1", false, |_| {}).unwrap();
+        assert_eq!(commits(&n), 2);
+        assert_eq!(out, serde_json::json!({"wake": true}));
+        assert!(!db.has_notify_endpoint_kind("nova", "plugin"));
+        assert!(db.get_instance_full("nova").unwrap().unwrap().last_stop > 0);
+
+        // Counter calibration: one report scope is one commit.
+        let before = commits(&n);
+        record_report(&db, "session-1", "process-1", "submission-failed", "x").unwrap();
+        assert_eq!(commits(&n) - before, 1);
+    }
+
+    #[test]
+    fn finish_failure_still_drops_plugin_endpoint() {
+        let (dir, mut db) = database();
+        db.mark_claude_session_validated("session-1", "nova")
+            .unwrap();
+        let state_key = key("session-1", "process-1");
+        let path = dir.path().join("hcom.db");
+        let result = poll_cycle(&mut db, "session-1", "process-1", true, |_| {
+            let other = HcomDb::open_raw(&path).unwrap();
+            other
+                .conn()
+                .execute_batch(
+                    "CREATE TRIGGER fail_state BEFORE INSERT ON kv
+                     WHEN NEW.key LIKE 'claude_mod:%'
+                     BEGIN SELECT RAISE(ABORT, 'disk'); END;",
+                )
+                .unwrap();
+        });
+        assert!(result.is_err());
+        assert!(!db.has_notify_endpoint_kind("nova", "plugin"));
+        // Lock 1 stored the state; the failed finish left it as lock 1 wrote it.
+        let stored = db.kv_get(&state_key).unwrap().unwrap();
+        let parsed: ModState = serde_json::from_str(&stored).unwrap();
+        assert_eq!(parsed.checked_at, 0.0, "finish never completed");
     }
 }

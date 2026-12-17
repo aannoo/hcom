@@ -127,7 +127,7 @@ pub fn is_in_wake_grace_shared(db: &crate::db::HcomDb) -> bool {
 /// Wake-grace check for long-lived loops, which also publishes the shared state
 /// that [`is_in_wake_grace_shared`] reads.
 ///
-/// Call it every poll: the beacon write is what tells short-lived processes that
+/// Call it every liveness refresh: the beacon write is what tells short-lived processes that
 /// a loop is running and up to date, and the drift branch is what arms the grace
 /// window for them the instant this process observes a wake.
 pub fn is_in_wake_grace_publishing(db: &crate::db::HcomDb) -> bool {
@@ -1013,7 +1013,7 @@ fn cleanup_stale_remote_instances(db: &HcomDb) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::path::PathBuf;
 
@@ -1043,7 +1043,7 @@ mod tests {
     /// into any reaper test running beside it. Serialize the ones that care.
     static WAKE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    fn wake_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn wake_test_guard() -> std::sync::MutexGuard<'static, ()> {
         let guard = WAKE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1550,6 +1550,77 @@ mod tests {
         assert!(instance_exists(&db, "adopted"));
 
         reset_wake_state_for_test();
+        cleanup(path);
+    }
+
+    #[test]
+    fn liveness_worst_age_meets_consumers() {
+        let _guard = wake_test_guard();
+        let (db, path) = setup_test_db();
+        let now = now_epoch_i64();
+        let worst = crate::delivery::LIVENESS_WORST_AGE_SECS;
+
+        // Heartbeat: a listening pty seat (tcp_mode=1) at the worst age stays listening.
+        let listening = |age: i64| InstanceRow {
+            name: "seat".into(),
+            status: ST_LISTENING.into(),
+            status_time: now - 3600,
+            last_stop: now - age,
+            tcp_mode: 1,
+            ..default_instance()
+        };
+        let ok = get_instance_status(&listening(worst), &db);
+        assert_eq!(ok.status, ST_LISTENING);
+        let stale = get_instance_status(&listening(36), &db);
+        assert_eq!(stale.status, ST_INACTIVE, "negative control: 36 s is stale");
+        assert_eq!(stale.context, "stale");
+
+        // Beacon: a gap of the worst age does not arm the wake grace.
+        db.kv_set(
+            "_wake_last_wall",
+            Some(&(now_epoch_f64() - worst as f64).to_string()),
+        )
+        .unwrap();
+        assert!(!is_in_wake_grace_shared(&db));
+        reset_wake_state_for_test();
+        db.kv_set(
+            "_wake_last_wall",
+            Some(&(now_epoch_f64() - 31.0).to_string()),
+        )
+        .unwrap();
+        assert!(
+            is_in_wake_grace_shared(&db),
+            "negative control: 31 s arms the grace"
+        );
+
+        // Orphan prune: endpoint rows refreshed at the worst age survive.
+        let seed = |age: f64| {
+            db.conn()
+                .execute("DELETE FROM notify_endpoints", [])
+                .unwrap();
+            for kind in ["pty", "inject"] {
+                db.conn()
+                    .execute(
+                        "INSERT INTO notify_endpoints (instance, kind, port, updated_at)
+                         VALUES ('ghost', ?1, 4000, ?2)",
+                        rusqlite::params![kind, now_epoch_f64() - age],
+                    )
+                    .unwrap();
+            }
+        };
+        seed(worst as f64);
+        assert_eq!(
+            db.prune_orphan_endpoints(ORPHAN_ENDPOINT_GRACE_SECS)
+                .unwrap(),
+            0
+        );
+        seed(61.0);
+        assert_eq!(
+            db.prune_orphan_endpoints(ORPHAN_ENDPOINT_GRACE_SECS)
+                .unwrap(),
+            2,
+            "negative control: 61 s old orphans are pruned"
+        );
         cleanup(path);
     }
 
