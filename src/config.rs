@@ -1091,6 +1091,10 @@ pub fn get_merged_preset(name: &str) -> Option<MergedPreset> {
                     .get("pane_id_env")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string()),
+                close_on_exit: val
+                    .get("close_on_exit")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
             }),
         }
     });
@@ -1148,6 +1152,7 @@ pub fn get_merged_preset(name: &str) -> Option<MergedPreset> {
                 pane_id_env: t
                     .and_then(|t| t.pane_id_env.clone())
                     .or_else(|| b_pane_env.map(|s| s.to_string())),
+                close_on_exit: t.is_some_and(|t| t.close_on_exit),
             })
         }
     }
@@ -1219,6 +1224,7 @@ struct TomlPresetFields {
     open: Option<Vec<String>>,
     close: Option<Vec<String>>,
     pane_id_env: Option<String>,
+    close_on_exit: bool,
 }
 
 /// Fully merged terminal preset (TOML + built-in), as argument vectors.
@@ -1235,6 +1241,8 @@ pub struct MergedPreset {
     pub binary: Option<String>,
     pub app_name: Option<String>,
     pub pane_id_env: Option<String>,
+    /// Close the window when the tool exits instead of leaving a shell.
+    pub close_on_exit: bool,
 }
 
 impl MergedPreset {
@@ -2415,6 +2423,28 @@ pane_id_env = "MYTERM_PANE_ID"
         assert!(vars.contains("HERDR_PANE_ID"));
         assert!(vars.contains("KITTY_WINDOW_ID"));
         assert!(vars.contains("MYTERM_PANE_ID"));
+    }
+
+    #[test]
+    #[serial]
+    fn test_merged_preset_close_on_exit_is_opt_in() {
+        let (_dir, hcom_dir, _home, _guard) = isolated_test_env();
+        std::fs::write(
+            hcom_dir.join("config.toml"),
+            r#"
+[terminal.presets.closing]
+open = "myterm spawn -- bash {script}"
+close_on_exit = true
+
+[terminal.presets.plain]
+open = "myterm spawn -- bash {script}"
+"#,
+        )
+        .unwrap();
+
+        assert!(get_merged_preset("closing").unwrap().close_on_exit);
+        assert!(!get_merged_preset("plain").unwrap().close_on_exit);
+        assert!(!get_merged_preset("kitty").unwrap().close_on_exit);
     }
 
     #[test]

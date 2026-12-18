@@ -1306,6 +1306,7 @@ fn launch_display_name(tool_id: Option<&str>) -> &'static str {
 /// Create a bash script for terminal launch.
 ///
 /// Scripts provide uniform execution across all platforms/terminals.
+#[allow(clippy::too_many_arguments)]
 pub fn create_bash_script(
     script_file: &Path,
     env: &HashMap<String, String>,
@@ -1314,6 +1315,7 @@ pub fn create_bash_script(
     background: bool,
     tool_id: Option<&str>,
     opens_new_window: bool,
+    close_on_exit: bool,
 ) -> Result<()> {
     let tool_name = launch_display_name(tool_id);
 
@@ -1408,7 +1410,11 @@ pub fn create_bash_script(
     }
     writeln!(f, "{}", final_command)?;
 
-    if opens_new_window {
+    if opens_new_window && close_on_exit {
+        // The preset asked for the window to close with the tool.
+        writeln!(f, "rm -f {}", shell_quote(&script_file.to_string_lossy()))?;
+        writeln!(f, "exit")?;
+    } else if opens_new_window {
         // Clear hcom state from the interactive shell left open after the tool
         // exits. Derive from HCOM_IDENTITY_VARS (so new identity/batch vars are
         // covered automatically) plus the non-identity per-launch vars exported
@@ -2528,6 +2534,8 @@ pub fn launch_terminal(
             opens_new_window,
         )?;
     } else {
+        let close_on_exit = opens_new_window
+            && crate::config::get_merged_preset(&terminal_mode).is_some_and(|p| p.close_on_exit);
         create_bash_script(
             &script_file,
             &final_env,
@@ -2536,6 +2544,7 @@ pub fn launch_terminal(
             background,
             tool_id,
             opens_new_window,
+            close_on_exit,
         )?;
     }
 
@@ -3496,11 +3505,56 @@ mod tests {
     }
 
     #[test]
+    fn test_create_bash_script_new_window_keeps_shell_unless_close_on_exit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("launch.sh");
+        let env = HashMap::new();
+        create_bash_script(
+            &script,
+            &env,
+            None,
+            "codex",
+            false,
+            Some("codex"),
+            true,
+            false,
+        )
+        .unwrap();
+        let content = std::fs::read_to_string(&script).unwrap();
+        assert_eq!(content.lines().last(), Some("exec bash -l"));
+
+        create_bash_script(
+            &script,
+            &env,
+            None,
+            "codex",
+            false,
+            Some("codex"),
+            true,
+            true,
+        )
+        .unwrap();
+        let content = std::fs::read_to_string(&script).unwrap();
+        assert_eq!(content.lines().last(), Some("exit"));
+        assert!(!content.contains("exec bash"));
+    }
+
+    #[test]
     fn native_claude_scripts_strip_parent_session_markers() {
         let tmp = tempfile::tempdir().unwrap();
         let env = HashMap::new();
         let bash = tmp.path().join("launch.sh");
-        create_bash_script(&bash, &env, None, "true", true, Some("claude"), false).unwrap();
+        create_bash_script(
+            &bash,
+            &env,
+            None,
+            "true",
+            true,
+            Some("claude"),
+            false,
+            false,
+        )
+        .unwrap();
         let ps = tmp.path().join("launch.ps1");
         create_powershell_script(&ps, &env, None, "true", true, Some("claude"), false).unwrap();
         for var in crate::integration_spec::CLAUDE.instance_state_env {

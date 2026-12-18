@@ -1755,6 +1755,7 @@ pub fn terminal_help_text(show_current: bool) -> String {
     lines.push("  close = \"myterm kill --id {pane_id}\"".to_string());
     lines.push("  binary = \"myterm\"".to_string());
     lines.push("  pane_id_env = \"MYTERM_PANE_ID\"".to_string());
+    lines.push("  close_on_exit = true   # close the window when the agent exits".to_string());
     lines.push(String::new());
     lines.push("Placeholders:".to_string());
     lines.push("  {script}     = hcom-generated launch wrapper script path".to_string());
