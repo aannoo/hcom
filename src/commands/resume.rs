@@ -506,8 +506,10 @@ fn prepare_resume_plan_from_source(
 
     let mut merged_args = merged_cli_args.clone();
 
-    let is_headless =
-        launch_flags.headless || is_background_from_args(&launch_tool, &merged_args) || background;
+    // An explicit --terminal opens the saved session in a terminal; otherwise keep the saved mode.
+    let is_headless = launch_flags.headless
+        || is_background_from_args(&launch_tool, &merged_args)
+        || (background && launch_flags.terminal.is_none());
 
     // Claude background defaults to the live PTY session; only an explicit
     // `-p`/`--print` (NativePrint) gets the detached print-mode defaults. This
@@ -3350,6 +3352,54 @@ mod tests {
             .unwrap_or_else(|e| panic!("{tool} headless fork rejected: {e}"));
             assert!(plan.launch.background, "{tool} fork should be headless");
         }
+    }
+
+    #[test]
+    fn test_resume_of_headless_agent_follows_explicit_terminal() {
+        let db = test_db();
+        let mut data = serde_json::Map::new();
+        data.insert("session_id".into(), json!("pi-session"));
+        data.insert("tool".into(), json!("pi"));
+        data.insert("status".into(), json!(ST_INACTIVE));
+        data.insert("created_at".into(), json!(1.0));
+        db.save_instance_named("pira", &data).unwrap();
+        let snapshot = serde_json::json!({
+            "action": "stopped",
+            "snapshot": {
+                "tool": "pi",
+                "session_id": "pi-session",
+                "launch_args": "[]",
+                "tag": "",
+                "background": 1,
+                "last_event_id": 0,
+                "directory": "/tmp"
+            }
+        });
+        db.conn()
+            .execute(
+                "INSERT INTO events (timestamp, type, instance, data) VALUES (?, 'life', 'pira', ?)",
+                rusqlite::params!["2026-01-01T00:00:00Z", snapshot.to_string()],
+            )
+            .unwrap();
+
+        let saved = prepare_resume_plan(&db, "pira", false, &[], &GlobalFlags::default()).unwrap();
+        assert!(
+            saved.launch.background,
+            "a plain resume keeps the saved headless mode"
+        );
+
+        let windowed = prepare_resume_plan(
+            &db,
+            "pira",
+            false,
+            &s(&["--terminal", "kitty"]),
+            &GlobalFlags::default(),
+        )
+        .unwrap();
+        assert!(
+            !windowed.launch.background,
+            "an explicit --terminal opens a window"
+        );
     }
 
     #[test]
