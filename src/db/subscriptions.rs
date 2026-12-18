@@ -221,8 +221,26 @@ fn kv_store_sub(db: &HcomDb, key: &str, sub: &serde_json::Value) {
     }
 }
 
+// A stale processor must not recreate a retired subscription or overwrite a newer cursor.
+fn advance_sub_cursor(db: &HcomDb, key: &str, snapshot: &str, event_id: i64) {
+    if let Err(e) = db.conn.execute(
+        "UPDATE kv SET value = json_set(value, '$.last_id', ?1)
+         WHERE key = ?2 AND COALESCE(json_extract(value, '$.last_id'), 0) < ?1
+           AND json_extract(value, '$.caller') IS json_extract(?3, '$.caller')
+           AND json_extract(value, '$.created') IS json_extract(?3, '$.created')",
+        params![event_id, key, snapshot],
+    ) {
+        crate::log::log_error("db", "advance_sub_cursor", &format!("{e}"));
+    }
+}
+
 /// Clear agy grace timers when the target is working again (deliver/tool/active).
-fn clear_agy_reqwatch_idle_grace(db: &HcomDb, target: &str, only: Option<&HashSet<String>>) {
+fn clear_agy_reqwatch_idle_grace(
+    db: &HcomDb,
+    target: &str,
+    event_id: i64,
+    only: Option<&HashSet<String>>,
+) {
     for (key, sub, filters) in load_reqwatch_subs(db, only) {
         if filters.get("target_tool").and_then(|v| v.as_str()) != Some("antigravity") {
             continue;
@@ -233,11 +251,13 @@ fn clear_agy_reqwatch_idle_grace(db: &HcomDb, target: &str, only: Option<&HashSe
         if sub.get("idle_grace_until").is_none() {
             continue;
         }
-        let mut sub_mut = sub.clone();
-        if let Some(obj) = sub_mut.as_object_mut() {
-            obj.remove("idle_grace_until");
-            obj.remove("idle_grace_event_id");
-            kv_store_sub(db, &key, &sub_mut);
+        // A cursor advance must not block clearing this idle spell.
+        if let Err(e) = db.conn.execute(
+            "UPDATE kv SET value = json_remove(value, '$.idle_grace_until', '$.idle_grace_event_id')
+             WHERE key = ?1 AND COALESCE(json_extract(value, '$.idle_grace_event_id'), 0) < ?2",
+            params![key, event_id],
+        ) {
+            crate::log::log_error("db", "clear_agy_reqwatch_idle_grace", &format!("{e}"));
         }
     }
 }
@@ -509,7 +529,6 @@ pub(crate) fn restore_stopped_subscriptions(db: &HcomDb, name: &str) -> Result<u
             .filter(|(_, cursor)| **cursor < event_id)
             .map(|(key, _)| key.clone())
             .collect();
-        apply_request_watch_transitions(db, &event_type, &instance, &data, Some(&eligible));
         fire_matching_subscriptions(
             db,
             event_id,
@@ -658,7 +677,6 @@ pub(crate) fn process_logged_event(
         return;
     }
 
-    apply_request_watch_transitions(db, event_type, instance, data, None);
     fire_matching_subscriptions(db, event_id, event_type, instance, data, None, None);
 
     // A grace expiry is not itself an event. Sweep after handling the current
@@ -670,6 +688,7 @@ pub(crate) fn process_logged_event(
 /// watches, and agy grace resets. Limited to `only` (subscription keys).
 fn apply_request_watch_transitions(
     db: &HcomDb,
+    event_id: i64,
     event_type: &str,
     instance: &str,
     data: &serde_json::Value,
@@ -711,7 +730,7 @@ fn apply_request_watch_transitions(
     if event_type == "status" {
         let status = data.get("status").and_then(|v| v.as_str()).unwrap_or("");
         if status == "active" || status == "blocked" {
-            clear_agy_reqwatch_idle_grace(db, instance, only);
+            clear_agy_reqwatch_idle_grace(db, instance, event_id, only);
         }
     }
 }
@@ -746,6 +765,7 @@ fn fire_matching_subscriptions(
     only: Option<&HashSet<String>>,
     mut defer_reactions: Option<&mut Vec<OnHitReaction>>,
 ) {
+    apply_request_watch_transitions(db, event_id, event_type, instance, data, only);
     let rows: Vec<(String, String)> = match db.conn.prepare_cached(
         "SELECT key, value FROM kv
          WHERE key LIKE 'events_sub:%'
@@ -897,9 +917,7 @@ fn fire_matching_subscriptions(
                     )
                     .unwrap_or(0);
                 if waterline < request_id {
-                    let mut sub_mut = sub.clone();
-                    sub_mut["last_id"] = serde_json::json!(event_id);
-                    kv_store_sub(db, key, &sub_mut);
+                    advance_sub_cursor(db, key, value, event_id);
                     continue;
                 }
 
@@ -927,17 +945,16 @@ fn fire_matching_subscriptions(
                     now,
                 ) {
                     super::reqwatch_policy::ReqwatchNotifyDecision::Skip => continue,
-                    super::reqwatch_policy::ReqwatchNotifyDecision::Defer {
-                        set_grace_if_absent,
-                    } => {
-                        let mut sub_mut = sub.clone();
-                        sub_mut["last_id"] = serde_json::json!(event_id);
-                        if set_grace_if_absent {
-                            sub_mut["idle_grace_until"] =
-                                serde_json::json!(now + AGY_REQWATCH_IDLE_GRACE_SEC);
-                            sub_mut["idle_grace_event_id"] = serde_json::json!(event_id);
+                    super::reqwatch_policy::ReqwatchNotifyDecision::Defer { .. } => {
+                        // Test for an existing grace at write time, after any concurrent reset.
+                        if let Err(e) = db.conn.execute(
+                            "UPDATE kv SET value = json_insert(json_set(value, '$.last_id', ?1),
+                                '$.idle_grace_until', ?2, '$.idle_grace_event_id', ?1)
+                             WHERE key = ?3 AND COALESCE(json_extract(value, '$.last_id'), 0) < ?1",
+                            params![event_id, now + AGY_REQWATCH_IDLE_GRACE_SEC, key],
+                        ) {
+                            crate::log::log_error("db", "defer_reqwatch", &format!("{e}"));
                         }
-                        kv_store_sub(db, key, &sub_mut);
                         continue;
                     }
                     super::reqwatch_policy::ReqwatchNotifyDecision::Proceed => {}
@@ -998,26 +1015,7 @@ fn fire_matching_subscriptions(
                 );
             }
         } else {
-            let mut sub_mut = sub.clone();
-            sub_mut["last_id"] = serde_json::json!(event_id);
-            match serde_json::to_string(&sub_mut) {
-                Ok(json) => {
-                    if let Err(e) = db.kv_set(key, Some(&json)) {
-                        crate::log::log_error(
-                            "db",
-                            "check_event_subscriptions.kv_set_cursor",
-                            &format!("{e}"),
-                        );
-                    }
-                }
-                Err(e) => {
-                    crate::log::log_error(
-                        "db",
-                        "check_event_subscriptions.serialize_cursor",
-                        &format!("{e}"),
-                    );
-                }
-            }
+            advance_sub_cursor(db, key, value, event_id);
         }
     }
 }
@@ -1661,6 +1659,8 @@ mod tests {
             &serde_json::json!({"status": "listening", "context": ""}),
         )
         .unwrap();
+        // A delayed active event must not clear a newer listening spell.
+        clear_agy_reqwatch_idle_grace(&db, "nabe", request_id, None);
         assert!(
             db.kv_get(&sub_key)
                 .unwrap()
@@ -2010,6 +2010,32 @@ mod tests {
         assert_eq!(sub_val["last_id"], 0);
 
         cleanup_test_db(db_path);
+    }
+
+    #[test]
+    fn stale_cursor_cannot_revive_a_retired_subscription() {
+        let (db, path) = setup_full_test_db();
+        let key = "events_sub:temp";
+        let snapshot = json!({"caller":"temp", "created":1, "last_id":1}).to_string();
+        db.kv_set(key, Some(&snapshot)).unwrap();
+        let other = HcomDb::open_raw(&path).unwrap();
+        assert_eq!(other.cleanup_subscriptions("temp").unwrap(), 1);
+        advance_sub_cursor(&db, key, &snapshot, 2);
+        assert!(db.kv_get(key).unwrap().is_none());
+
+        // Reusing a key must not transfer the old cursor or sender metadata.
+        for replacement in [
+            json!({"caller":"other", "created":1, "last_id":0}),
+            json!({"caller":"temp", "created":2, "last_id":0}),
+            json!({"caller":"temp", "created":1, "last_id":2, "caller_kind":"system"}),
+        ] {
+            kv_store_sub(&other, key, &replacement);
+            advance_sub_cursor(&db, key, &snapshot, 2);
+            assert_eq!(db.kv_get(key).unwrap().unwrap(), replacement.to_string());
+        }
+        drop(other);
+        drop(db);
+        cleanup_test_db(path);
     }
 
     #[test]
