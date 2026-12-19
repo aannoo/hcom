@@ -1306,6 +1306,7 @@ fn launch_display_name(tool_id: Option<&str>) -> &'static str {
 /// Create a bash script for terminal launch.
 ///
 /// Scripts provide uniform execution across all platforms/terminals.
+#[allow(clippy::too_many_arguments)]
 pub fn create_bash_script(
     script_file: &Path,
     env: &HashMap<String, String>,
@@ -1314,6 +1315,7 @@ pub fn create_bash_script(
     background: bool,
     tool_id: Option<&str>,
     opens_new_window: bool,
+    close_on_exit: bool,
 ) -> Result<()> {
     let tool_name = launch_display_name(tool_id);
 
@@ -1408,7 +1410,7 @@ pub fn create_bash_script(
     }
     writeln!(f, "{}", final_command)?;
 
-    if opens_new_window {
+    if opens_new_window && !close_on_exit {
         // Clear hcom state from the interactive shell left open after the tool
         // exits. Derive from HCOM_IDENTITY_VARS (so new identity/batch vars are
         // covered automatically) plus the non-identity per-launch vars exported
@@ -1419,6 +1421,7 @@ pub fn create_bash_script(
         writeln!(f, "rm -f {}", shell_quote(&script_file.to_string_lossy()))?;
         writeln!(f, "exec bash -l")?;
     } else if !background {
+        // Preserve the tool status across cleanup for both current and auto-closing terminals.
         writeln!(f, "hcom_status=$?")?;
         writeln!(f, "rm -f {}", shell_quote(&script_file.to_string_lossy()))?;
         writeln!(f, "exit $hcom_status")?;
@@ -2365,13 +2368,20 @@ fn parse_herdr_pane_id(captured: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+fn herdr_pane_command(script: &str, close_on_exit: bool) -> String {
+    // Replace the pane shell too, so no prompt remains after the runner exits.
+    let launcher = if close_on_exit { "exec bash" } else { "bash" };
+    format!("{launcher} {}", shell_quote(script))
+}
+
 /// Launch a herdr pane in two steps: `tab create` (whose stdout JSON carries
-/// the new pane id) then `pane run <pane_id> "bash <script>"` to start hcom's
+/// the new pane id) then `pane run <pane_id> "[exec] bash <script>"` to start hcom's
 /// normal runner inside it. Returns `(success, captured_stdout)` where the
 /// captured stdout is the `tab create` envelope — `write_terminal_id` re-parses
 /// the pane id out of it exactly like every other terminal's captured id.
 fn launch_herdr_two_step(
     create_template: &[String],
+    close_on_exit: bool,
     ctx: TerminalCommandContext<'_>,
     inside_ai_tool: bool,
 ) -> Result<(bool, String)> {
@@ -2389,7 +2399,7 @@ fn launch_herdr_two_step(
     };
 
     // Step 2: run hcom's generated runner script in the new pane. `pane run`
-    // sends the text and presses Enter, so `bash <script>` is the whole line.
+    // sends the text and presses Enter, so pass a single shell command.
     // The script path is shell-quoted: herdr types it into the pane's shell,
     // and hcom's launch dir lives under $HOME, which can contain spaces.
     let run_argv = vec![
@@ -2397,7 +2407,7 @@ fn launch_herdr_two_step(
         "pane".to_string(),
         "run".to_string(),
         pane_id.clone(),
-        format!("bash {}", shell_quote(ctx.script)),
+        herdr_pane_command(ctx.script, close_on_exit),
     ];
     // Don't `?`-propagate a step-2 failure directly: step 1 already opened the
     // pane, so bailing here would orphan an empty pane that looks like a live
@@ -2516,6 +2526,10 @@ pub fn launch_terminal(
         fs::create_dir_all(parent).ok();
     }
 
+    let close_on_exit = cfg!(unix)
+        && opens_new_window
+        && crate::config::get_merged_preset(&terminal_mode).is_some_and(|p| p.close_on_exit);
+
     // Create script. Windows uses a native PowerShell script; Unix uses bash.
     if cfg!(windows) {
         create_powershell_script(
@@ -2536,6 +2550,7 @@ pub fn launch_terminal(
             background,
             tool_id,
             opens_new_window,
+            close_on_exit,
         )?;
     }
 
@@ -2725,11 +2740,11 @@ pub fn launch_terminal(
                 .filter(|s| !s.is_empty()),
         };
         // Herdr launches in two steps: `tab create` (stdout carries the pane
-        // id) then `pane run <pane_id> "bash {script}"`. This doesn't fit the
+        // id) then `pane run <pane_id> "[exec] bash {script}"`. This doesn't fit the
         // single-argv preset model, so handle it natively. Everything else is a
         // single spawn.
         let (success, captured_id) = if terminal_mode == "herdr" {
-            launch_herdr_two_step(&cmd_template, ctx, inside_ai_tool)?
+            launch_herdr_two_step(&cmd_template, close_on_exit, ctx, inside_ai_tool)?
         } else {
             // The Windows `.ps1`-via-PowerShell variant is already selected by
             // the preset's `open_argv(cfg!(windows))`; no text rewrite needed.
@@ -3496,11 +3511,129 @@ mod tests {
     }
 
     #[test]
+    fn herdr_replaces_the_pane_shell_only_for_auto_close() {
+        let path = "/tmp/my launch.sh";
+        assert_eq!(herdr_pane_command(path, false), "bash '/tmp/my launch.sh'");
+        assert_eq!(
+            herdr_pane_command(path, true),
+            "exec bash '/tmp/my launch.sh'"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn smart_presets_inherit_close_on_exit_unless_overridden() {
+        let (_dir, hcom_dir, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
+        std::fs::write(
+            hcom_dir.join("config.toml"),
+            r#"
+[terminal.presets.kitty]
+close_on_exit = true
+[terminal.presets.kitty-tab]
+close_on_exit = false
+[terminal.presets.wezterm]
+close_on_exit = true
+[terminal.presets.wezterm-window]
+binary = "wezterm"
+"#,
+        )
+        .unwrap();
+        let _env = EnvVarGuard::remove(TERMINAL_CONTEXT_VARS);
+        unsafe {
+            std::env::set_var("KITTY_WINDOW_ID", "1");
+            std::env::set_var("KITTY_LISTEN_ON", "unix:/tmp/kitty-test");
+            std::env::set_var("WEZTERM_PANE", "1");
+        }
+        let closes = |name: &str| {
+            crate::config::get_merged_preset(name)
+                .unwrap()
+                .close_on_exit
+        };
+        for parent in ["kitty", "wezterm"] {
+            let (variant, _) = normalize_terminal_mode_for_launch(parent.to_string(), true, false);
+            assert_eq!(variant, format!("{parent}-split"));
+            assert!(closes(&variant));
+        }
+        assert!(closes("kitty-window"));
+        assert!(!closes("kitty-tab"));
+        assert!(closes("wezterm-window"));
+        assert!(closes("wezterm-tab"));
+    }
+
+    #[test]
+    fn test_create_bash_script_new_window_keeps_shell_unless_close_on_exit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("launch.sh");
+        let env = HashMap::new();
+        create_bash_script(
+            &script,
+            &env,
+            None,
+            "codex",
+            false,
+            Some("codex"),
+            true,
+            false,
+        )
+        .unwrap();
+        let content = std::fs::read_to_string(&script).unwrap();
+        assert_eq!(content.lines().last(), Some("exec bash -l"));
+
+        create_bash_script(
+            &script,
+            &env,
+            None,
+            "codex",
+            false,
+            Some("codex"),
+            true,
+            true,
+        )
+        .unwrap();
+        let content = std::fs::read_to_string(&script).unwrap();
+        assert_eq!(content.lines().last(), Some("exit $hcom_status"));
+        assert!(!content.contains("exec bash"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closing_window_preserves_tool_status_and_removes_script() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("launch with spaces.sh");
+        for code in [0, 42] {
+            create_bash_script(
+                &script,
+                &HashMap::new(),
+                None,
+                &format!("(exit {code})"),
+                false,
+                None,
+                true,
+                true,
+            )
+            .unwrap();
+            let output = Command::new("bash").arg(&script).output().unwrap();
+            assert_eq!(output.status.code(), Some(code));
+            assert!(!script.exists());
+        }
+    }
+
+    #[test]
     fn native_claude_scripts_strip_parent_session_markers() {
         let tmp = tempfile::tempdir().unwrap();
         let env = HashMap::new();
         let bash = tmp.path().join("launch.sh");
-        create_bash_script(&bash, &env, None, "true", true, Some("claude"), false).unwrap();
+        create_bash_script(
+            &bash,
+            &env,
+            None,
+            "true",
+            true,
+            Some("claude"),
+            false,
+            false,
+        )
+        .unwrap();
         let ps = tmp.path().join("launch.ps1");
         create_powershell_script(&ps, &env, None, "true", true, Some("claude"), false).unwrap();
         for var in crate::integration_spec::CLAUDE.instance_state_env {
