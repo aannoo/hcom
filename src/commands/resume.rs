@@ -461,7 +461,12 @@ fn prepare_resume_plan_from_source(
 
     // Extract hcom-level flags from extra args before tool parsing.
     let (dir_override, launch_flags, clean_extra) = extract_resume_flags(extra_args);
-    let run_here = crate::commands::launch::json_run_here(&launch_flags)?;
+    // A named terminal takes precedence over the single-agent interactive default.
+    let run_here = crate::commands::launch::json_run_here(&launch_flags)?.or(launch_flags
+        .terminal
+        .as_deref()
+        .filter(|name| *name != "here")
+        .map(|_| false));
 
     // Determine effective working directory:
     // - Explicit --dir flag wins (validated and canonicalized)
@@ -3400,6 +3405,39 @@ mod tests {
             !windowed.launch.background,
             "an explicit --terminal opens a window"
         );
+
+        let interactive = |plan: &PreparedResume| {
+            let launch = &plan.launch;
+            crate::launcher::will_run_in_current_terminal(
+                launch.count,
+                launch.background,
+                launch.run_here,
+                launch.terminal.as_deref(),
+                false,
+                true,
+            )
+        };
+        assert!(!interactive(&windowed));
+        assert_eq!(windowed.output.run_here, Some(false));
+        for (args, expected) in [
+            (s(&["--terminal", "here"]), true),
+            (s(&["--terminal", "kitty", "--run-here"]), true),
+            (s(&["--terminal", "here", "--no-run-here"]), false),
+        ] {
+            let plan =
+                prepare_resume_plan(&db, "pira", false, &args, &GlobalFlags::default()).unwrap();
+            assert_eq!(interactive(&plan), expected, "{args:?}");
+        }
+
+        let forced = prepare_resume_plan(
+            &db,
+            "pira",
+            false,
+            &s(&["--terminal", "kitty", "--headless"]),
+            &GlobalFlags::default(),
+        )
+        .unwrap();
+        assert!(forced.launch.background, "explicit --headless still wins");
     }
 
     #[test]
