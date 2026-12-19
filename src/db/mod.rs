@@ -995,7 +995,7 @@ impl HcomDb {
         subscriptions::cleanup_thread_memberships_for_name_reuse(self, name)
     }
 
-    /// Return active members of a thread in join order.
+    /// Return active, unexpired members of a thread in stored membership order.
     pub fn get_thread_members(&self, thread: &str) -> Vec<String> {
         // Delegates to db::subscriptions; events_sub: kv ownership lives there.
         subscriptions::get_thread_members(self, thread)

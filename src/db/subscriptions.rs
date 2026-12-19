@@ -12,7 +12,7 @@
 //! - `on_hit_text`: optional message to send when the subscription fires.
 //! - `caller_kind`: frozen sender kind for `on_hit_text` provenance.
 //! - `last_id`: cursor for the last event processed by this subscription.
-//! - `created`: creation timestamp used for ordering/listing.
+//! - `created`: timestamp used for ordering/listing; for thread memberships, refreshed on each send involving the member.
 //! - `once`: remove the subscription after its first match.
 //! - `delivery_only`: internal row used for routing state, not notification.
 //! - `auto_thread_member`: delivery-only thread membership marker.
@@ -31,6 +31,12 @@ use super::HcomDb;
 use crate::core::filters::{FILE_WRITE_CONTEXTS, build_sql_from_flags, collision_window_sql};
 use crate::messages::{InstanceInfo, MessageScope, ScopeResult, compute_scope, resolve_targets};
 use crate::shared::constants::extract_mentions;
+
+const THREAD_MEMBERSHIP_TTL_SECS: f64 = 30.0 * 24.0 * 60.0 * 60.0;
+
+fn thread_membership_cutoff(now: f64) -> f64 {
+    now - THREAD_MEMBERSHIP_TTL_SECS
+}
 
 fn subscription_is_delivery_only(sub: &serde_json::Value) -> bool {
     match sub.get("delivery_only") {
@@ -463,6 +469,8 @@ pub(crate) fn restore_stopped_subscriptions(db: &HcomDb, name: &str) -> Result<u
     // Each restored sub's saved cursor: an event at or before it predates the
     // sub's position and must neither match nor transition it.
     let mut cursors: HashMap<String, i64> = HashMap::new();
+    let cutoff = thread_membership_cutoff(crate::shared::time::now_epoch_f64());
+    let mut restored = 0;
     for sub in &subs {
         let Some(id) = sub.get("id").and_then(|v| v.as_str()) else {
             continue;
@@ -470,16 +478,26 @@ pub(crate) fn restore_stopped_subscriptions(db: &HcomDb, name: &str) -> Result<u
         if sub.get("caller").and_then(|v| v.as_str()) != Some(name) {
             continue;
         }
+        let delivery_only = subscription_is_delivery_only(sub);
+        if delivery_only
+            && (sub["auto_thread_member"] == true || sub["auto_thread_member"] == 1)
+            && !sub["created"]
+                .as_f64()
+                .is_some_and(|created| created > cutoff)
+        {
+            // A stop snapshot is historical data, not thread activity.
+            continue;
+        }
         let key = format!("events_sub:{id}");
         kv_store_sub(db, &key, sub);
-        if !subscription_is_delivery_only(sub) {
+        restored += 1;
+        if !delivery_only {
             cursors.insert(
                 key,
                 sub.get("last_id").and_then(|v| v.as_i64()).unwrap_or(0),
             );
         }
     }
-    let restored = subs.len() as u32;
     let Some(&replay_from) = cursors.values().min() else {
         return Ok(restored);
     };
@@ -539,7 +557,19 @@ pub(crate) fn cleanup_thread_memberships_for_name_reuse(db: &HcomDb, name: &str)
     Ok(deleted as u32)
 }
 
-/// Return active members of a thread in join order.
+/// Delete expired automatic routing rows without touching user subscriptions or event history.
+pub(crate) fn prune_expired_thread_memberships(db: &HcomDb, now: f64) -> Result<usize> {
+    Ok(db.conn().execute(
+        "DELETE FROM kv
+         WHERE key GLOB 'events_sub:*'
+           AND json_extract(value, '$.auto_thread_member') = 1
+           AND json_extract(value, '$.delivery_only') = 1
+           AND COALESCE(CAST(json_extract(value, '$.created') AS REAL), 0) <= ?",
+        params![thread_membership_cutoff(now)],
+    )?)
+}
+
+/// Return live, unexpired members of a thread in stored membership order.
 pub(crate) fn get_thread_members(db: &HcomDb, thread: &str) -> Vec<String> {
     let active_instances: HashSet<String> = db
         .conn()
@@ -555,18 +585,21 @@ pub(crate) fn get_thread_members(db: &HcomDb, thread: &str) -> Vec<String> {
         })
         .unwrap_or_default();
 
+    let cutoff = thread_membership_cutoff(crate::shared::time::now_epoch_f64());
     let rows: Vec<String> = db
         .conn()
         .prepare(
             "SELECT value FROM kv
-             WHERE key LIKE 'events_sub:%'
+             WHERE key GLOB 'events_sub:*'
                AND json_extract(value, '$.auto_thread_member') = 1
+               AND json_extract(value, '$.delivery_only') = 1
                AND json_extract(value, '$.thread_name') = ?
+               AND CAST(json_extract(value, '$.created') AS REAL) > ?
              ORDER BY json_extract(value, '$.created') ASC, key ASC",
         )
         .ok()
         .map(|mut stmt| {
-            stmt.query_map(rusqlite::params![thread], |row| row.get::<_, String>(0))
+            stmt.query_map(params![thread, cutoff], |row| row.get::<_, String>(0))
                 .ok()
                 .into_iter()
                 .flatten()
@@ -591,7 +624,7 @@ pub(crate) fn get_thread_members(db: &HcomDb, thread: &str) -> Vec<String> {
     members
 }
 
-/// Upsert memberships for recipients of a thread message.
+/// Upsert and refresh memberships for the sender and actual recipients of a thread message.
 pub(crate) fn add_thread_memberships(
     db: &HcomDb,
     thread: &str,
@@ -3187,7 +3220,7 @@ mod tests {
     }
 
     #[test]
-    fn test_resume_restores_thread_membership_dropped_by_name_reuse_cleanup() {
+    fn test_resume_restores_only_fresh_thread_membership_dropped_by_name_reuse_cleanup() {
         let (db, db_path) = setup_full_test_db();
         db.conn
             .execute(
@@ -3198,8 +3231,15 @@ mod tests {
         let member = json!({
             "id": "sub-thread", "caller": "mula", "thread_name": "uvx",
             "auto_thread_member": true, "delivery_only": true, "last_id": 0,
+            "created": crate::shared::time::now_epoch_f64(),
         });
         db.kv_set("events_sub:sub-thread", Some(&member.to_string()))
+            .unwrap();
+        let mut expired = member;
+        expired["id"] = json!("sub-old");
+        expired["created"] = json!(1.0);
+        expired["thread_name"] = json!("old");
+        db.kv_set("events_sub:sub-old", Some(&expired.to_string()))
             .unwrap();
 
         stop_for_resume(&db, "mula");
@@ -3210,6 +3250,7 @@ mod tests {
 
         assert_eq!(restore_stopped_subscriptions(&db, "mula").unwrap(), 1);
         assert!(db.kv_get("events_sub:sub-thread").unwrap().is_some());
+        assert!(db.kv_get("events_sub:sub-old").unwrap().is_none());
 
         cleanup_test_db(db_path);
     }
@@ -3395,6 +3436,30 @@ mod tests {
             serde_json::from_str(&db.kv_get(&sub_key).unwrap().unwrap()).unwrap();
         assert!(rearmed["idle_grace_until"].as_f64().unwrap() > 1.0);
 
+        cleanup_test_db(db_path);
+    }
+
+    #[test]
+    fn test_prune_expired_thread_memberships_only_deletes_expired_routing_rows() {
+        let (db, db_path) = setup_full_test_db();
+        let now = crate::shared::time::now_epoch_f64();
+        let cutoff = thread_membership_cutoff(now);
+        let expired = json!({"auto_thread_member": true, "delivery_only": true, "created": cutoff});
+        let fresh =
+            json!({"auto_thread_member": true, "delivery_only": true, "created": cutoff + 1.0});
+        let regular = json!({"caller": "luna", "created": cutoff, "sql": "0"});
+        for (key, value) in [
+            ("events_sub:old", expired),
+            ("events_sub:fresh", fresh),
+            ("events_sub:regular", regular),
+        ] {
+            db.kv_set(key, Some(&value.to_string())).unwrap();
+        }
+        assert_eq!(prune_expired_thread_memberships(&db, now).unwrap(), 1);
+        assert!(db.kv_get("events_sub:old").unwrap().is_none());
+        assert!(db.kv_get("events_sub:fresh").unwrap().is_some());
+        assert!(db.kv_get("events_sub:regular").unwrap().is_some());
+        assert_eq!(prune_expired_thread_memberships(&db, now).unwrap(), 0);
         cleanup_test_db(db_path);
     }
 

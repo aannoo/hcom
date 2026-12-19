@@ -723,6 +723,59 @@ fn start_send_events_roundtrip() {
 }
 
 #[test]
+fn send_file_dash_reads_stdin_and_regular_file_still_works() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let h = Hcom::new();
+    let sender = h.start();
+    let target = format!("@{}", h.start());
+    let mut child = h
+        .cmd()
+        .args(["send", "--name", &sender, &target, "--file", "-"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let piped = "First line\nSecond line\n";
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(piped.as_bytes())
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    let file_text = "From a file\n";
+    let file = h.workspace.join("message.txt");
+    std::fs::write(&file, file_text).unwrap();
+    let (code, _, stderr) = h.run([
+        "send",
+        "--name",
+        &sender,
+        &target,
+        "--file",
+        file.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+
+    let (code, out, stderr) = h.run(["events", "--type", "message", "--from", &sender]);
+    assert_eq!(code, 0, "{stderr}");
+    let mut delivered: Vec<String> = out
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .map(|event| event["data"]["text"].as_str().unwrap().to_owned())
+        .collect();
+    delivered.sort();
+    assert_eq!(delivered, [piped, file_text]);
+}
+
+#[test]
 fn intent_and_reply_to_roundtrip() {
     // Wiki contract (messaging.md §Intent + event-model.md `msg_intent`/`reply_to_local`):
     // request → ack with --reply-to flattens through `events_v` so threads/replies

@@ -291,7 +291,10 @@ const SEND_HELP: &[HelpEntry] = &[
     ("send @name1 @name2 -- message", "Multiple targets"),
     ("send -- message text", "Broadcast to all"),
     ("send @name", "Message from stdin (pipe or heredoc)"),
-    ("send @name --file <path>", "Message from file"),
+    (
+        "send @name --file <path>",
+        "Message from file (use - for stdin)",
+    ),
     (
         "send @name --base64 <encoded>",
         "Message from base64 string",
@@ -323,6 +326,10 @@ const SEND_HELP: &[HelpEntry] = &[
     (
         "",
         "  broadcast + --thread reuses prior thread members; seed with @mentions first",
+    ),
+    (
+        "",
+        "  membership expires 30 days after a member was last sent to or sent in that thread",
     ),
     ("", ""),
     ("Sender:", ""),

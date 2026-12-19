@@ -71,7 +71,7 @@ pub struct SendArgs {
     #[arg(long)]
     pub stdin: bool,
 
-    /// Read message from file
+    /// Read message from file (use - for stdin)
     #[arg(long)]
     pub file: Option<String>,
 
@@ -607,6 +607,9 @@ fn resolve_message(
 
     // 3. --file
     if let Some(ref path) = args.file {
+        if path == "-" {
+            return read_stdin().map(|s| (s, false));
+        }
         let resolved = if std::path::Path::new(path).is_absolute() {
             std::path::PathBuf::from(path)
         } else {
@@ -1598,11 +1601,11 @@ mod tests {
 
     #[test]
     #[serial]
-    fn send_message_thread_without_members_errors() {
+    fn send_message_thread_with_expired_members_requires_reseeding() {
         let (db, path, _env) = setup_test_db();
         db.conn()
             .execute(
-                "INSERT INTO instances (name, created_at) VALUES ('luna', 1000.0)",
+                "INSERT INTO instances (name, created_at) VALUES ('luna', 1000.0), ('nova', 1000.0)",
                 [],
             )
             .unwrap();
@@ -1614,12 +1617,32 @@ mod tests {
             session_id: None,
         };
         let envelope = MessageEnvelope {
-            thread: Some("empty-thread".into()),
+            thread: Some("old-thread".into()),
             ..Default::default()
         };
 
+        db.add_thread_memberships("old-thread", Some("luna"), &["nova".into()]);
+        db.conn()
+            .execute(
+                "UPDATE kv SET value = json_set(value, '$.created', 1)
+             WHERE key GLOB 'events_sub:*' AND json_extract(value, '$.thread_name') = 'old-thread'",
+                [],
+            )
+            .unwrap();
         let err = send_message(&db, &sender, "hello", Some(&envelope), None).unwrap_err();
         assert!(err.contains("has no members"));
+
+        let (_, delivered) = send_message(
+            &db,
+            &sender,
+            "reseed",
+            Some(&envelope),
+            Some(&["nova".into()]),
+        )
+        .unwrap();
+        assert_eq!(delivered, ["nova"]);
+        let (_, delivered) = send_message(&db, &sender, "reuse", Some(&envelope), None).unwrap();
+        assert_eq!(delivered, ["nova"]);
 
         cleanup_test_db(path);
     }

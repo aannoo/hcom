@@ -866,6 +866,9 @@ pub fn reap_dead_processes_throttled(db: &HcomDb) -> i32 {
         return 0;
     };
     let _ = db.prune_orphan_endpoints(ORPHAN_ENDPOINT_GRACE_SECS);
+    if let Err(e) = crate::db::subscriptions::prune_expired_thread_memberships(db, now) {
+        crate::log::log_error("cleanup", "thread_membership_sweep", &e.to_string());
+    }
     // Stamp only a completed sweep; an interrupted one is retried next time.
     // Concurrent duplicate sweeps are harmless (every stop is guarded).
     let _ = db.kv_set(DEAD_PROCESS_SWEEP_KV, Some(&now.to_string()));
