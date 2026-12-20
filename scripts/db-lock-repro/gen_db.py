@@ -10,7 +10,7 @@ python3 sqlite3. Event mix: 85 % status / 10 % message / 5 % life, padded to the
 target size. Content is random words from a seeded generator, no real data.
 Simulated seats are `sim1..simN` with seeded identity rows (instance, session
 and process bindings, lineage-validated kv) in place of the launcher and the
-SessionStart hook, and their cursors `--behind` messages behind the latest.
+SessionStart hook, and their cursors leaving exactly `--behind` messages unread.
 """
 import argparse
 import json
@@ -84,7 +84,10 @@ def main():
     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
     msg_ids = [r[0] for r in conn.execute("SELECT id FROM events WHERE type='message' ORDER BY id")]
-    cursor = msg_ids[max(0, len(msg_ids) - a.behind)] if msg_ids else 0
+    # The consumer reads `id > cursor`: the cursor is the message just before the
+    # last --behind ones (0 = all unread, latest id = none unread).
+    idx = len(msg_ids) - a.behind - 1
+    cursor = msg_ids[idx] if idx >= 0 else 0
     for k in range(1, a.seats + 1):
         name = f"sim{k}"
         conn.execute(
