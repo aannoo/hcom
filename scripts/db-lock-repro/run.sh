@@ -103,13 +103,19 @@ rm -f "$RUN/hcom.db"
 # ---- cleanup trap ----------------------------------------------------------
 TMUX_SOCK=repro-$LABEL
 PIDS=()
+POLL_PIDS=()
 cleanup() {
     touch "$RUN/stop"
     tmux -L "$TMUX_SOCK" kill-server 2>/dev/null
+    # The wrappers forward TERM to the command they are running (see
+    # modpoll-loop.sh and the sender below), then we wait for them.
     for p in "${PIDS[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done
     wait 2>/dev/null
 }
-trap cleanup EXIT INT TERM
+# Cleanup runs once, on EXIT; a signal only has to end the script.
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # ---- database --------------------------------------------------------------
 python3 -I "$HERE/gen_db.py" --bin "$BIN" --seats "$SEATS" --seed "$SEED" || { echo "gen_db failed" >&2; exit 1; }
@@ -125,20 +131,27 @@ done
 for k in $(seq 1 "$SEATS"); do
     LD_PRELOAD=$SHIM nice -n 10 "$HERE/modpoll-loop.sh" "$BIN" "$k" "$RUN" &
     PIDS+=($!)
+    POLL_PIDS+=($!)
     sleep "$STAGGER"
 done
 
 SEND_ERR=$RUN/send.err
 : >"$SEND_ERR"
 (
+    child=""
+    trap '[ -z "$child" ] || kill "$child" 2>/dev/null; exit 143' TERM INT
     n=0
     while [ ! -e "$RUN/stop" ]; do
         k=$(( n % SEATS + 1 ))
-        if LD_PRELOAD=$SHIM "$BIN" send --from repro "@sim$k" -- "load $n" >/dev/null 2>>"$SEND_ERR"; then
+        LD_PRELOAD=$SHIM "$BIN" send --from repro "@sim$k" -- "load $n" >/dev/null 2>>"$SEND_ERR" &
+        child=$!
+        if wait "$child"; then
             date +%s >>"$RUN/send_ok"
         fi
         n=$((n + 1))
-        sleep 20
+        sleep 20 &
+        child=$!
+        wait "$child"
     done
 ) &
 PIDS+=($!)
@@ -156,18 +169,35 @@ sleep "$WARMUP"
 [ "$(seats_up)" -eq "$SEATS" ] || not_exercised "only $(seats_up)/$SEATS pty seats alive after warmup"
 [ "$(count_log delivery.plugin_mode)" -ge "$SEATS" ] || not_exercised "fewer than $SEATS native delivery loops logged delivery.plugin_mode"
 locked_start=$(count_log 'database is locked')
+# Rotation renames the live log (new inode) and may evict the oldest backup, so
+# the count delta alone cannot show lost lines: any rotation inside the slice
+# makes the measurement unusable.
+log_ino_start=$(stat -c %i "$LOG")
 send_off=$(stat -c %s "$SEND_ERR")
 t_start=$(date +%s)
 fs_start=$(fsyncs_now)
 sleep "$SECS"
 fs_end=$(fsyncs_now)
+t_end=$(date +%s)
+for p in "${POLL_PIDS[@]}"; do
+    kill -0 "$p" 2>/dev/null || not_exercised "a poll loop (pid $p) died before the end of the slice"
+done
 [ "$(seats_up)" -eq "$SEATS" ] || not_exercised "only $(seats_up)/$SEATS pty seats alive at the end"
 
+[ "$(stat -c %i "$LOG" 2>/dev/null)" = "$log_ino_start" ] || not_exercised "hcom.log rotated inside the slice; lines may have been discarded"
 locked_log=$(( $(count_log 'database is locked') - locked_start ))
 [ "$locked_log" -ge 0 ] || not_exercised "log rotation dropped lines inside the slice"
 locked_send=$(tail -c +"$((send_off + 1))" "$SEND_ERR" | grep -c 'database is locked')
 locked=$((locked_log + locked_send))
-modpoll_fail=$(cat "$RUN"/modpoll_fail.* 2>/dev/null | awk -v t="$t_start" '$1 >= t' | wc -l)
+# Let in-flight polls finish (at most the 30 s timeout) so every attempt that
+# started inside the slice has its outcome recorded, then count by start time.
+touch "$RUN/stop"
+wait "${POLL_PIDS[@]}" 2>/dev/null
+in_slice() { cat "$@" 2>/dev/null | awk -v a="$t_start" -v b="$t_end" '$1 >= a && $1 <= b' | wc -l; }
+modpoll_fail=$(in_slice "$RUN"/modpoll_fail.*)
+for k in $(seq 1 "$SEATS"); do
+    [ "$(in_slice "$RUN/modpoll_ok.$k")" -ge 1 ] || not_exercised "seat sim$k made no successful poll inside the slice"
+done
 # stale = seats that are not listening (a reaped seat counts); NA if no sim row parses.
 stale=$(LD_PRELOAD=$SHIM "$BIN" list --json 2>/dev/null | python3 -I -c '
 import json, sys
@@ -190,7 +220,7 @@ fsyncs=$((fs_end - fs_start))
 # Evidence that the seats were exercised (stderr, before RESULT).
 {
     echo "EVIDENCE log_lines=$(cat "$LOG"* 2>/dev/null | wc -l) plugin_mode=$(count_log delivery.plugin_mode) seats_up=$(seats_up)"
-    echo "EVIDENCE polls_ok=$(cat "$RUN"/modpoll_ok.* 2>/dev/null | awk -v t="$t_start" '$1 >= t' | wc -l) polls_fail=$modpoll_fail"
+    echo "EVIDENCE polls_ok=$(in_slice "$RUN"/modpoll_ok.*) polls_fail=$modpoll_fail"
     echo "EVIDENCE sends_ok=$(wc -l <"$RUN/send_ok" 2>/dev/null || echo 0) send_err_bytes=$(stat -c %s "$SEND_ERR")"
     echo "EVIDENCE fsync_duty=$(awk -v n="$fsyncs" -v ms="$STALL_MS" -v s="$SECS" 'BEGIN { printf "%.3f", n * ms / 1000 / s }') (stall seconds per wall second, spikes excluded)"
     echo "EVIDENCE db_sends_delivered=$(python3 -I -c '
