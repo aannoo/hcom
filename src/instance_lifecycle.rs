@@ -223,12 +223,20 @@ fn wake_grace(db: Option<&crate::db::HcomDb>, publish: bool) -> bool {
             );
             let grace_deadline = now_mono + std::time::Duration::from_secs_f64(WAKE_GRACE_PERIOD);
             state.grace_until_mono = Some(grace_deadline);
-
-            if publish && let Some(db) = db {
-                let grace_wall = now_wall + WAKE_GRACE_PERIOD;
-                let _ = db.kv_set("_wake_grace_until", Some(&grace_wall.to_string()));
-            }
         }
+    }
+
+    // Publish whatever grace is still running, not only on the call that saw the
+    // drift: that call's write can be rolled back with its scope, and the next
+    // call sees no drift. The deadline is the original one, so repeating this
+    // never extends the window.
+    if publish
+        && let Some(db) = db
+        && let Some(deadline) = state.grace_until_mono
+        && deadline > now_mono
+    {
+        let grace_wall = now_wall + deadline.duration_since(now_mono).as_secs_f64();
+        let _ = db.kv_set("_wake_grace_until", Some(&grace_wall.to_string()));
     }
 
     state.last_mono = Some(now_mono);
@@ -1635,6 +1643,48 @@ pub(crate) mod tests {
             db.kv_get("_wake_last_wall").unwrap().is_some(),
             "long-lived loops must publish the liveness beacon"
         );
+        cleanup(path);
+    }
+
+    #[test]
+    fn test_wake_grace_republished_after_rolled_back_publish() {
+        let _guard = wake_test_guard();
+        let (db, path) = setup_test_db();
+
+        // Make the next sample look like a wake: 100 s of wall clock passed
+        // against ~0 s of monotonic time.
+        {
+            let mut state = WAKE_STATE.lock().unwrap();
+            state.last_mono = Some(Instant::now());
+            state.last_wall = now_epoch_f64() - 100.0;
+        }
+
+        // The refresh that observes the wake is rolled back.
+        let rolled_back: anyhow::Result<()> = db.with_write_scope(|| {
+            assert!(is_in_wake_grace_publishing(&db));
+            anyhow::bail!("commit failed")
+        });
+        assert!(rolled_back.is_err());
+        assert!(
+            db.kv_get("_wake_grace_until").unwrap().is_none(),
+            "the failed scope must not have persisted the window"
+        );
+
+        // The retry sees no drift of its own but must still publish the window.
+        db.with_write_scope(|| {
+            is_in_wake_grace_publishing(&db);
+            Ok(())
+        })
+        .unwrap();
+        let published: f64 = db
+            .kv_get("_wake_grace_until")
+            .unwrap()
+            .expect("remaining grace is republished")
+            .parse()
+            .unwrap();
+        let now = now_epoch_f64();
+        assert!(published > now + WAKE_GRACE_PERIOD - 5.0);
+        assert!(published <= now + WAKE_GRACE_PERIOD, "deadline is not extended");
         cleanup(path);
     }
 
