@@ -1684,7 +1684,10 @@ pub(crate) mod tests {
             .unwrap();
         let now = now_epoch_f64();
         assert!(published > now + WAKE_GRACE_PERIOD - 5.0);
-        assert!(published <= now + WAKE_GRACE_PERIOD, "deadline is not extended");
+        assert!(
+            published <= now + WAKE_GRACE_PERIOD,
+            "deadline is not extended"
+        );
         cleanup(path);
     }
 
