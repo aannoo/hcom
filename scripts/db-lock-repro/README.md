@@ -52,7 +52,7 @@ tmpfs scratch with `MemAvailable` < 2 GB, or another filesystem with < 2 GB free
 Last line: `RESULT label= bin_sha= seats= secs= stall_ms= locked= modpoll_fail= stale= fsyncs=`
 (`locked`: `database is locked` lines in the measured slice of the hcom log and
 its rotated backups plus sender stderr; `modpoll_fail`: failed polls started in
-the measured slice; `stale`: seats minus simulated seats listening at the end).
+the measured slice; `stale`: seats minus simulated seats listening at the end of the slice, sampled before the load stops).
 Exit 4 (`NOT EXERCISED`) when no log exists, fewer than N pty seats are alive or
 logged `delivery.plugin_mode`, `list --json` yields no seat rows, or a rotation
 dropped lines. A result with 0 observations is never green.

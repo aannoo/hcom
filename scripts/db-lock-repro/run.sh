@@ -189,16 +189,9 @@ locked_log=$(( $(count_log 'database is locked') - locked_start ))
 [ "$locked_log" -ge 0 ] || not_exercised "log rotation dropped lines inside the slice"
 locked_send=$(tail -c +"$((send_off + 1))" "$SEND_ERR" | grep -c 'database is locked')
 locked=$((locked_log + locked_send))
-# Let in-flight polls finish (at most the 30 s timeout) so every attempt that
-# started inside the slice has its outcome recorded, then count by start time.
-touch "$RUN/stop"
-wait "${POLL_PIDS[@]}" 2>/dev/null
-in_slice() { cat "$@" 2>/dev/null | awk -v a="$t_start" -v b="$t_end" '$1 >= a && $1 <= b' | wc -l; }
-modpoll_fail=$(in_slice "$RUN"/modpoll_fail.*)
-for k in $(seq 1 "$SEATS"); do
-    [ "$(in_slice "$RUN/modpoll_ok.$k")" -ge 1 ] || not_exercised "seat sim$k made no successful poll inside the slice"
-done
 # stale = seats that are not listening (a reaped seat counts); NA if no sim row parses.
+# Sampled at slice end, before the load is stopped: seats must not recover
+# under the reduced load while the polls drain.
 stale=$(LD_PRELOAD=$SHIM "$BIN" list --json 2>/dev/null | python3 -I -c '
 import json, sys
 seats = int(sys.argv[1])
@@ -215,6 +208,15 @@ if not sims:
 else:
     print(seats - sum(1 for r in sims if r.get("status") == "listening"))' "$SEATS")
 [ "${stale:-NA}" != NA ] || not_exercised "hcom list --json returned no sim rows"
+# Let in-flight polls finish (at most the 30 s timeout) so every attempt that
+# started inside the slice has its outcome recorded, then count by start time.
+touch "$RUN/stop"
+wait "${POLL_PIDS[@]}" 2>/dev/null
+in_slice() { cat "$@" 2>/dev/null | awk -v a="$t_start" -v b="$t_end" '$1 >= a && $1 <= b' | wc -l; }
+modpoll_fail=$(in_slice "$RUN"/modpoll_fail.*)
+for k in $(seq 1 "$SEATS"); do
+    [ "$(in_slice "$RUN/modpoll_ok.$k")" -ge 1 ] || not_exercised "seat sim$k made no successful poll inside the slice"
+done
 fsyncs=$((fs_end - fs_start))
 
 # Evidence that the seats were exercised (stderr, before RESULT).
