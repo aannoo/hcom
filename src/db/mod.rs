@@ -1287,6 +1287,8 @@ pub(super) mod tests {
         assert_eq!(pragma_i64(&b, "synchronous"), 2, "relax is per connection");
     }
 
+    // Replaces the open database file, which Windows does not allow.
+    #[cfg(unix)]
     #[test]
     fn settings_survive_reconnect() {
         let dir = tempfile::tempdir().unwrap();
