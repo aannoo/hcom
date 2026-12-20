@@ -37,6 +37,12 @@ done
 
 refuse() { echo "REFUSED: $*" >&2; exit 3; }
 
+# The label becomes a directory name that is later deleted: one plain path
+# component only (no '/', no '..', not empty, no leading '-' or '.').
+case $LABEL in
+    "" | -* | .* | *[!A-Za-z0-9._-]* | *..*) refuse "--label must be one path component of [A-Za-z0-9._-] not starting with '-' or '.'" ;;
+esac
+
 # ---- guards ----------------------------------------------------------------
 [ "$(uname -s)" = Linux ] || refuse "Linux only (LD_PRELOAD, /proc)"
 [ -z "${HCOM_TEST_DB_NOSYNC:-}" ] || refuse "HCOM_TEST_DB_NOSYNC is set: not production durability"
@@ -66,6 +72,8 @@ else
     [ "$free_kb" -ge 2097152 ] || refuse "scratch filesystem has < 2 GB free"
 fi
 
+# Resolved containment check before anything is deleted.
+[ "$(dirname "$RUN")" = "$SCRATCH" ] && [ ! -L "$RUN" ] || refuse "run dir $RUN is not a direct, non-symlink child of scratch"
 rm -rf "$RUN"
 mkdir -p "$RUN/home" "$RUN/hcom"
 export HOME="$RUN/home" HCOM_DIR="$RUN/hcom"
