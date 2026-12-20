@@ -236,7 +236,16 @@ fn wake_grace(db: Option<&crate::db::HcomDb>, publish: bool) -> bool {
         && deadline > now_mono
     {
         let grace_wall = now_wall + deadline.duration_since(now_mono).as_secs_f64();
-        let _ = db.kv_set("_wake_grace_until", Some(&grace_wall.to_string()));
+        // Another process may have published a later window; only ever extend.
+        // The caller holds the write scope, so this read-then-write is not raced.
+        let stored = db
+            .kv_get("_wake_grace_until")
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<f64>().ok());
+        if stored.is_none_or(|s| grace_wall > s) {
+            let _ = db.kv_set("_wake_grace_until", Some(&grace_wall.to_string()));
+        }
     }
 
     state.last_mono = Some(now_mono);
@@ -1670,6 +1679,19 @@ pub(crate) mod tests {
             "the failed scope must not have persisted the window"
         );
 
+        // The in-memory deadline survives the rollback; capture it as wall time.
+        let deadline_wall = {
+            let state = WAKE_STATE.lock().unwrap();
+            let deadline = state.grace_until_mono.expect("grace armed in memory");
+            now_epoch_f64()
+                + deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_secs_f64()
+        };
+
+        // Long enough that a restarted window would be detectably later.
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+
         // The retry sees no drift of its own but must still publish the window.
         db.with_write_scope(|| {
             is_in_wake_grace_publishing(&db);
@@ -1682,11 +1704,65 @@ pub(crate) mod tests {
             .expect("remaining grace is republished")
             .parse()
             .unwrap();
-        let now = now_epoch_f64();
-        assert!(published > now + WAKE_GRACE_PERIOD - 5.0);
         assert!(
-            published <= now + WAKE_GRACE_PERIOD,
-            "deadline is not extended"
+            (published - deadline_wall).abs() < 0.5,
+            "deadline is not extended: published {published}, original {deadline_wall}"
+        );
+        cleanup(path);
+    }
+
+    #[test]
+    fn test_wake_grace_publish_never_shortens_stored_window() {
+        let _guard = wake_test_guard();
+        let (db, path) = setup_test_db();
+
+        // This process's in-memory deadline: ~WAKE_GRACE_PERIOD from now.
+        {
+            let mut state = WAKE_STATE.lock().unwrap();
+            state.last_mono = Some(Instant::now());
+            state.last_wall = now_epoch_f64() - 100.0;
+        }
+        db.with_write_scope(|| {
+            is_in_wake_grace_publishing(&db);
+            Ok(())
+        })
+        .unwrap();
+
+        // Another process stored a later deadline; a publish must not lower it.
+        let later = now_epoch_f64() + WAKE_GRACE_PERIOD + 30.0;
+        db.kv_set("_wake_grace_until", Some(&later.to_string()))
+            .unwrap();
+        db.with_write_scope(|| {
+            is_in_wake_grace_publishing(&db);
+            Ok(())
+        })
+        .unwrap();
+        let stored: f64 = db
+            .kv_get("_wake_grace_until")
+            .unwrap()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((stored - later).abs() < 1e-6, "later window was lowered");
+
+        // An earlier stored deadline is raised to this process's later one.
+        let earlier = now_epoch_f64() + 5.0;
+        db.kv_set("_wake_grace_until", Some(&earlier.to_string()))
+            .unwrap();
+        db.with_write_scope(|| {
+            is_in_wake_grace_publishing(&db);
+            Ok(())
+        })
+        .unwrap();
+        let stored: f64 = db
+            .kv_get("_wake_grace_until")
+            .unwrap()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            stored > earlier + 30.0,
+            "later in-memory window not published"
         );
         cleanup(path);
     }
