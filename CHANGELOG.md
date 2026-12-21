@@ -2,6 +2,12 @@
 
 UTC release dates from [PyPI](https://pypi.org/project/hcom/#history).
 
+## Unreleased
+
+### Fixed
+
+- Made the environment of the `hcom` command reach the launched session. A launch command runs inside the caller's process, so an override the caller put there — a team file's `env:` for a member, a shell export — was dropped whenever the launch regime rebuilt the child's environment from a cached clean shell, and the session ran on the machine's own defaults. The caller's environment is now carried across as the launch environment and overlaid after that rebuild, in `hcom <tool>`, `hcom r` / `hcom f` and a remote launch.
+
 ## 0.7.31 — 2026-10-21
 
 ### Breaking changes

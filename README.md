@@ -321,6 +321,8 @@ Run `hcom config <key> --info` or `hcom run docs --config` for the full per-key 
 
 Edit `~/.hcom/env` to set external env vars passed to every launched agent.
 
+The environment of the `hcom` command itself is carried across too: a variable set where you run `hcom` (a shell export, or a tool that starts it with an environment of its own) reaches the session unless hcom owns or rebuilds that variable.
+
 </details>
 
 <details>

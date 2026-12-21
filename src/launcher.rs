@@ -160,6 +160,8 @@ pub struct LaunchParams {
     pub initial_prompt: Option<String>,
     pub background: bool,
     pub cwd: Option<String>,
+    /// Environment the caller's own process carries, overlaid on the launch
+    /// environment after the regime rebuild (see [`caller_launch_env`]).
     pub env: Option<HashMap<String, String>>,
     pub launcher: Option<String>,
     pub run_here: Option<bool>,
@@ -509,6 +511,21 @@ fn run_here_env_strip_set() -> std::collections::HashSet<String> {
     strip.insert(crate::hooks::runtime::PLUGIN_HOST_PID_ENV.to_string());
 
     strip
+}
+
+/// The caller's own environment, without the vars hcom owns or rebuilds.
+///
+/// A launch command runs inside the caller's process, so the environment it was
+/// given is the only place a caller-supplied override lives (a team file's
+/// `env:` for a member, a shell export). The ContaminatedParent regime rebuilds
+/// the child's environment from a cached clean shell and would drop it, so the
+/// caller's vars are carried across as [`LaunchParams::env`] and overlaid after
+/// that rebuild.
+pub(crate) fn caller_launch_env() -> HashMap<String, String> {
+    let strip = env_strip_set();
+    std::env::vars()
+        .filter(|(key, _)| !strip.contains(key.as_str()))
+        .collect()
 }
 
 /// Insert an environment override using the target platform's key semantics.
@@ -3318,6 +3335,46 @@ mod tests {
         );
     }
 
+    /// A member's `env:` reaches the session through a team file: hcom-team puts
+    /// it in the hcom command's process environment, and the ContaminatedParent
+    /// regime rebuilds the child's from a cached clean shell. Without the
+    /// caller's environment carried across as `LaunchParams::env`, the override
+    /// is dropped and the session runs on the machine default model.
+    #[test]
+    #[serial]
+    fn test_caller_env_survives_contaminated_parent_rebuild() {
+        let _guard = EnvVarGuard::save(["ANTHROPIC_MODEL".to_string()]);
+        unsafe { std::env::set_var("ANTHROPIC_MODEL", "sonnet") };
+
+        let caller_env = caller_launch_env();
+        assert_eq!(
+            caller_env.get("ANTHROPIC_MODEL").map(String::as_str),
+            Some("sonnet")
+        );
+
+        let config = crate::config::HcomConfig::default();
+        let mut env =
+            build_launch_env_with_resolver(&config, LaunchEnvRegime::ContaminatedParent, || {
+                Some(HashMap::from([(
+                    "ANTHROPIC_MODEL".to_string(),
+                    "qwen".to_string(),
+                )]))
+            });
+        assert_eq!(
+            env.get("ANTHROPIC_MODEL").map(String::as_str),
+            Some("qwen"),
+            "the cached shell env is the base the rebuild starts from"
+        );
+        for (key, value) in &caller_env {
+            insert_effective_env(&mut env, key.clone(), value.clone(), cfg!(windows));
+        }
+        assert_eq!(
+            env.get("ANTHROPIC_MODEL").map(String::as_str),
+            Some("sonnet"),
+            "the caller's env must win over the rebuilt base"
+        );
+    }
+
     #[test]
     #[serial]
     fn test_build_launch_env_config_overrides_ambient() {
@@ -3746,6 +3803,33 @@ mod tests {
             .expect("runner script should source a sidecar env file");
         let sidecar = std::fs::read_to_string(&env_file).unwrap();
         assert!(sidecar.contains("HERDR_PANE_ID="));
+
+        std::fs::remove_file(&script).ok();
+        std::fs::remove_file(env_file).ok();
+    }
+
+    /// The launch environment reaches the session through the runner's sidecar:
+    /// a member's `env:` is overlaid onto `base_env`, and the runner forwards
+    /// every non-HCOM var of that environment to the child.
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn test_runner_sidecar_forwards_the_launch_environment() {
+        let (_dir, _hcom_dir, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
+        let env = HashMap::from([("ANTHROPIC_MODEL".to_string(), "sonnet".to_string())]);
+
+        let script = create_runner_script("gemini", "/tmp", "test", &env, &[], false).unwrap();
+        let content = std::fs::read_to_string(&script).unwrap();
+        let env_file = content
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(". "))
+            .map(|path| path.trim_matches('\'').to_string())
+            .expect("runner script should source a sidecar env file");
+        let sidecar = std::fs::read_to_string(&env_file).unwrap();
+        assert!(
+            sidecar.contains("ANTHROPIC_MODEL"),
+            "the launch environment must be forwarded to the session:\n{sidecar}"
+        );
 
         std::fs::remove_file(&script).ok();
         std::fs::remove_file(env_file).ok();

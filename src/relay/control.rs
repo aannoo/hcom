@@ -809,7 +809,9 @@ fn handle_remote_launch(
             initial_prompt: request.initial_prompt,
             background: prepared.background,
             cwd: Some(cwd.clone()),
-            env: None,
+            // The relay worker is a process of its own: its environment is the
+            // caller's, so it is carried across like any other launch.
+            env: Some(launcher::caller_launch_env()),
             launcher: request.launcher.or_else(|| Some("user".to_string())),
             // Remote launch runs inside the relay worker, so current-terminal exec
             // is not safe even for single interactive launches.

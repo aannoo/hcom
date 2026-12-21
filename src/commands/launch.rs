@@ -197,7 +197,7 @@ pub fn run(argv: &[String], flags: &GlobalFlags) -> Result<i32> {
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_else(|_| ".".to_string())
             }),
-            env: None,
+            env: Some(launcher::caller_launch_env()),
             launcher: Some(launcher_name.clone()),
             run_here: hcom_flags.run_here,
             batch_id: hcom_flags.batch_id,
