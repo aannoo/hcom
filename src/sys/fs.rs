@@ -115,6 +115,11 @@ pub fn set_private_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        // This runs on every start. Setting the same mode again would still
+        // notify every program that watches the parent folder.
+        if std::fs::metadata(path)?.permissions().mode() & 0o7777 == 0o700 {
+            return Ok(());
+        }
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
     }
     #[cfg(not(unix))]
