@@ -12,7 +12,8 @@
 //! - `on_hit_text`: optional message to send when the subscription fires.
 //! - `caller_kind`: frozen sender kind for `on_hit_text` provenance.
 //! - `last_id`: cursor for the last event processed by this subscription.
-//! - `created`: timestamp used for ordering/listing; for thread memberships, refreshed on each send involving the member.
+//! - `created`: timestamp used for ordering/listing; for thread memberships, refreshed on each send
+//!   or live relay import of a thread message involving the member.
 //! - `once`: remove the subscription after its first match.
 //! - `delivery_only`: internal row used for routing state, not notification.
 //! - `auto_thread_member`: delivery-only thread membership marker.
@@ -658,6 +659,39 @@ pub(crate) fn add_thread_memberships(
         });
         let _ = db.kv_set(&key, Some(&data.to_string()));
     }
+}
+
+/// Refresh existing memberships of `members` in `thread` to the time of a thread message.
+///
+/// Used for thread messages imported from a relay peer: remote activity keeps a locally
+/// seeded thread alive, but creates no rows. `at` is clamped to now, so a peer's clock
+/// running ahead cannot extend a membership, and `created` never moves backwards.
+pub(crate) fn refresh_thread_memberships(
+    db: &HcomDb,
+    thread: &str,
+    members: &[String],
+    at: f64,
+) -> Result<usize> {
+    let at = at.min(crate::shared::time::now_epoch_f64());
+    let mut seen = HashSet::new();
+    let mut refreshed = 0;
+    for member in members {
+        if !seen.insert(member.as_str()) {
+            continue;
+        }
+        let key = format!("events_sub:{}", thread_membership_sub_id(thread, member));
+        refreshed += db.conn().execute(
+            "UPDATE kv SET value = json_set(value, '$.created', ?)
+             WHERE key = ?
+               AND json_extract(value, '$.auto_thread_member') = 1
+               AND json_extract(value, '$.delivery_only') = 1
+               AND json_extract(value, '$.thread_name') = ?
+               AND json_extract(value, '$.caller') = ?
+               AND COALESCE(CAST(json_extract(value, '$.created') AS REAL), 0) < ?",
+            params![at, key, thread, member, at],
+        )?;
+    }
+    Ok(refreshed)
 }
 
 /// Recursion guard: events that could cause notification loops.

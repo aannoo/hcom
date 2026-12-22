@@ -581,6 +581,21 @@ impl Hcom {
         run_command_bounded(command, &args)
     }
 
+    /// Like [`Hcom::run`], with `input` piped to stdin and closed after writing.
+    pub fn run_with_stdin<I, S>(&self, args: I, input: &[u8]) -> (i32, String, String)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let args: Vec<OsString> = args
+            .into_iter()
+            .map(|arg| arg.as_ref().to_os_string())
+            .collect();
+        let mut command = self.cmd();
+        command.args(&args);
+        run_command_bounded_with_input(command, &args, Some(input))
+    }
+
     /// Run a command as a manually-started identity.
     pub fn run_as_process<I, S>(&self, process_id: &str, args: I) -> (i32, String, String)
     where
@@ -1036,9 +1051,24 @@ pub fn unique_suffix() -> String {
 /// diagnostics/panic-hook path must never panic (see
 /// [`install_diagnostics_panic_hook`]) and uses [`run_command_bounded_safe`]
 /// instead.
-fn run_command_bounded(mut command: Command, args: &[OsString]) -> (i32, String, String) {
+fn run_command_bounded(command: Command, args: &[OsString]) -> (i32, String, String) {
+    run_command_bounded_with_input(command, args, None)
+}
+
+/// [`run_command_bounded`] with optional stdin `input`. The pipe is closed after
+/// writing so the child sees EOF; a write error (the child exited without reading)
+/// is left to the exit code and stderr to explain.
+fn run_command_bounded_with_input(
+    mut command: Command,
+    args: &[OsString],
+    input: Option<&[u8]>,
+) -> (i32, String, String) {
     command
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command
@@ -1046,6 +1076,10 @@ fn run_command_bounded(mut command: Command, args: &[OsString]) -> (i32, String,
         .unwrap_or_else(|error| panic!("spawn hcom binary for {args:?}: {error}"));
     let (stdout_buf, stdout_done) = drain_stream(child.stdout.take());
     let (stderr_buf, stderr_done) = drain_stream(child.stderr.take());
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        use std::io::Write;
+        let _ = stdin.write_all(input);
+    }
 
     let deadline = Instant::now() + RUN_TIMEOUT;
     let (code, timed_out) = loop {

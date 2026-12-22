@@ -724,32 +724,15 @@ fn start_send_events_roundtrip() {
 
 #[test]
 fn send_file_dash_reads_stdin_and_regular_file_still_works() {
-    use std::io::Write;
-    use std::process::Stdio;
-
     let h = Hcom::new();
     let sender = h.start();
     let target = format!("@{}", h.start());
-    let mut child = h
-        .cmd()
-        .args(["send", "--name", &sender, &target, "--file", "-"])
-        .stdin(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
     let piped = "First line\nSecond line\n";
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(piped.as_bytes())
-        .unwrap();
-    let result = child.wait_with_output().unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
+    let (code, _, stderr) = h.run_with_stdin(
+        ["send", "--name", &sender, &target, "--file", "-"],
+        piped.as_bytes(),
     );
+    assert_eq!(code, 0, "{stderr}");
 
     let file_text = "From a file\n";
     let file = h.workspace.join("message.txt");

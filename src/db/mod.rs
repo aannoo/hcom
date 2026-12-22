@@ -1012,6 +1012,17 @@ impl HcomDb {
         subscriptions::add_thread_memberships(self, thread, sender, recipients);
     }
 
+    /// Refresh existing memberships of `members` in `thread` to a relayed message's time.
+    pub fn refresh_thread_memberships(
+        &self,
+        thread: &str,
+        members: &[String],
+        at: f64,
+    ) -> Result<usize> {
+        // Delegates to db::subscriptions; events_sub: kv ownership lives there.
+        subscriptions::refresh_thread_memberships(self, thread, members, at)
+    }
+
     /// Send a system notification message (simplified inline version).
     /// Parses @mentions, computes scope, inserts message event.
     pub fn send_system_message(&self, sender_name: &str, message: &str) -> Result<Vec<String>> {

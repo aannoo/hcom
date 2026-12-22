@@ -715,14 +715,11 @@ fn import_remote_events(
                 continue;
             }
 
-            imported.push(insert_remote_event(
-                db,
-                device_id,
-                short_id,
-                event_id,
-                event,
-                own_short_id,
-            )?);
+            let row = insert_remote_event(db, device_id, short_id, event_id, event, own_short_id)?;
+            // Live import only: catch-up backfill shares insert_remote_event but is
+            // history, not current thread activity.
+            refresh_thread_memberships_for_import(db, &row, event_ts);
+            imported.push(row);
 
             max_event_id = max_event_id.max(event_id);
         }
@@ -776,6 +773,40 @@ pub(crate) struct ImportedEvent {
     event_type: String,
     instance: String,
     data: Value,
+}
+
+/// Keep local thread memberships alive while a peer is active in the thread.
+///
+/// A local send refreshes the memberships of its sender and recipients; an imported thread
+/// message does the same for existing rows, at the message's own time. Errors are logged:
+/// a missed refresh must not roll back the import.
+fn refresh_thread_memberships_for_import(db: &HcomDb, row: &ImportedEvent, event_ts: f64) {
+    if row.event_type != "message" || event_ts <= 0.0 {
+        return;
+    }
+    let Some(thread) = row.data.get("thread").and_then(|v| v.as_str()) else {
+        return;
+    };
+    let mut members: Vec<String> = row
+        .data
+        .get("delivered_to")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(from) = row.data.get("from").and_then(|v| v.as_str()) {
+        members.push(from.to_string());
+    }
+    if let Err(e) = db.refresh_thread_memberships(thread, &members, event_ts) {
+        log::log_warn(
+            "relay",
+            "relay.thread_refresh_err",
+            &format!("thread={thread} error={e}"),
+        );
+    }
 }
 
 /// Run the side effects of imported rows after their write scope committed.
@@ -1783,5 +1814,88 @@ mod tests {
             Some("3")
         );
         assert!(crate::relay::backfill::load_gaps(&db, "device-1234").is_empty());
+    }
+
+    fn membership_created(db: &HcomDb, thread: &str, member: &str) -> Option<f64> {
+        let sub_id = crate::db::subscriptions::thread_membership_sub_id(thread, member);
+        db.kv_get(&format!("events_sub:{sub_id}"))
+            .unwrap()
+            .map(|v| {
+                serde_json::from_str::<Value>(&v).unwrap()["created"]
+                    .as_f64()
+                    .unwrap()
+            })
+    }
+
+    #[test]
+    #[serial]
+    fn an_imported_thread_message_refreshes_memberships_but_backfill_does_not() {
+        let (_dir, _hcom_dir, _home, _guard) = isolated_test_env();
+        let db = HcomDb::open().unwrap();
+        // A locally seeded thread with a remote member, aged to near expiry.
+        db.add_thread_memberships("ops", Some("luna"), &["nova:ABCD".to_string()]);
+        db.conn()
+            .execute(
+                "UPDATE kv SET value = json_set(value, '$.created', 1.0)
+                 WHERE key GLOB 'events_sub:*'",
+                [],
+            )
+            .unwrap();
+
+        let thread_event = |id: i64, ts: f64| {
+            json!({
+                "id": id,
+                "ts": chrono::DateTime::from_timestamp(ts as i64, 0).unwrap().to_rfc3339(),
+                "type": "message",
+                "instance": "nova",
+                "data": {
+                    "from": "nova", "text": "still here", "thread": "ops",
+                    "scope": "mentions", "delivered_to": ["luna:MINE", "kira:MINE"],
+                },
+            })
+        };
+        let now = crate::shared::time::now_epoch_f64().floor();
+
+        // Catch-up backfill shares insert_remote_event; history must not refresh.
+        let row = insert_remote_event(
+            &db,
+            "device-1234",
+            "ABCD",
+            1,
+            &thread_event(1, now - 120.0),
+            "MINE",
+        )
+        .unwrap();
+        finish_imported_events(&db, vec![row]);
+        assert_eq!(membership_created(&db, "ops", "luna"), Some(1.0));
+        assert_eq!(membership_created(&db, "ops", "nova:ABCD"), Some(1.0));
+
+        // A live snapshot import refreshes the sender and recipients to the message time.
+        assert!(import_remote_events(
+            &db,
+            "device-1234",
+            "ABCD",
+            &[thread_event(2, now - 60.0)],
+            0.0,
+            "MINE"
+        ));
+        assert_eq!(membership_created(&db, "ops", "luna"), Some(now - 60.0));
+        assert_eq!(
+            membership_created(&db, "ops", "nova:ABCD"),
+            Some(now - 60.0)
+        );
+        // Refresh only: a recipient without a membership row gains none.
+        assert_eq!(membership_created(&db, "ops", "kira"), None);
+
+        // An older message never moves a membership backwards.
+        assert!(import_remote_events(
+            &db,
+            "device-1234",
+            "ABCD",
+            &[thread_event(3, now - 3600.0)],
+            0.0,
+            "MINE"
+        ));
+        assert_eq!(membership_created(&db, "ops", "luna"), Some(now - 60.0));
     }
 }
