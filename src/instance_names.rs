@@ -380,6 +380,11 @@ pub(crate) fn with_name_generation_lock<T>(
     db: &HcomDb,
     f: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
+    let _lock = acquire_name_generation_lock(db)?;
+    f()
+}
+
+pub(crate) fn acquire_name_generation_lock(db: &HcomDb) -> Result<std::fs::File> {
     use std::fs::{File, create_dir_all};
 
     let lock_path = db
@@ -402,7 +407,7 @@ pub(crate) fn with_name_generation_lock<T>(
     crate::sys::fs::lock_exclusive(&lock_file)
         .map_err(|e| anyhow::anyhow!("flock failed: {}", e))?;
 
-    f()
+    Ok(lock_file)
 }
 
 pub(crate) fn reserve_generated_name(db: &HcomDb) -> Result<String> {
