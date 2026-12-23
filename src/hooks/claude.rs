@@ -2180,8 +2180,11 @@ fn handle_sessionend(
         && outcome == common::StopOutcome::Stopped
     {
         let result = crate::instance_names::with_name_generation_lock(db, || {
-            db.with_immediate_transaction(|_| {
+            db.with_immediate_transaction(|tx| {
                 anyhow::ensure!(db.get_process_binding_full(&process)?.is_none());
+                // Fresh conversations start here. Returning identities are
+                // recreated separately and recover their own consumed cursor.
+                let boundary = db.get_last_event_id();
                 // Initialize a new row directly. A pre-reserved row would skip
                 // the timeout and hint fields in the initializer.
                 let name = crate::instance_names::allocate_unreserved_name(db)?;
@@ -2201,8 +2204,12 @@ fn handle_sessionend(
                     old.hints.as_deref(),
                     Some(&old.directory),
                 ));
-                // The initializer tolerates write failures. Do not bind a missing row.
-                anyhow::ensure!(db.get_instance_full(&name)?.is_some());
+                anyhow::ensure!(
+                    tx.execute(
+                        "UPDATE instances SET last_event_id=?1 WHERE name=?2",
+                        rusqlite::params![boundary, name]
+                    )? == 1
+                );
                 if let Some(context) = &old.launch_context {
                     db.store_launch_context(&name, context)?;
                 }
@@ -6990,6 +6997,13 @@ mod tests {
         let _proc = EnvVarGuard::set("HCOM_PROCESS_ID", "process-test");
         let _batch = EnvVarGuard::set("HCOM_LAUNCH_BATCH_ID", "initial");
         let _cursor = EnvVarGuard::set("HCOM_LAUNCH_EVENT_ID", "0");
+        let _terminal = EnvVarGuard::remove([
+            "TMUX",
+            "TMUX_PANE",
+            "KITTY_WINDOW_ID",
+            "WEZTERM_PANE",
+            "ZELLIJ_PANE_ID",
+        ]);
         let mut ctx = make_ctx();
         ctx.is_launched = true;
         ctx.is_pty_mode = true;
@@ -7033,6 +7047,13 @@ mod tests {
         )
         .unwrap();
         let mut owner = String::from("nova");
+        let broadcast = db
+            .log_event(
+                "message",
+                "peer",
+                &serde_json::json!({"text":"old broadcast"}),
+            )
+            .unwrap();
         for (from, to) in [("first", "second"), ("second", "first")] {
             handle_sessionend(
                 &db,
@@ -7048,6 +7069,12 @@ mod tests {
                 .unwrap()
                 .expect("resumed session");
             let row = db.get_instance_full(&owner).unwrap().unwrap();
+            if to == "second" {
+                assert!(
+                    row.last_event_id >= broadcast,
+                    "fresh conversation replays earlier broadcasts"
+                );
+            }
             assert_eq!(row.wait_timeout, Some(123));
             assert_eq!(row.subagent_timeout, Some(456));
             assert_eq!(row.hints.as_deref(), Some("picker test"));
