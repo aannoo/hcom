@@ -37,6 +37,7 @@ UTC release dates from [PyPI](https://pypi.org/project/hcom/#history).
 - Fixed "database is locked" errors by making idle agents write to the database about 14 times less often.
 - Fixed idle Claude agents starting a new helper process every 10 seconds; they now start about two a minute.
 - Fixed Claude losing message delivery after `/resume` or `/branch` inside a running agent, and its tag after `/clear`.
+- Fixed an agent that still uses the name of its previous conversation being told to take that name over with `hcom start --as`; it now gets its current name.
 - Fixed OpenCode launches blocking when the footer shortcut hints are hidden, and losing the first message on a slow start.
 - Fixed OpenCode agents that work in a subdirectory no longer receiving messages after about an hour, and subagents taking over the agent's name.
 - Fixed OpenCode, Kilo, Pi and OMP agents becoming unreachable after `hcom start --as`.

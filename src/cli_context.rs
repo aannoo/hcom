@@ -35,7 +35,8 @@ pub fn build_ctx_for_command(
 ) -> Result<CommandContext, HcomError> {
     let verified_actor = claude_actor::resolve_env_actor(db)?;
     if let (Some(actor), Some(name)) = (verified_actor.as_ref(), explicit_name) {
-        claude_actor::ensure_explicit_matches(db, actor, name)?;
+        claude_actor::ensure_explicit_matches(db, actor, name)
+            .map_err(|e| name_current_agent(db, e, name, Some(actor.name.clone())))?;
     }
 
     let had_verified_actor = verified_actor.is_some();
@@ -44,14 +45,13 @@ pub fn build_ctx_for_command(
     } else if let Some(name) = explicit_name {
         if cmd != Some("start") {
             // Explicit --name: propagate typed error so router can pattern-match.
-            Some(identity::resolve_identity(
-                db,
-                Some(name),
-                None,
-                None,
-                process_id,
-                codex_thread_id,
-            )?)
+            Some(
+                identity::resolve_identity(db, Some(name), None, None, process_id, codex_thread_id)
+                    .map_err(|e| {
+                        let bound = process_id.and_then(|pid| db.get_process_binding(pid).ok()?);
+                        name_current_agent(db, e, name, bound)
+                    })?,
+            )
         } else {
             None
         }
@@ -75,6 +75,27 @@ pub fn build_ctx_for_command(
         go,
         identity_warning,
     })
+}
+
+/// The error for a `--name` that no longer exists, when the caller is known to be
+/// another live agent. The usual advice, `hcom start --as <name>`, would make an
+/// agent that still uses the name of the conversation before a `/clear` or `/new`
+/// take that name over. Subagents share the parent's shell, so theirs keep it.
+fn name_current_agent(
+    db: &HcomDb,
+    error: HcomError,
+    name: &str,
+    current: Option<String>,
+) -> HcomError {
+    let live = current.filter(|current| matches!(db.get_instance(current), Ok(Some(_))));
+    match (&error, live) {
+        (HcomError::NotFound(_), Some(current)) if !identity::is_subagent_reference(db, name) => {
+            HcomError::NotFound(format!(
+                "Instance '{name}' not found. This conversation is '{current}': use --name {current}."
+            ))
+        }
+        _ => error,
+    }
 }
 
 /// Warn when an explicit `--name` names a different instance than the one this
@@ -1009,6 +1030,29 @@ mod tests {
         let ctx =
             build_ctx_for_command(&db, Some("send"), None, false, Some("pid-1"), None).unwrap();
         assert!(ctx.identity_warning.is_none());
+    }
+
+    #[test]
+    fn a_name_that_is_gone_points_to_the_current_agent() {
+        let (db, _dir) = make_test_db();
+        insert_instance(&db, "vino", "claude");
+        insert_process_binding(&db, "proc-1", "vino");
+        insert_process_binding(&db, "proc-2", "gone");
+        let error = |name: &str, process: Option<&str>| {
+            build_ctx_for_command(&db, Some("list"), Some(name), false, process, None)
+                .err()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(
+            error("kira", Some("proc-1")),
+            "Instance 'kira' not found. This conversation is 'vino': use --name vino."
+        );
+        // Nothing better to suggest: no agent known, or its row is gone as well.
+        assert!(error("kira", None).contains("hcom start --as kira"));
+        assert!(error("kira", Some("proc-2")).contains("hcom start --as kira"));
+        // A finished subagent must not carry on as its parent.
+        assert!(error("a6d9caf", Some("proc-1")).contains("Stop working"));
     }
 
     #[test]
