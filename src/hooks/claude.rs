@@ -2135,8 +2135,10 @@ fn handle_sessionend(
     // `--resume`). For an hcom PTY launch that never became ready, leave the
     // row to the PTY exit path: it records launch_failed with Claude's own
     // output, then stops the row. Stopping it here first would hand launch
-    // waiters a bare `exit:other` instead.
-    if reason != "resume"
+    // waiters a bare `exit:other` instead. `/clear` comes from a running Claude
+    // and always ends the identity: only the launched name has a ready event,
+    // so without this check later clears would keep their name.
+    if !matches!(reason, "clear" | "resume")
         && std::env::var("HCOM_PTY_MODE").as_deref() == Ok("1")
         && std::env::var("HCOM_LAUNCHED").as_deref() == Ok("1")
         && let Ok(batch_id) = std::env::var("HCOM_LAUNCH_BATCH_ID")
@@ -6920,6 +6922,59 @@ mod tests {
             stopped_events, 1,
             "concurrent duplicate delivery must log exactly one life.stopped event, not {n}"
         );
+    }
+
+    /// Only the launched name ever gets a ready event, so the second `/clear`
+    /// must not be mistaken for a launch that died at startup.
+    #[test]
+    #[serial]
+    fn every_clear_starts_a_new_identity() {
+        use crate::hooks::test_helpers::EnvVarGuard;
+        crate::config::Config::init();
+        let (_dir, _guard, db) = make_isolated_test_db();
+        let _pty = EnvVarGuard::set("HCOM_PTY_MODE", "1");
+        let _launched = EnvVarGuard::set("HCOM_LAUNCHED", "1");
+        let _batch = EnvVarGuard::set("HCOM_LAUNCH_BATCH_ID", "current");
+        let mut ctx = make_ctx();
+        ctx.is_launched = true;
+        ctx.is_pty_mode = true;
+        let process = ctx.process_id.clone().unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO instances (name, session_id, tool, status, status_context, created_at)
+                 VALUES ('nova', 'sess-0', 'claude', 'listening', 'start', 1)",
+                [],
+            )
+            .unwrap();
+        bind_validated_session(&db, "sess-0", "nova");
+        db.set_process_binding(&process, "sess-0", "nova").unwrap();
+        db.log_event(
+            "life",
+            "nova",
+            &serde_json::json!({"action": "ready", "batch_id": "current"}),
+        )
+        .unwrap();
+
+        let mut names = vec!["nova".to_string()];
+        for (from, to) in [("sess-0", "sess-1"), ("sess-1", "sess-2")] {
+            let old = names.last().unwrap().clone();
+            handle_sessionend(
+                &db,
+                &old,
+                from,
+                &serde_json::json!({"reason": "clear"}),
+                &serde_json::Map::new(),
+            );
+            assert!(db.get_instance_full(&old).unwrap().is_none());
+            handle_sessionstart(&db, &ctx, to, None, &serde_json::json!({"source": "clear"}));
+            let new = db.get_session_binding(to).unwrap().expect("bound");
+            assert_eq!(
+                db.get_process_binding(&process).unwrap().as_ref(),
+                Some(&new)
+            );
+            assert!(!names.contains(&new), "{new} reused after {names:?}");
+            names.push(new);
+        }
     }
 
     #[test]
