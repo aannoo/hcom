@@ -1103,15 +1103,16 @@ fn launch_ready_observed(
     if config.tool == "copilot" && db.has_session(name) {
         return true;
     }
+    // A plugin that bound its session (a kind='plugin' notify endpoint) proves
+    // both that the tool is up and that hcom can deliver, whatever the screen shows.
+    if db.has_notify_endpoint_kind(name, "plugin") {
+        return true;
+    }
     if config.launch_ready_on_plugin_bind {
-        // Authoritative readiness for plugin-driven tools (Pi, OMP, native
-        // Claude): the extension's bind (a kind='plugin' notify endpoint)
-        // proves both TUI construction and extension load. It deliberately REPLACES on-screen scraping rather
-        // than OR-ing with it — their visible chrome is configurable (Pi's
-        // header, OMP's status-line presets), and a syntactically broken /
-        // non-running extension could still render default chrome and be falsely
-        // declared ready. Requiring the bind makes a dead extension block.
-        return db.has_notify_endpoint_kind(name, "plugin");
+        // For Pi, OMP, Hermes and native Claude nothing else counts: their chrome
+        // is configurable, and a broken extension can still render it, so
+        // requiring the bind makes a dead extension block.
+        return false;
     }
     if config.launch_requires_ready && !screen.ready {
         return false;
@@ -1756,8 +1757,12 @@ pub fn run_delivery_loop(
             // Wait for notify or timeout. Native Claude monitoring also
             // notices a missing/failed mod, so it checks every second.
             if !std::mem::take(&mut first_pass) {
-                notify.wait(if awaiting_ready {
-                    Duration::from_millis(250)
+                let launching = matches!(
+                    launch_outcome,
+                    LaunchOutcome::Pending | LaunchOutcome::Blocked
+                );
+                notify.wait(if awaiting_ready || launching {
+                    RETRY_DELAY
                 } else if claude_mod {
                     Duration::from_secs(1)
                 } else {
@@ -3467,6 +3472,25 @@ mod tests {
         assert!(!launch_ready_observed(&db, "vupo", &config, &state));
 
         // The extension bind is the authoritative signal.
+        db.upsert_notify_endpoint("vupo", "plugin", 4002).unwrap();
+        assert!(launch_ready_observed(&db, "vupo", &config, &state));
+    }
+
+    #[test]
+    fn opencode_launch_is_ready_from_the_home_screen_or_the_plugin_bind() {
+        let (_dir, db) = open_ready_test_db();
+        let config = ToolConfig::opencode();
+        let mut screen = safe_screen();
+
+        // No session yet, so no plugin bind: the home screen is the only signal.
+        screen.ready = true;
+        let state = make_state(screen.clone(), 500);
+        assert!(launch_ready_observed(&db, "vupo", &config, &state));
+
+        // A launch that opens in a session (--prompt, resume) shows no placeholder.
+        screen.ready = false;
+        let state = make_state(screen, 500);
+        assert!(!launch_ready_observed(&db, "vupo", &config, &state));
         db.upsert_notify_endpoint("vupo", "plugin", 4002).unwrap();
         assert!(launch_ready_observed(&db, "vupo", &config, &state));
     }
