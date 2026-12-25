@@ -215,6 +215,16 @@ pub fn config_set_and_apply(key: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `value` as `hcom config` prints it. Config output ends up in scrollback, logs
+/// and agent transcripts, so the relay broker password never does.
+fn display_value(key: &str, value: String) -> String {
+    if key == "HCOM_RELAY_TOKEN" && !value.is_empty() {
+        "(hidden)".to_string()
+    } else {
+        value
+    }
+}
+
 /// Get a config value and its source: env var, config.toml, or default.
 /// Relay fields skip the env var: the loader reads them from config.toml only.
 /// Keys that are not config fields (e.g. HCOM_DIR) are read from env only.
@@ -1031,7 +1041,7 @@ pub fn cmd_config(db: &HcomDb, args: &ConfigArgs, ctx: Option<&CommandContext>) 
     }
 
     // Get mode: config KEY
-    let (value, _source) = config_get(&key);
+    let value = display_value(&key, config_get(&key).0);
     if json_mode {
         let mut m = serde_json::Map::new();
         m.insert(key.clone(), serde_json::Value::String(value.clone()));
@@ -1141,14 +1151,8 @@ fn show_all_config(db: &HcomDb, ctx: Option<&CommandContext>, json_mode: bool) -
     if json_mode {
         let mut result = serde_json::Map::new();
         for key in crate::config::user_fields().map(|f| f.env) {
-            let (value, _source) = config_get(key);
-            // {KEY: value} — mask relay token
-            let display = if key == "HCOM_RELAY_TOKEN" && value.len() > 4 {
-                format!("{}***", &value[..4])
-            } else {
-                value
-            };
-            result.insert(key.to_string(), serde_json::Value::String(display));
+            let value = display_value(key, config_get(key).0);
+            result.insert(key.to_string(), serde_json::Value::String(value));
         }
         if let Some((path, source)) = dev_root {
             result.insert(
@@ -1178,11 +1182,8 @@ fn show_all_config(db: &HcomDb, ctx: Option<&CommandContext>, json_mode: bool) -
                 let (value, source) = config_get(key);
                 let display = if value.is_empty() {
                     "(not set)".to_string()
-                } else if key == "HCOM_RELAY_TOKEN" && !value.is_empty() {
-                    let visible = value.len().min(4);
-                    format!("{}...", &value[..visible])
                 } else {
-                    value
+                    display_value(key, value)
                 };
                 (display, source)
             };
@@ -1807,6 +1808,7 @@ fn show_key_info(key: &str) -> i32 {
         return 0;
     }
     let (value, source) = config_get(field.env);
+    let value = display_value(field.env, value);
     // If rich help text exists, show it with current value appended
     if let Some(help) = config_help(field.env) {
         println!("{help}");

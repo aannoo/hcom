@@ -2471,3 +2471,33 @@ fn events_follow_exits_on_query_error() {
     assert_eq!(code, 2, "stderr={stderr}");
     assert!(stderr.contains("SQL"), "stderr={stderr}");
 }
+
+/// Config output lands in scrollback and agent transcripts, so no `hcom config`
+/// form may print the broker password.
+#[test]
+fn config_never_prints_the_relay_password() {
+    let h = Hcom::new();
+    std::fs::write(
+        h.hcom_dir.join("config.toml"),
+        "[relay]\ntoken = \"fake-password\"\nenabled = false\n",
+    )
+    .unwrap();
+    for (args, shown) in [
+        (&["config"][..], "(hidden)"),
+        (&["config", "--json"], "\"HCOM_RELAY_TOKEN\":\"(hidden)\""),
+        (&["config", "relay_token"], "(hidden)"),
+        (
+            &["config", "relay_token", "--json"],
+            "{\"HCOM_RELAY_TOKEN\":\"(hidden)\"}",
+        ),
+        (
+            &["config", "relay_token", "--info"],
+            "Current value: (hidden) [toml]",
+        ),
+    ] {
+        let (code, stdout, stderr) = h.run(args);
+        assert_eq!(code, 0, "{args:?}: {stderr}");
+        assert!(stdout.contains(shown), "{args:?}: {stdout}");
+        assert!(!stdout.contains("fake"), "{args:?}: {stdout}");
+    }
+}
