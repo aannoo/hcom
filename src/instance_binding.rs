@@ -485,6 +485,10 @@ fn recreate_instance_from_placeholder(
         ph.hints.as_deref(),
         Some(ph.directory.as_str()),
     );
+    if let Some(ref args) = ph.launch_args {
+        let updates = serde_json::Map::from_iter([("launch_args".into(), serde_json::json!(args))]);
+        crate::instances::update_instance_position(db, target_name, &updates);
+    }
 }
 
 /// Bind session_id to canonical instance for process_id.

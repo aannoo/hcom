@@ -2209,8 +2209,8 @@ fn handle_sessionend(
                 ));
                 anyhow::ensure!(
                     tx.execute(
-                        "UPDATE instances SET last_event_id=?1 WHERE name=?2",
-                        rusqlite::params![boundary, name]
+                        "UPDATE instances SET last_event_id=?1, launch_args=?2 WHERE name=?3",
+                        rusqlite::params![boundary, old.launch_args, name]
                     )? == 1
                 );
                 if let Some(context) = &old.launch_context {
@@ -7018,9 +7018,13 @@ mod tests {
         ).unwrap();
         db.update_instance_pid_with_identity("nova", pid, Some(&identity))
             .unwrap();
-        db.conn().execute(
-            "UPDATE instances SET wait_timeout=123, subagent_timeout=456, hints='picker test' WHERE name='nova'", [],
-        ).unwrap();
+        db.conn()
+            .execute(
+                "UPDATE instances SET wait_timeout=123, subagent_timeout=456, hints='picker test',
+                launch_args='[\"--model\",\"haiku\"]' WHERE name='nova'",
+                [],
+            )
+            .unwrap();
         db.store_launch_context("nova", r#"{"terminal_id":"kitty-99","pane_id":"kitty-99"}"#)
             .unwrap();
         bind_validated_session(&db, "first", "nova");
@@ -7081,6 +7085,11 @@ mod tests {
             assert_eq!(row.wait_timeout, Some(123));
             assert_eq!(row.subagent_timeout, Some(456));
             assert_eq!(row.hints.as_deref(), Some("picker test"));
+            assert_eq!(
+                row.launch_args.as_deref(),
+                Some(r#"["--model","haiku"]"#),
+                "a later hcom r needs them"
+            );
             let launch: serde_json::Value =
                 serde_json::from_str(row.launch_context.as_deref().unwrap()).unwrap();
             assert_eq!(launch["pane_id"], "kitty-99");
