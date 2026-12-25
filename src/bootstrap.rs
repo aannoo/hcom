@@ -75,7 +75,7 @@ You run hcom commands on behalf of the human user. The human uses natural langua
 const MESSAGES: &str = r#"## MESSAGES
 
 Sending rules:
-- Use --intent on sends: request (want reply), inform (dont need reply), ack (responding; requires --reply-to <id>).
+- Use --intent on sends: request (want reply), inform (dont need reply), ack (responding, with --reply-to <id>).
 
 Response rules:
 - From {SENDER} or intent=request → always respond
@@ -91,8 +91,7 @@ const CAPABILITIES: &str = r#"## CAPABILITIES
 You MUST use `hcom <cmd+flags> --name {instance_name}` for all hcom commands:
 
 - Message: send {target_name_s} [--intent request|inform|ack] [--reply-to <id>] [--thread <thread_name>] -- 'plain text'
-  Message from stdin: pipe or heredoc into send without -- or --file.
-  Other message sources instead of --: --file <path> (use - for stdin) or --base64 <string>.
+  Or (for code/md/backticks) instead of --: --file <path> | --base64 <string> | pipe/heredoc
   Example: send {target_luna} {target_nova} --intent ack --reply-to 82 --name {instance_name} -- 'ok'
 - See who's active: list [name] [-v] [--json]
 - Read another's conversation: transcript [name] [N-M] [--last N] [--full] [--detailed (tools/io)] | transcript search 'text' [--all]
@@ -282,7 +281,7 @@ Commands:
 
 Rules:
 - Authority: @{SENDER} > others
-- Use --intent on sends: request (want reply), inform (FYI), ack (responding; requires --reply-to <id>)"#;
+- Use --intent on sends: request (want reply), inform (FYI), ack (responding, with --reply-to <id>)"#;
 
 // HELPERS
 
@@ -860,10 +859,7 @@ mod tests {
         assert!(result.contains("Your name: luna"));
         assert!(result.contains("--name luna"));
         assert!(result.contains("SUBAGENTS"));
-        assert!(result.contains("ack (responding; requires --reply-to <id>)"));
-        assert!(
-            result.contains("Message from stdin: pipe or heredoc into send without -- or --file.")
-        );
+        assert!(result.contains("ack (responding, with --reply-to <id>)"));
         assert!(!result.contains("Headless mode"));
         assert!(!result.contains('{'), "unrendered placeholder: {result}");
         assert!(result.ends_with("</hcom_system_context>"));
