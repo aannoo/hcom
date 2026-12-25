@@ -146,7 +146,11 @@ async function openCode1(promptResult: any = {}) {
 	const prompts: any[] = [];
 	const approvals: any[] = [];
 	const client = {
-		session: { promptAsync: async (req: any) => (prompts.push(req), promptResult), status: async () => ({ data: {} }) },
+		session: {
+			promptAsync: async (req: any) => (prompts.push(req), promptResult),
+			status: async () => ({ data: {} }),
+			get: async () => ({ data: {} }),
+		},
 		postSessionIdPermissionsPermissionId: async (req: any) => (approvals.push(req), {}),
 	};
 	const hooks: any = await opencode1({ client } as any);
@@ -275,6 +279,7 @@ function openCode2(directory = `/project/${++openCode2Locations}`, workspaceID?:
 			hook: async (name: string, cb: any) => ((hooks[name] = cb), registration),
 			prompt: async (input: any) => (prompts.push(input), { id: input.id }),
 			switchModel: async () => {},
+			get: async ({ sessionID }: any) => ({ id: sessionID, parentID: sessionID.startsWith("old-sub") ? "old-main" : undefined }),
 		},
 		tool: { hook: async () => registration },
 		event: {
@@ -319,6 +324,39 @@ test("OpenCode 2 steers mail, acks on inbox delivery, and fills a wake in the pr
 const starts = () => calls.filter(c => c[0] === "opencode-start").map(c => c[c.indexOf("--session-id") + 1]);
 // OpenCode can import the plugin module again when it reloads it.
 const freshModule = async () => (await import(`${"../src/opencode_plugin/hcom.ts"}?reload=${Math.random()}`) as typeof import("../src/opencode_plugin/hcom.ts")).default;
+
+test("OpenCode 2 never binds a subagent's session, in any plugin copy", async () => {
+	const seen = openCode2();
+	openCodeCleanups.push(await opencodeModule.setup(seen.ctx));
+	seen.push("session.created", { sessionID: "sub1", parentID: "main1" });
+	seen.push("session.execution.started", { sessionID: "sub1" });
+	await drain();
+	// A copy loaded for the subagent's own directory did not see it created.
+	const late = openCode2();
+	openCodeCleanups.push(await (await freshModule()).setup(late.ctx));
+	late.push("session.execution.started", { sessionID: "sub1" });
+	// Nor did any copy, when the subagent is from before the process started.
+	late.push("session.execution.started", { sessionID: "old-sub1" });
+	await drain();
+	assert.deepEqual(starts(), []);
+	seen.push("session.created", { sessionID: "main2" });
+	await settle(() => starts().length === 1);
+	assert.deepEqual(starts(), ["main2"]);
+});
+
+test("OpenCode never binds a subagent's session", async () => {
+	const get = async ({ path }: any) => ({ data: { parentID: path.id === "old-sub2" ? "main3" : undefined } });
+	const hooks: any = await opencode1({ client: { session: { get }, tui: {} } } as any);
+	openCodeCleanups.push(() => hooks.dispose());
+	const event = (type: string, properties: any) => hooks.event({ event: { type, properties } });
+	await event("session.status", { sessionID: "old-sub2", status: { type: "busy" } });
+	await event("session.created", { info: { id: "sub2", parentID: "main3" } });
+	await event("session.status", { sessionID: "sub2", status: { type: "busy" } });
+	await drain();
+	assert.deepEqual(starts(), []);
+	await event("session.created", { info: { id: "main3" } });
+	assert.deepEqual(starts(), ["main3"]);
+});
 
 test("OpenCode 2 binds the session again and delivers pending mail when it reloads the plugin at the same location", async () => {
 	const first = openCode2("/project/reload");

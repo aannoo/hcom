@@ -284,6 +284,8 @@ type Transport = {
   prompt: (request: PromptRequest) => Promise<string | null>
   // The session's run state from the host, or null when the host cannot say.
   status: (sessionID: string) => Promise<"idle" | "busy" | null>
+  // The session that started this one as a subagent; undefined for any other.
+  parentOf: (sessionID: string) => Promise<string | undefined>
   // Answer a permission request "once"; null on success, or an error. OpenCode 2
   // approves hcom's commands through config rules instead, so it has none.
   allowOnce?: (sessionID: string, requestID: string) => Promise<string | null>
@@ -299,6 +301,9 @@ type Transport = {
 // reloads a location's plugins when it evicts the idle directory, and no session
 // event follows. A launch binds a single agent, so only the latest binding counts.
 // Kept on globalThis, which outlives this module if a reload imports it again.
+// Subagent sessions seen in this process, shared by every plugin copy: one that
+// loads later sees their activity but not their creation.
+const childSessions: Set<string> = ((globalThis as any)[Symbol.for("hcom.opencode.childSessions")] ??= new Set())
 const lastBinding: { location?: string; sessionId?: string; turn?: Promise<void> } = ((globalThis as any)[Symbol.for("hcom.opencode.lastBinding")] ??= {})
 
 // Binds and record updates take turns across the process's plugins, so the record
@@ -496,9 +501,20 @@ function createCore(transport: Transport) {
     currentModel = launchedModel
   }
 
+  async function isSubagent(sid: string): Promise<boolean> {
+    try {
+      if (!(await transport.parentOf(sid))) return false
+      childSessions.add(sid)
+      return true
+    } catch (e) {
+      log("WARN", "plugin.parent_lookup_failed", null, { session_id: sid, error: String(e) })
+      return false
+    }
+  }
+
   // fromRecord: bind only if the record still names this location and session.
   async function bindIdentity(sid: string, fromRecord = false): Promise<void> {
-    if (instanceName) return
+    if (instanceName || childSessions.has(sid)) return
     if (bindingPromise) {
       const waitedGen = generation
       await bindingPromise
@@ -525,6 +541,8 @@ function createCore(transport: Transport) {
         const args = ["opencode-start", "--session-id", sid]
         if (port) args.push("--notify-port", String(port))
         endTurn = await bindingTurn()
+        // A subagent created before this process started was never seen here.
+        if (sid !== resumeSessionId && (await isSubagent(sid))) return
         if (gen !== generation || disposed) return
         if (fromRecord && (lastBinding.location !== locationKey || lastBinding.sessionId !== sid)) {
           log("INFO", "plugin.resume_skipped", null, {
@@ -827,6 +845,7 @@ function createCore(transport: Transport) {
     // OpenCode 2 sends a move to both locations: either one keeps only a record that
     // names the destination, whichever handles it first.
     if (event.type === "session.moved") void forgetBinding(properties.sessionID, keyOf(properties.location))
+    if (event.type === "session.created" && properties.info?.parentID) childSessions.add(properties.info.id)
     const bindSession = bindingEventSession(event)
     if (typeof bindSession === "string" && !instanceName) await bindIdentity(bindSession)
     else if (bindingPromise) await bindingPromise
@@ -1097,6 +1116,7 @@ function createCore(transport: Transport) {
 type OpenCode1Client = {
   session: {
     create(options?: any): Promise<any>
+    get(options: any): Promise<any>
     promptAsync(options: any): Promise<any>
     status(options?: any): Promise<any>
   }
@@ -1129,6 +1149,9 @@ export const HcomPlugin = async ({ client }: { client: OpenCode1Client }) => {
       if (!result?.data || result.error) return null
       const current = result.data[sessionID]
       return !current || current.type === "idle" ? "idle" : "busy"
+    },
+    async parentOf(sessionID) {
+      return (await client.session.get({ path: { id: sessionID } }))?.data?.parentID
     },
     async allowOnce(sessionID, requestID) {
       const result = await client.postSessionIdPermissionsPermissionId({
@@ -1221,6 +1244,9 @@ async function setupOpenCode2(ctx: Plugin2.Context) {
     // the event stream is resubscribed after a gap.
     async status() {
       return null
+    },
+    async parentOf(sessionID) {
+      return (await ctx.session.get({ sessionID })).parentID
     },
   })
 
