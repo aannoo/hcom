@@ -2269,7 +2269,11 @@ mod tests {
         .unwrap();
         args.had_separator = true;
         assert_eq!(cmd_send(&db, &args, None), 1, "must refuse a bundled reply");
-        assert_eq!(count(), before, "must not create a bundle for a refused reply");
+        assert_eq!(
+            count(),
+            before,
+            "must not create a bundle for a refused reply"
+        );
         cleanup_test_db(path);
     }
 
