@@ -7123,6 +7123,7 @@ mod tests {
         let (dir, _guard, db) = make_isolated_test_db();
         let _pty = EnvVarGuard::set("HCOM_PTY_MODE", "1");
         let _launched = EnvVarGuard::set("HCOM_LAUNCHED", "1");
+        let _batch = EnvVarGuard::remove(["HCOM_LAUNCH_BATCH_ID"]);
         let _proc = EnvVarGuard::set("HCOM_PROCESS_ID", "process-test");
         let mut ctx = make_ctx();
         ctx.is_launched = true;
