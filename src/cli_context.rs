@@ -246,6 +246,24 @@ pub fn inline_receiver(ctx: &CommandContext) -> Option<&SenderIdentity> {
     (matches!(identity.kind, SenderKind::Instance) && tool == "adhoc").then_some(identity)
 }
 
+/// True when stdout is /dev/null: writes succeed but nobody reads them, as when
+/// an agent runs `hcom listen 60 >/dev/null` as a timer. Always false on Windows.
+pub fn stdout_is_discarded() -> bool {
+    #[cfg(unix)]
+    return is_null_device(std::io::stdout());
+    #[cfg(not(unix))]
+    return false;
+}
+
+#[cfg(unix)]
+fn is_null_device(fd: impl std::os::fd::AsFd) -> bool {
+    use nix::sys::stat::{fstat, stat};
+    matches!(
+        (fstat(fd), stat("/dev/null")),
+        (Ok(output), Ok(null)) if output.st_dev == null.st_dev && output.st_ino == null.st_ino
+    )
+}
+
 /// One chronological prefix of an instance's unread messages, capped per delivery.
 ///
 /// A single cursor acknowledges everything up to the batch's last event, so the
@@ -296,8 +314,8 @@ impl InlineBatch {
 
     /// Write `output` to stdout, then acknowledge the batch.
     ///
-    /// Nothing is acknowledged if the write fails, so a retry after partial
-    /// output may duplicate messages but never skips them. The cursor only moves
+    /// Nothing is acknowledged if the write fails or goes to /dev/null, so a retry
+    /// after partial output may duplicate messages but never skips them. The cursor only moves
     /// forward, so a slow writer cannot rewind a newer concurrent delivery.
     ///
     /// `set_status` records the delivery in the receiver's status. Used when the
@@ -321,6 +339,9 @@ impl InlineBatch {
             return Err(format!(
                 "incoming message output failed; unread messages retained: {e}"
             ));
+        }
+        if stdout_is_discarded() {
+            return Ok(());
         }
 
         let last = self.messages.last();
@@ -974,5 +995,13 @@ mod tests {
             !warning.contains("  "),
             "the warning is printed to a terminal; it must not carry a run of spaces: {warning:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_dev_null_counts_as_discarded() {
+        let null = std::fs::File::create("/dev/null").unwrap();
+        assert!(is_null_device(&null));
+        assert!(!is_null_device(tempfile::tempfile().unwrap()));
     }
 }

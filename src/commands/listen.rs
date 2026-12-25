@@ -57,6 +57,15 @@ fn update_heartbeat(db: &HcomDb, instance_name: &str) {
     instances::update_instance_position(db, instance_name, &updates);
 }
 
+/// A discarded message stays unread, so the next `listen >/dev/null` finds it
+/// again. Without a pause, a script that polls with it would spin.
+fn pace_discarded_output(start_time: std::time::Instant, timeout: f64) {
+    if crate::cli_context::stdout_is_discarded() {
+        let pause = timeout.min(1.0) - start_time.elapsed().as_secs_f64();
+        std::thread::sleep(Duration::from_secs_f64(pause.max(0.0)));
+    }
+}
+
 /// Format messages as text for model consumption.
 fn format_messages_text(
     db: &HcomDb,
@@ -386,6 +395,7 @@ fn listen_loop(
                 print!("{late}");
             }
 
+            pace_discarded_output(start_time, timeout);
             set_listen_done_status(db, instance_name, instance_data, "message received");
             return 0;
         }
@@ -648,6 +658,7 @@ fn filter_listen_loop(
                 } else {
                     print!("{note}");
                 }
+                pace_discarded_output(start_time, timeout);
                 set_listen_done_status(db, instance_name, instance_data, "filter matched");
                 return 0;
             }
@@ -656,7 +667,9 @@ fn filter_listen_loop(
             // sustained traffic can't keep the listen draining.
             let end = *backlog_end.get_or_insert(batch.backlog_end);
             let batch_end = batch.messages.last().and_then(|m| m.event_id);
-            if batch.remaining > 0 && batch_end < end {
+            // A discarded batch stays unread, so rereading it would spin.
+            if batch.remaining > 0 && batch_end < end && !crate::cli_context::stdout_is_discarded()
+            {
                 continue;
             }
             if others.iter().any(|m| !m.from.starts_with('[')) {
@@ -667,6 +680,7 @@ fn filter_listen_loop(
                 } else {
                     print!("{late}");
                 }
+                pace_discarded_output(start_time, timeout);
                 set_listen_done_status(db, instance_name, instance_data, "message received");
                 return 0;
             }
