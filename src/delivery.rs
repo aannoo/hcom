@@ -685,7 +685,7 @@ fn format_wake_message_line(
 /// 6. `require_prompt_empty` - Check if prompt has no user text.
 ///    Claude-specific: Uses VT100 dim attribute detection to distinguish placeholder text
 ///    (dim) from user input (not dim). Implemented in screen.rs get_claude_input_text().
-///    A Claude box holding only a leftover `<hcom>` wake is submitted with Enter
+///    A Claude or Codex box holding only a leftover `<hcom>` wake is submitted with Enter
 ///    rather than waited on (`ScreenState::leftover_wake`).
 #[derive(Clone)]
 pub struct ToolConfig {
@@ -890,12 +890,12 @@ pub struct ScreenState {
     /// set. Only ever true for Claude (see `ScreenTracker::is_claude_subagent_nav_visible`
     /// / `is_claude_session_switcher_visible`).
     pub nav_overlay: bool,
-    /// Claude's input box holds only a leftover `<hcom>` wake on one row (see
-    /// `ScreenTracker::is_claude_leftover_wake`): typically a bare wake its hook
-    /// blocked with nothing pending, which Claude put back into the box. It is
-    /// hcom's own trigger, not a draft, so the gate submits it with Enter
-    /// instead of waiting for an empty prompt that never comes. Only ever true
-    /// for Claude.
+    /// The input box holds only a leftover `<hcom>` wake on one row: Claude put
+    /// back a bare wake its hook blocked with nothing pending, or Codex dropped
+    /// an Enter pressed during startup but kept the text (see
+    /// `ScreenTracker::is_claude_leftover_wake` and `is_codex_leftover_wake`).
+    /// It is hcom's own trigger, not a draft, so the gate submits it with Enter
+    /// instead of waiting for an empty prompt that never comes.
     pub leftover_wake: bool,
     /// Codex is still starting with nothing to answer (see
     /// `ScreenTracker::is_codex_startup_loading`); the launch-blocked heuristic
@@ -1001,7 +1001,7 @@ impl DeliveryState {
 /// 4. submit-settle cooldown - if prompt just submitted, reason="submit_settle"
 /// 5. require_ready_prompt - if prompt not visible, reason="not_ready"
 /// 6. require_prompt_empty - if prompt has user text, reason="prompt_has_text",
-///    unless it is only a leftover `<hcom>` wake (Claude): then the gate opens
+///    unless it is only a leftover `<hcom>` wake (Claude, Codex): then the gate opens
 ///    with reason="leftover_wake" and the loop presses Enter alone
 ///
 /// The delivery loop checks screen.approval directly for status="blocked",
@@ -1065,8 +1065,9 @@ pub(crate) fn evaluate_gate(
         };
     }
     if config.require_prompt_empty && !screen.prompt_empty {
-        // Our own `<hcom>`, alone in Claude's box (put back after its hook
-        // blocked a bare wake), is not a draft to protect: treating it as one
+        // Our own `<hcom>`, alone in the box (put back after Claude's hook
+        // blocked a bare wake, or kept when Codex dropped a startup Enter), is
+        // not a draft to protect: treating it as one
         // held every later message at `prompt_has_text`.
         // Submitting it hands the pending batch to the UserPromptSubmit hook.
         if screen.leftover_wake {

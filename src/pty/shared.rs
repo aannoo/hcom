@@ -227,10 +227,14 @@ pub(super) fn update_delivery_state(
         state.nav_overlay = matches!(target.known_tool(), Some(Tool::Claude))
             && (screen.is_claude_subagent_nav_visible()
                 || screen.is_claude_session_switcher_visible());
-        // Claude only: a blocked bare wake comes back into the input box, and
-        // the gate must not mistake hcom's own trigger for a user draft.
-        state.leftover_wake =
-            matches!(target.known_tool(), Some(Tool::Claude)) && screen.is_claude_leftover_wake();
+        // hcom's own trigger can stay in the input box: Claude puts back a bare
+        // wake its hook blocked, Codex can drop an Enter pressed during startup.
+        // The gate must not mistake it for a user draft.
+        state.leftover_wake = match target.known_tool() {
+            Some(Tool::Claude) => screen.is_claude_leftover_wake(),
+            Some(Tool::Codex) => screen.is_codex_leftover_wake(),
+            _ => false,
+        };
         state.startup_loading = matches!(target.known_tool(), Some(Tool::Codex))
             && launch_phase_active.load(Ordering::Acquire)
             && screen.is_codex_startup_loading();
@@ -1999,6 +2003,50 @@ No session found matching 'never-saved'"
                 (false, "prompt_has_text", false),
                 "{rows:?}"
             );
+        }
+    }
+
+    #[test]
+    fn codex_gate_submits_only_a_lone_leftover_wake() {
+        let config = crate::delivery::ToolConfig::codex();
+        let patterns: Vec<String> = Tool::Codex
+            .ready_patterns()
+            .iter()
+            .map(|p| p.to_string())
+            .collect();
+        let gate_for = |composer: &str| {
+            let mut screen = ScreenTracker::new_with_instance(24, 80, &patterns, None);
+            // An earlier submitted wake above the live composer must not count.
+            let frame = format!(
+                "\x1b[2J\x1b[H\u{203A} <hcom>\r\n\r\n\u{2022} Understood.\r\n\r\n\
+                 {composer}\r\n\r\n  GPT-6 Luna medium \u{b7} ~/work\r\n"
+            );
+            screen.process(frame.as_bytes());
+            let state = Arc::new(RwLock::new(ScreenState::default()));
+            let launch = Arc::new(AtomicBool::new(false));
+            let target = PtyTarget::Known(Tool::Codex);
+            update_delivery_state(&state, &screen, &target, &launch, &|_| {});
+            state.write().unwrap().last_user_input = Instant::now() - Duration::from_secs(30);
+            let delivery = crate::delivery::DeliveryState {
+                screen: state,
+                grok_acp: None,
+                launch_phase_active: launch,
+                inject_port: 0,
+                user_activity_cooldown_ms: 3000,
+            };
+            let gate = crate::delivery::evaluate_gate(&config, &delivery, true);
+            (gate.reason, gate.submits_leftover())
+        };
+        assert_eq!(gate_for("\u{203A} <hcom>"), ("leftover_wake", true));
+        assert_eq!(
+            gate_for("\u{203A} \x1b[2mAsk Codex to do anything\x1b[0m"),
+            ("ok", false)
+        );
+        for draft in [
+            "\u{203A} <hcom> hi",
+            "\u{203A} <hcom>\r\n  second line of a draft",
+        ] {
+            assert_eq!(gate_for(draft), ("prompt_has_text", false), "{draft:?}");
         }
     }
 

@@ -695,9 +695,11 @@ mod tests {
                 assert!(
                     !result.contains(&"sandbox_workspace_write.network_access=true".to_string())
                 );
-                // A whole-table override owns writable_roots too.
+                // A whole-table override owns writable_roots too, and a fork
+                // takes them from its parent.
                 let table = args.iter().any(|arg| arg.contains("={"));
-                assert_eq!(has_hcom_writable_dir(&result), !table);
+                let fork = args.first().is_some_and(|arg| arg == "fork");
+                assert_eq!(has_hcom_writable_dir(&result), !table && !fork);
             }
         }
     }
@@ -762,9 +764,8 @@ mod tests {
             let result = preprocess_codex_args(&args, "BOOTSTRAP", None);
             assert_eq!(&result[..2], &args[..2]);
             let encoded = result
-                .last()
-                .unwrap()
-                .strip_prefix("developer_instructions=")
+                .iter()
+                .find_map(|arg| arg.strip_prefix("developer_instructions="))
                 .unwrap();
             let decoded = encoded.parse::<toml::Value>().unwrap();
             assert_eq!(

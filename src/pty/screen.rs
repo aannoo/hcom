@@ -967,6 +967,25 @@ impl ScreenTracker {
         })
     }
 
+    /// True when Codex's composer holds nothing but hcom's `<hcom>` wake, on one
+    /// row. Codex holds an Enter pressed during startup and can drop it while
+    /// keeping the text, for example when a fork's first prompt runs meanwhile.
+    pub fn is_codex_leftover_wake(&self) -> bool {
+        if self.get_codex_input_text().as_deref() != Some(crate::delivery::WAKE_TRIGGER) {
+            return false;
+        }
+        // Further lines of a draft follow the prompt row directly.
+        let lines = self.get_screen_lines();
+        lines
+            .iter()
+            .rposition(|line| {
+                let line = line.trim_start();
+                line.starts_with("› ") || line.starts_with("» ")
+            })
+            .and_then(|row| lines.get(row + 1))
+            .is_none_or(|below| trim_with_nbsp(below).is_empty())
+    }
+
     fn get_claude_input_text(&self) -> Option<String> {
         self.get_claude_input_box().map(|input| {
             if input.is_placeholder {
