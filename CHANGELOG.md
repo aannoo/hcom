@@ -8,12 +8,19 @@ UTC release dates from [PyPI](https://pypi.org/project/hcom/#history).
 
 - Added `rex` and `rex-split` terminal presets for the Rex terminal. Agents open in a new tab of the launcher's Rex session or beside the launcher's pane without taking focus, the preset is auto-detected inside Rex, and `hcom kill` closes the pane. Rex resumes agents with `hcom r <name>` after a restart once it trusts hcom: run `hcom config terminal rex --setup`.
 - Added `ghostty-split`, `ghostty-tab` and `ghostty-window` presets on macOS, driven through Ghostty's scripting API, so `hcom kill` closes the pane. `ghostty` now splits the launcher's tab, or opens a tab from outside Ghostty, instead of starting a new Ghostty instance per agent. If macOS Automation access is refused, the launch falls back to the old behavior and says the window is unmanaged.
+- Added `close_on_exit = true` for terminal presets, so a new window closes when the tool exits instead of leaving a shell.
+- Added `hcom send --file -` to read a message from stdin.
 
 ### Changed
 
 - Made `hcom pty` lead the terminal's foreground process group, so terminals that name a pane after its foreground process show hcom's title instead of `bash`.
 - Made kitty tab and split launches keep focus only while kitty has it; with another app focused, `--keep-focus` raised kitty.
 - Showed the terminal a launch will actually use in the launch preview.
+- Gave each conversation its own hcom name in every tool: `/new`, `/clear` and forks start a new agent, and going back to a conversation brings its name back. OpenCode and Kilo don't do this yet for a new session in the same directory.
+- Made `hcom listen --json` print `{"timed_out": true}` on timeout, and corrected its exit code help.
+- Made `hcom r <name> --terminal <preset>` open a headless agent in that terminal.
+- Made `auto_trust_workspace` cover Grok.
+- Approved hcom's own Copilot extension at launch, so Copilot no longer asks about it once per repository.
 
 ### Fixed
 
@@ -24,6 +31,24 @@ UTC release dates from [PyPI](https://pypi.org/project/hcom/#history).
 - Fixed kitty launches failing on a stale `KITTY_LISTEN_ON`, splitting into another kitty instance's window, and erroring inside kitty without remote control instead of opening a tab or window. `hcom config terminal kitty --setup` now finds kitty's real socket (kitty appends `-PID` to `listen_on`), reads `allow_remote_control` the way kitty does, creates kitty.conf if missing, and exits non-zero on failure.
 - Fixed a slow-booting Claude agent being reported as "never connected" by the mod health check and then rejecting every hook.
 - Fixed Antigravity delivery blocking on an idle agent because its mode hint (`Auto mode: … to cycle)`) read as a typed draft.
+- Fixed `hcom f` failing with Codex 0.180, which refuses sandbox settings on a fork.
+- Fixed Codex agents never reading a message when Codex dropped the Enter hcom pressed during startup.
+- Fixed "database is locked" errors by making idle agents write to the database about 14 times less often.
+- Fixed idle Claude agents starting a new helper process every 10 seconds; they now start about two a minute.
+- Fixed Claude losing message delivery after `/resume` or `/branch` inside a running agent, and its tag after `/clear`.
+- Fixed OpenCode launches blocking when the footer shortcut hints are hidden, and losing the first message on a slow start.
+- Fixed OpenCode agents that work in a subdirectory no longer receiving messages after about an hour, and subagents taking over the agent's name.
+- Fixed OpenCode, Kilo, Pi and OMP agents becoming unreachable after `hcom start --as`.
+- Fixed Copilot being sent the same dropped prompt again and again; retries now back off.
+- Fixed Qoder agents staying active after a failed turn, which held back their messages.
+- Fixed resuming a Grok agent started with `--always-approve` sending its original prompt again.
+- Fixed replies between devices not pointing at the message they answer.
+- Fixed hcom running inside a Linux sandbox, such as Codex's, stopping live agents outside it.
+- Fixed config writes replacing a symlinked file, such as a settings file managed by home-manager, instead of its target.
+- Fixed hcom output sent to `/dev/null` marking messages as read.
+- Fixed `hcom config` showing the relay broker password, and config errors quoting relay secrets.
+- Fixed `hcom list --stopped --json` printing text when there is nothing to report.
+- Fixed every hcom start re-applying permissions to `~/.hcom`, which woke programs watching the home folder.
 
 ## 0.7.31 — 2026-10-21
 
