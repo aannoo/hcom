@@ -15,7 +15,7 @@ use crate::shared::context::HcomContext;
 use crate::tool::Tool;
 
 use super::common;
-use super::plugin_rpc::{self, parse_flag};
+use super::plugin_rpc::{self, has_flag, parse_flag};
 
 pub(crate) struct PiFamily {
     pub tool: Tool,
@@ -106,6 +106,11 @@ impl PiFamily {
             None => return (0, r#"{"error":"HCOM_PROCESS_ID not set"}"#.to_string()),
         };
 
+        let renamed = has_flag(argv, "--renamed");
+        if renamed && let Err(reply) = plugin_rpc::require_renamed(db, &process_id, &session_id) {
+            return reply;
+        }
+
         let Some(instance_name) =
             instance_binding::bind_session_to_process(db, &session_id, Some(&process_id))
                 .or_else(|| self.recover_binding(ctx, &session_id, &process_id, db))
@@ -117,13 +122,17 @@ impl PiFamily {
         };
 
         plugin_rpc::initialize_last_event_id(db, &instance_name);
-        lifecycle::set_status(
-            db,
-            &instance_name,
-            ST_LISTENING,
-            "start",
-            Default::default(),
-        );
+        // A renamed agent may be mid-turn, where a passing listening would end
+        // every wait for it. Its extension reports the real status next.
+        if !renamed {
+            lifecycle::set_status(
+                db,
+                &instance_name,
+                ST_LISTENING,
+                "start",
+                Default::default(),
+            );
+        }
         instance_binding::capture_and_store_launch_context(db, &instance_name);
 
         let mut updates = serde_json::Map::new();

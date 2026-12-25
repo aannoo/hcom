@@ -243,6 +243,35 @@ mod tests {
         cleanup(path);
     }
 
+    /// After `hcom stop` and `hcom r`, the old process is refused and asks for its
+    /// session's name. It must not attach itself to the resumed agent.
+    #[test]
+    fn renamed_start_never_attaches_a_stopped_process() {
+        let (db, path) = setup_test_db();
+        let temp = tempfile::TempDir::new().unwrap();
+        save_test_instance(&db, "soba", "active");
+        db.rebind_session("sid-1", "soba").unwrap();
+        db.set_process_binding("pid-new", "sid-1", "soba").unwrap();
+        let start = |pid: &str| {
+            let env = std::collections::HashMap::from([
+                ("HCOM_PROCESS_ID".to_string(), pid.to_string()),
+                ("HCOM_LAUNCHED".to_string(), "1".to_string()),
+                ("HCOM_TOOL".to_string(), "pi".to_string()),
+            ]);
+            let ctx = HcomContext::from_env(&env, temp.path().to_path_buf());
+            let argv = ["--session-id", "sid-1", "--renamed"].map(String::from);
+            serde_json::from_str::<Value>(&PI.handle_start(&ctx, &db, &argv).1).unwrap()
+        };
+
+        assert!(start("pid-old").get("error").is_some());
+        assert_eq!(db.get_process_binding("pid-old").unwrap(), None);
+        assert_eq!(start("pid-new")["name"], "soba");
+        let soba = db.get_instance_full("soba").unwrap().unwrap();
+        assert_eq!(soba.status, "active", "a rename is not an idle edge");
+
+        cleanup(path);
+    }
+
     #[test]
     fn start_handler_uses_central_binding_for_existing_session() {
         let (db, path) = setup_test_db();

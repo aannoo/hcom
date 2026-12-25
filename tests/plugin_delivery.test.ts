@@ -69,7 +69,7 @@ function runtime(factory: any): {
 	factory({ on: (name: string, fn: any) => handlers.set(name, fn), sendUserMessage: (text: string, options: any) => sent.push({ text, options }) });
 	const ctx = (kind = "main", session = "parent", idle = false): any => ({
 		agent: { kind, id: kind === "main" ? "Main" : "advisor", depth: 0 },
-		cwd: logDir, sessionManager: { getSessionId: () => session, getSessionFile: () => undefined },
+		cwd: logDir, sessionManager: { getSessionId: () => session, getSessionFile: () => `${session}.jsonl` },
 		isIdle: () => idle, hasPendingMessages: () => true,
 	});
 	const r = { sent, ctx, emit: async (name: string, event: any = {}, context = ctx()) => handlers.get(name)?.(event, context) };
@@ -83,6 +83,19 @@ afterEach(async () => {
 });
 
 for (const [tool, factory, mode] of [["pi", pi, "steer"], ["omp", omp, "aside"]] as const) {
+	test(`${tool} takes over the name \`hcom start --as\` gave its session, mid-turn`, async () => {
+		const r = runtime(factory);
+		await r.emit("session_start");
+		agentName = "renamed";
+		calls = [];
+		pending = [{ event_id: 31, from: "luna", message: "FOR-RENAMED" }];
+		await r.emit("agent_start");
+		await settle(() => r.sent.length === 1);
+		assert.ok(r.sent[0].text.includes("luna -> renamed: FOR-RENAMED"));
+		assert.ok(calls.find(c => c[0] === `${tool}-start`)!.includes("parent.jsonl"), "hcom start --as drops the transcript path");
+		await settle(() => calls.some(c => c[0] === `${tool}-status` && c.includes("renamed") && c.includes("active")));
+	});
+
 	test(`${tool} queues busy mail as ${mode} and ACKs only after admission`, async () => {
 		const r = runtime(factory);
 		await r.emit("session_start");
