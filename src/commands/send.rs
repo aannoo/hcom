@@ -2176,6 +2176,23 @@ mod tests {
                 assert_eq!(data["thread"], "origin-thread");
             }
         }
+        // `events --reply-to` finds them by either form of the ID.
+        for (reply_to, expected) in [("100", 2), ("42:BOXE", 2), ("42", 1)] {
+            let filters = std::collections::HashMap::from([(
+                "reply_to".to_string(),
+                vec![reply_to.to_string()],
+            )]);
+            let sql = crate::core::filters::build_sql_from_flags(&filters).unwrap();
+            let found: i64 = db
+                .conn()
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM events_v WHERE {sql}"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(found, expected, "--reply-to {reply_to}");
+        }
         cleanup_test_db(path);
     }
 
