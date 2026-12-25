@@ -963,12 +963,11 @@ fn localize_reply(
 /// Strip own device suffix from a name (case-insensitive).
 /// e.g. "nuvi:RIVA" with own_short_id="RIVA" → "nuvi"
 fn strip_device_suffix(name: &str, own_short_id: &str) -> String {
-    let suffix = format!(":{}", own_short_id);
-    if name.len() > suffix.len() && name[name.len() - suffix.len()..].eq_ignore_ascii_case(&suffix)
-    {
-        name[..name.len() - suffix.len()].to_string()
-    } else {
-        name.to_string()
+    match name.rsplit_once(':') {
+        Some((base, suffix)) if !base.is_empty() && suffix.eq_ignore_ascii_case(own_short_id) => {
+            base.to_string()
+        }
+        _ => name.to_string(),
     }
 }
 
@@ -1104,6 +1103,16 @@ mod tests {
         let (_, data) = imported(502);
         assert_eq!(data["reply_to"], "7:PEER");
         assert!(data.get("reply_to_local").is_none());
+    }
+
+    #[test]
+    fn strip_device_suffix_takes_only_our_suffix() {
+        assert_eq!(strip_device_suffix("nuvi:RIVA", "RIVA"), "nuvi");
+        assert_eq!(strip_device_suffix("nuvi:riva", "RIVA"), "nuvi");
+        // The last five bytes start inside a character: must not panic.
+        for name in ["nuvi:BOXE", "nuvi", ":RIVA", "1:ééé"] {
+            assert_eq!(strip_device_suffix(name, "RIVA"), name);
+        }
     }
 
     fn fixture_psk() -> [u8; 32] {
