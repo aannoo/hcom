@@ -27,6 +27,8 @@ function hold(sid: string): () => void {
 }
 // opencode-start for these sessions replies without a name, as when hcom fails to bind.
 const failedStarts = new Set<string>();
+// The name hcom holds for the agent. RPCs for any other name are refused, as after `hcom start --as`.
+let agentName = "test";
 mock.module("node:child_process", {
 	namedExports: {
 		spawn(_command: string, args: string[]) {
@@ -36,12 +38,15 @@ mock.module("node:child_process", {
 				stderr: Object.assign(new EventEmitter(), { setEncoding() {} }), kill() {},
 			});
 			const respond = () => {
-				const reply = args[0].endsWith("-start")
-					? (failedStarts.has(args[args.indexOf("--session-id") + 1]) ? {} : { name: "test", session_id: args[args.indexOf("--session-id") + 1] })
+				const named = args.indexOf("--name");
+				const refused = named >= 0 && args[named + 1] !== agentName;
+				const reply = refused ? { error: `${args[named + 1]} is not attached to this process` }
+					: args[0].endsWith("-start")
+					? (failedStarts.has(args[args.indexOf("--session-id") + 1]) ? {} : { name: agentName, session_id: args[args.indexOf("--session-id") + 1] })
 					: args.includes("--ack") ? { acked_to: Number(args[args.indexOf("--up-to") + 1]) }
 					: args[0].endsWith("-read") ? { messages: pending, has_more: false }
 					: args[0].endsWith("-approve") ? { approve: args[args.indexOf("--command") + 1].startsWith("hcom ") } : { ok: true };
-				if (args.includes("--ack")) pending = [];
+				if (args.includes("--ack") && !refused) pending = [];
 				child.stdout.emit("data", JSON.stringify(reply));
 				child.emit("close", 0, null);
 			};
@@ -74,7 +79,7 @@ function runtime(factory: any): {
 async function drain() { for (let i = 0; i < 4; i++) await new Promise<void>(resolve => setImmediate(resolve)); }
 afterEach(async () => {
 	for (const r of runtimes.splice(0)) await r.emit("session_shutdown", { reason: "quit" });
-	await drain(); calls = []; pending = [];
+	await drain(); calls = []; pending = []; agentName = "test";
 });
 
 for (const [tool, factory, mode] of [["pi", pi, "steer"], ["omp", omp, "aside"]] as const) {
@@ -201,6 +206,19 @@ test("OpenCode redelivers a dropped prompt once the grace period passes, a bound
 	} finally {
 		mock.timers.reset();
 	}
+});
+
+test("OpenCode takes over the name `hcom start --as` gave its session, mid-turn", async () => {
+	const oc = await openCode1();
+	await oc.event("session.status", { sessionID: "parent", status: { type: "busy" } });
+	agentName = "renamed";
+	calls = [];
+	pending = [{ event_id: 31, from: "luna", message: "FOR-RENAMED" }];
+	await oc.hooks["tool.execute.before"]({ sessionID: "parent", tool: "bash" }, { args: { command: "ls" } });
+	await settle(() => oc.prompts.length === 1);
+	assert.ok(oc.prompts[0].body.parts[0].text.includes("luna -> renamed: FOR-RENAMED"));
+	const last = calls.filter(c => c[0] === "opencode-status").at(-1)!;
+	assert.deepEqual([last[last.indexOf("--name") + 1], last[last.indexOf("--status") + 1]], ["renamed", "active"]);
 });
 
 test("OpenCode stays blocked until every pending permission is answered", async () => {

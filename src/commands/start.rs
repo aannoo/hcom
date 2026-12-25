@@ -541,7 +541,10 @@ fn start_rebind(
             eprintln!("[hcom] warn: migrate_notify_endpoints failed: {e}");
         }
 
-        crate::notify::wake(db, &target_name, crate::notify::WakeKind::DELIVERY_LOOPS);
+        // Every loop, plugins included: they learn the new name when hcom
+        // refuses its next call for the old one, before the row times out as a
+        // failed launch.
+        crate::notify::wake(db, &target_name, &[]);
     }
 
     // The hook bind paths rename the pane on every bind; a rebind must too, or

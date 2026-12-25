@@ -83,9 +83,12 @@ function hcom(args: string[]): Promise<HcomResult> {
 
 type RpcReply = Record<string, any>
 
+// hcom's refusal of an RPC for a name this process no longer holds.
+const NOT_ATTACHED = "is not attached to this process"
+
 // Every hcom plugin RPC exits 0 and answers with JSON: a payload on success or
 // `{"error": ...}`. Returns the payload, or null (logged) for any failure.
-async function rpc(args: string[], instance: string | null): Promise<RpcReply | null> {
+async function rpc(args: string[], instance: string | null, onDetached?: () => void): Promise<RpcReply | null> {
   const result = await hcom(args)
   const fail = (extra: Record<string, unknown>) => {
     log("WARN", "plugin.rpc_failed", instance, { command: args[0], ...extra })
@@ -99,15 +102,19 @@ async function rpc(args: string[], instance: string | null): Promise<RpcReply | 
     return fail({ raw: result.stdout.slice(0, 300) })
   }
   if (!reply || typeof reply !== "object" || Array.isArray(reply)) return fail({ raw: result.stdout.slice(0, 300) })
-  if ("error" in reply) return fail({ error: (reply as RpcReply).error })
+  if ("error" in reply) {
+    const error = (reply as RpcReply).error
+    if (String(error).includes(NOT_ATTACHED)) onDetached?.()
+    return fail({ error })
+  }
   return reply as RpcReply
 }
 
 type Batch = { messages: any[]; ackId: number; hasMore: boolean }
 
 // The oldest unread messages (hcom bounds the batch), or null when the read failed.
-async function readBatch(instance: string): Promise<Batch | null> {
-  const reply = await rpc(["opencode-read", "--name", instance], instance)
+async function readBatch(instance: string, onDetached: () => void): Promise<Batch | null> {
+  const reply = await rpc(["opencode-read", "--name", instance], instance, onDetached)
   if (!reply) return null
   const messages = reply.messages
   const valid =
@@ -356,6 +363,7 @@ function createCore(transport: Transport) {
   let notifyReceiver: WakeReceiver | null = null
   let standbyServer: Server | null = null
   let standbyStarting = false
+  let renaming = false
   let reconcileTimer: ReturnType<typeof setInterval> | null = null
   let reconcileInFlight = false
   let delivery: Delivery | null = null
@@ -412,7 +420,7 @@ function createCore(transport: Transport) {
       const args = ["opencode-status", "--name", name, "--status", status]
       if (context) args.push("--context", context)
       if (detail) args.push("--detail", detail)
-      const reply = await rpc(args, name)
+      const reply = await rpc(args, name, onDetached)
       if (reply && gen === generation) {
         lastReportedStatusKey = key
         log("DEBUG", "plugin.status", name, { status, context })
@@ -434,7 +442,7 @@ function createCore(transport: Transport) {
     const run = statusChain.then(async () => {
       const name = instanceName
       if (!name || gen !== generation) return
-      const reply = await rpc(["opencode-status", "--name", name, "--tool", tool, "--input-json", JSON.stringify(args)], name)
+      const reply = await rpc(["opencode-status", "--name", name, "--tool", tool, "--input-json", JSON.stringify(args)], name, onDetached)
       // The tool detail is a form of active: a later sync must not overwrite it
       // with a bare active, but must still report the idle edge.
       if (reply && gen === generation) lastReportedStatusKey = statusKey("active")
@@ -568,6 +576,34 @@ function createCore(transport: Transport) {
     await attempt
   }
 
+  const onDetached = () => void followRename().catch((e) => log("ERROR", "plugin.rename_error", instanceName, { error: String(e) }))
+
+  // `hcom start --as` gave this session another name. Take it over in place: the
+  // session and its run state are unchanged, and hcom moved the notify port. A stopped agent, or
+  // one resumed elsewhere, is refused here too and keeps its old name.
+  async function followRename(): Promise<void> {
+    const oldName = instanceName
+    const gen = generation
+    if (renaming || disposed || !oldName || !sessionId) return
+    renaming = true
+    try {
+      const reply = await rpc(["opencode-start", "--session-id", sessionId, "--renamed"], oldName)
+      if (gen !== generation || disposed) return
+      if (typeof reply?.name !== "string" || !reply.name || reply.name === oldName) return
+      instanceName = reply.name
+      bootstrapText = typeof reply.bootstrap === "string" && reply.bootstrap ? reply.bootstrap : null
+      // The new name starts reading after everything sent before the rename.
+      delivery = null
+      lastReportedStatusKey = null
+      log("INFO", "plugin.renamed", instanceName, { from: oldName, session_id: sessionId })
+      await syncStatus()
+      deliveryPending = true
+      drainPendingDelivery("renamed")
+    } finally {
+      renaming = false
+    }
+  }
+
   // Replay a wake that was queued while delivery was gated. The microtask +
   // dedup flag collapse a burst of queued wakes into one pass.
   function drainPendingDelivery(reason: string): void {
@@ -599,7 +635,7 @@ function createCore(transport: Transport) {
     }
     deliveryInFlight = true
     try {
-      const batch = await readBatch(name)
+      const batch = await readBatch(name, onDetached)
       if (gen !== generation || disposed || !batch || batch.messages.length === 0) return
       const sent: Delivery = {
         text: formatMessagesForInjection(batch.messages, name),
@@ -650,7 +686,7 @@ function createCore(transport: Transport) {
     const gen = generation
     if (!sent?.admitted || !name) return Promise.resolve()
     const attempt = (async () => {
-      const reply = await rpc(["opencode-read", "--name", name, "--ack", "--up-to", String(sent.ackId)], name)
+      const reply = await rpc(["opencode-read", "--name", name, "--ack", "--up-to", String(sent.ackId)], name, onDetached)
       if (gen !== generation || delivery !== sent) return
       if (reply?.acked_to !== sent.ackId) {
         if (reply) log("WARN", "plugin.rpc_failed", name, { command: "opencode-read", error: "unexpected ack reply", reply })
@@ -702,7 +738,7 @@ function createCore(transport: Transport) {
     if (!name || !isBoundSession(sid) || delivery || deliveryInFlight) return null
     deliveryInFlight = true
     try {
-      const batch = await readBatch(name)
+      const batch = await readBatch(name, onDetached)
       if (gen !== generation || !batch || batch.messages.length === 0) return null
       const text = formatMessagesForInjection(batch.messages, name)
       delivery = {
@@ -761,7 +797,7 @@ function createCore(transport: Transport) {
     const sid = sessionId
     const command = properties.metadata?.command
     if (!transport.allowOnce || !name || !sid || properties.permission !== "bash" || typeof command !== "string") return false
-    const reply = await rpc(["opencode-approve", "--name", name, "--command", command], name)
+    const reply = await rpc(["opencode-approve", "--name", name, "--command", command], name, onDetached)
     if (reply?.approve !== true) return false
     const error = await transport.allowOnce(sid, requestID).catch((e) => String(e))
     if (error) {
