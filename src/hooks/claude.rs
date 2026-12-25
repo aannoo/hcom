@@ -1182,7 +1182,9 @@ fn bind_picker(db: &HcomDb, process: &str, session: &str) -> anyhow::Result<Stri
             .get_process_binding_full(process)?
             .ok_or_else(|| anyhow::anyhow!("missing picker process"))?;
         anyhow::ensure!(sid.as_deref().is_none_or(|id| id == session));
-        anyhow::ensure!(db.get_instance_full(&owner)?.is_some());
+        let Some(placeholder) = db.get_instance_full(&owner)? else {
+            anyhow::bail!("missing picker owner");
+        };
         anyhow::ensure!(
             db.get_session_binding(session)?
                 .is_none_or(|name| name == owner)
@@ -1202,25 +1204,26 @@ fn bind_picker(db: &HcomDb, process: &str, session: &str) -> anyhow::Result<Stri
         }
         let bound = instance_binding::bind_session_to_process(db, session, Some(process))
             .ok_or_else(|| anyhow::anyhow!("picker binding failed"))?;
-        // Recreating the row starts at the launch cursor. For a return in
-        // this PTY, preserve consumed messages up to the old cursor only.
-        // Never advance past a queued request just because it predates stop.
+        // Recreating the row starts at the launch cursor, which can be far
+        // behind. Start where the placeholder does: at the switch. For a return
+        // in this PTY, go back to the old cursor instead, so a request that was
+        // queued before the switch is still delivered.
         if let Some((name, event)) = stopped
             && name == bound
             && name != owner
         {
             tx.execute(
-                "UPDATE instances SET last_event_id = MAX(last_event_id,
-                    (SELECT json_extract(data, '$.snapshot.last_event_id') FROM events WHERE id=?1))
-                 WHERE name=?2 AND session_id=?3 AND EXISTS (
-                    SELECT 1 FROM events WHERE id=?1 AND instance=?2
-                      AND json_extract(data, '$.reason')='exit:resume'
-                      AND json_extract(data, '$.snapshot.pid')=instances.pid
-                      AND json_extract(data, '$.snapshot.tool')='claude'
-                      AND json_type(data, '$.snapshot.last_event_id')='integer'
-                      AND json_extract(data, '$.snapshot.last_event_id') BETWEEN 0 AND ?1
-                 )",
-                rusqlite::params![event, bound, session],
+                "UPDATE instances SET last_event_id = COALESCE(
+                    (SELECT json_extract(data, '$.snapshot.last_event_id') FROM events
+                      WHERE id=?1 AND instance=?2
+                        AND json_extract(data, '$.reason')='exit:resume'
+                        AND json_extract(data, '$.snapshot.pid')=instances.pid
+                        AND json_extract(data, '$.snapshot.tool')='claude'
+                        AND json_type(data, '$.snapshot.last_event_id')='integer'
+                        AND json_extract(data, '$.snapshot.last_event_id') BETWEEN 0 AND ?1),
+                    ?4)
+                 WHERE name=?2 AND session_id=?3",
+                rusqlite::params![event, bound, session, placeholder.last_event_id],
             )?;
         }
         Ok(bound)
@@ -7093,6 +7096,45 @@ mod tests {
         assert_eq!(
             db.get_instance_full(&owner).unwrap().unwrap().last_event_id,
             consumed
+        );
+    }
+
+    /// An identity stopped in another terminal comes back at the switch point,
+    /// not at the event this PTY was launched at.
+    #[test]
+    #[serial]
+    fn picker_restores_another_ptys_identity_without_replaying_broadcasts() {
+        use crate::hooks::test_helpers::EnvVarGuard;
+        crate::config::Config::init();
+        let (_dir, _guard, db) = make_isolated_test_db();
+        let _cursor = EnvVarGuard::set("HCOM_LAUNCH_EVENT_ID", "0");
+        db.conn()
+            .execute_batch(
+                "INSERT INTO instances (name, session_id, tool, status, status_time, created_at, last_event_id, pid)
+                 VALUES ('nova', 'target', 'claude', 'listening', 0, 0, 0, 111);",
+            )
+            .unwrap();
+        db.log_event(
+            "message",
+            "peer",
+            &serde_json::json!({"text":"old broadcast"}),
+        )
+        .unwrap();
+        common::stop_instance(&db, "nova", "test", "killed");
+        let boundary = db.get_last_event_id();
+        db.conn()
+            .execute(
+                "INSERT INTO instances (name, tool, status, status_context, status_time, created_at, last_event_id, pid)
+                 VALUES ('luna', 'claude', 'inactive', 'new', 0, 0, ?1, 222)",
+                [boundary],
+            )
+            .unwrap();
+        db.set_process_binding("picker", "", "luna").unwrap();
+        assert_eq!(bind_picker(&db, "picker", "target").unwrap(), "nova");
+        assert!(!db.has_pending("nova"));
+        assert_eq!(
+            db.get_instance_full("nova").unwrap().unwrap().last_event_id,
+            boundary
         );
     }
 
