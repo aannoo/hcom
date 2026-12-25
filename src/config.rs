@@ -787,6 +787,20 @@ pub(crate) fn read_toml_values(
     }
 }
 
+/// A TOML error with its line number. The error's own text quotes the bad line,
+/// which may hold the relay key or password.
+pub(crate) fn toml_error_text(
+    content: &str,
+    message: &str,
+    span: Option<std::ops::Range<usize>>,
+) -> String {
+    let message = message.trim_end().replace('\n', ", ");
+    match span.and_then(|s| content.get(..s.start)) {
+        Some(before) => format!("line {}: {message}", before.matches('\n').count() + 1),
+        None => message,
+    }
+}
+
 pub(crate) fn toml_values_from_str(
     content: &str,
 ) -> (HashMap<String, TomlFieldValue>, ConfigErrors) {
@@ -798,7 +812,10 @@ pub(crate) fn toml_values_from_str(
         Err(e) => {
             errors.insert(
                 "config.toml".into(),
-                format!("config.toml is not valid TOML, using defaults: {e}"),
+                format!(
+                    "config.toml is not valid TOML, using defaults: {}",
+                    toml_error_text(content, e.message(), e.span())
+                ),
             );
             return (values, errors);
         }

@@ -2501,3 +2501,33 @@ fn config_never_prints_the_relay_password() {
         assert!(!stdout.contains("fake"), "{args:?}: {stdout}");
     }
 }
+
+/// A config.toml syntax error must not quote the bad line, which may hold the
+/// relay key: the text reaches output, hcom.log and remote replies.
+#[test]
+fn config_syntax_error_never_quotes_the_line() {
+    let h = Hcom::new();
+    // The old `delivery` key makes `config` and `status` try a cleanup that
+    // logs its parse error.
+    std::fs::write(
+        h.hcom_dir.join("config.toml"),
+        "[launch.claude]\ndelivery = \"inject\"\n[relay]\npsk = \"fake-relay-key\n",
+    )
+    .unwrap();
+    for args in [
+        &["config"][..],
+        &["config", "--json"],
+        &["config", "tag"],
+        &["config", "tag", "x"],
+        &["status"],
+        &["status", "--json"],
+    ] {
+        let (_, stdout, stderr) = h.run(args);
+        let output = stdout + &stderr;
+        assert!(output.contains("line 4: "), "{args:?}: {output}");
+        assert!(!output.contains("fake"), "{args:?}: {output}");
+    }
+    let log = std::fs::read_to_string(h.hcom_dir.join(".tmp/logs/hcom.log")).unwrap();
+    assert!(log.contains("config.old_delivery_keys_failed"), "{log}");
+    assert!(!log.contains("fake"), "{log}");
+}

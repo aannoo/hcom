@@ -161,9 +161,10 @@ fn edit_config_at_path(
         .map_err(|e| format!("Failed to lock config: {e}"))?;
 
     let content = std::fs::read_to_string(path).unwrap_or_default();
-    let mut doc: toml_edit::DocumentMut = content
-        .parse()
-        .map_err(|e| format!("Failed to parse config.toml: {e}"))?;
+    let mut doc: toml_edit::DocumentMut = content.parse().map_err(|e: toml_edit::TomlError| {
+        let error = crate::config::toml_error_text(&content, e.message(), e.span());
+        format!("Failed to parse config.toml: {error}")
+    })?;
     if !edit(&mut doc)? {
         return Ok(());
     }
