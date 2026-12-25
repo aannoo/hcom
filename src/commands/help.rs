@@ -327,10 +327,6 @@ const SEND_HELP: &[HelpEntry] = &[
         "",
         "  broadcast + --thread reuses prior thread members; seed with @mentions first",
     ),
-    (
-        "",
-        "  membership expires 30 days after a member was last sent to or sent in that thread",
-    ),
     ("", ""),
     ("Sender:", ""),
     ("  --from <name>", "External sender identity"),

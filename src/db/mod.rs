@@ -995,7 +995,7 @@ impl HcomDb {
         subscriptions::cleanup_thread_memberships_for_name_reuse(self, name)
     }
 
-    /// Return active, unexpired members of a thread in stored membership order.
+    /// Return active members of a thread in join order.
     pub fn get_thread_members(&self, thread: &str) -> Vec<String> {
         // Delegates to db::subscriptions; events_sub: kv ownership lives there.
         subscriptions::get_thread_members(self, thread)
@@ -1010,17 +1010,6 @@ impl HcomDb {
     ) {
         // Delegates to db::subscriptions; events_sub: kv ownership lives there.
         subscriptions::add_thread_memberships(self, thread, sender, recipients);
-    }
-
-    /// Refresh existing memberships of `members` in `thread` to a relayed message's time.
-    pub fn refresh_thread_memberships(
-        &self,
-        thread: &str,
-        members: &[String],
-        at: f64,
-    ) -> Result<usize> {
-        // Delegates to db::subscriptions; events_sub: kv ownership lives there.
-        subscriptions::refresh_thread_memberships(self, thread, members, at)
     }
 
     /// Send a system notification message (simplified inline version).

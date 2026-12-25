@@ -1601,11 +1601,11 @@ mod tests {
 
     #[test]
     #[serial]
-    fn send_message_thread_with_expired_members_requires_reseeding() {
+    fn send_message_thread_without_members_errors() {
         let (db, path, _env) = setup_test_db();
         db.conn()
             .execute(
-                "INSERT INTO instances (name, created_at) VALUES ('luna', 1000.0), ('nova', 1000.0)",
+                "INSERT INTO instances (name, created_at) VALUES ('luna', 1000.0)",
                 [],
             )
             .unwrap();
@@ -1617,32 +1617,12 @@ mod tests {
             session_id: None,
         };
         let envelope = MessageEnvelope {
-            thread: Some("old-thread".into()),
+            thread: Some("empty-thread".into()),
             ..Default::default()
         };
 
-        db.add_thread_memberships("old-thread", Some("luna"), &["nova".into()]);
-        db.conn()
-            .execute(
-                "UPDATE kv SET value = json_set(value, '$.created', 1)
-             WHERE key GLOB 'events_sub:*' AND json_extract(value, '$.thread_name') = 'old-thread'",
-                [],
-            )
-            .unwrap();
         let err = send_message(&db, &sender, "hello", Some(&envelope), None).unwrap_err();
         assert!(err.contains("has no members"));
-
-        let (_, delivered) = send_message(
-            &db,
-            &sender,
-            "reseed",
-            Some(&envelope),
-            Some(&["nova".into()]),
-        )
-        .unwrap();
-        assert_eq!(delivered, ["nova"]);
-        let (_, delivered) = send_message(&db, &sender, "reuse", Some(&envelope), None).unwrap();
-        assert_eq!(delivered, ["nova"]);
 
         cleanup_test_db(path);
     }
