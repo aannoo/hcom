@@ -247,6 +247,7 @@ pub(super) fn update_delivery_state(
         };
         state.last_output = screen.last_output_instant();
         state.cols = screen.cols();
+        state.before_cursor = screen.text_before_cursor();
     }
 
     if let Some(approval) = approval_changed {

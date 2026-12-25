@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::db::HcomDb;
+use crate::instance_lifecycle as lifecycle;
 use crate::log::{log_error, log_info, log_warn};
 use crate::notify::NotifyServer;
 use crate::shared::time::now_epoch_f64;
@@ -865,6 +866,8 @@ pub struct ScreenState {
     pub last_output: Instant,
     /// Terminal width in columns
     pub cols: u16,
+    /// See [`crate::pty::screen::ScreenTracker::text_before_cursor`].
+    pub before_cursor: Option<String>,
     /// Set when input_text transitions from non-empty to empty or temporarily
     /// undetected, i.e. a prompt was likely just submitted. The DB-side
     /// `status=active` update from the tool's UserPromptSubmit hook lags this
@@ -914,6 +917,7 @@ impl Default for ScreenState {
             last_user_input: Instant::now(),
             last_output: Instant::now(),
             cols: 80,
+            before_cursor: None,
             last_prompt_submit: None,
             approval_scrape_latched: false,
             approval_scrape_negative_since: None,
@@ -1425,9 +1429,9 @@ const VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
 /// plugin creates the session and shows it in the TUI when woken on its
 /// `session_start` port. OpenCode 2's plugin cannot show one, so it registers no
 /// port, and a body-free wake typed into the TUI starts the session instead.
-/// Returns whether a wake was typed, which the caller follows up with Enter until
-/// the session exists. A plugin wake is repeated each pass until it binds.
-fn start_plugin_session(db: &HcomDb, state: &DeliveryState, name: &str) -> bool {
+/// Returns the wake if one was typed; the caller submits it. A plugin wake is
+/// repeated each pass until it binds.
+fn start_plugin_session(db: &HcomDb, state: &DeliveryState, name: &str) -> Option<TypedWake> {
     use crate::notify::WakeKind;
     if db.has_notify_endpoint_kind(name, WakeKind::SessionStart.as_str()) {
         crate::notify::wake(db, name, &[WakeKind::SessionStart]);
@@ -1436,18 +1440,20 @@ fn start_plugin_session(db: &HcomDb, state: &DeliveryState, name: &str) -> bool 
             "delivery.session_start_wake",
             &format!("{}: asked the plugin to start a session", name),
         );
-        return false;
+        return None;
     }
-    let cols = state.screen.read().map(|s| s.cols).unwrap_or(80);
+    let cols = {
+        let screen = state.screen.read().ok()?;
+        // No cursor: a dialog has focus and would get the text.
+        screen.before_cursor.as_ref()?;
+        screen.cols
+    };
+    // Taken first: the user may type right after the wake.
+    let typed_at = Instant::now();
     let input_box_width = (cols as usize).saturating_sub(15).max(10);
     let text = build_wake_inject_text(db, name, input_box_width);
     if !inject_text(state.inject_port, &text) {
-        return false;
-    }
-    // No prompt-text parser here, so give the TUI time to render the text before Enter.
-    std::thread::sleep(Duration::from_millis(800));
-    if !inject_enter(state.inject_port) {
-        return false;
+        return None;
     }
     log_info(
         "native",
@@ -1458,39 +1464,122 @@ fn start_plugin_session(db: &HcomDb, state: &DeliveryState, name: &str) -> bool 
             truncate_chars(&text, 40)
         ),
     );
-    true
+    Some(TypedWake {
+        text,
+        typed_at,
+        last_enter: None,
+        stuck_since: None,
+        blocked: false,
+    })
 }
 
 /// OpenCode draws its composer seconds before its agents have loaded on a slow
 /// start, and ignores Enter until then, leaving the typed wake in the composer.
-/// Press Enter again this often until the session exists. Long enough for an
-/// accepted wake to bind first: Enter would then land in the new session.
+/// Press Enter again this often while it stays there.
 const TYPED_WAKE_ENTER_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Stop pressing Enter on a typed wake after this long.
 const TYPED_WAKE_TIMEOUT: Duration = Duration::from_secs(60);
 
-#[derive(Debug, PartialEq, Eq)]
-enum TypedWakeStep {
-    Wait,
-    PressEnter,
-    GiveUp,
+/// How long a typed wake may be stuck before the agent shows as blocked. Longer
+/// than an accepted wake takes to bind its session.
+const TYPED_WAKE_BLOCKED_AFTER: Duration = Duration::from_secs(10);
+
+/// A wake typed into the TUI to start its first session.
+struct TypedWake {
+    text: String,
+    typed_at: Instant,
+    last_enter: Option<Instant>,
+    stuck_since: Option<Instant>,
+    blocked: bool,
 }
 
-/// What to do about a wake typed at `typed_at` whose session does not exist yet.
-/// Once the user types, the composer is theirs and Enter could submit a draft.
-fn typed_wake_step(
-    typed_at: Instant,
-    last_enter: Instant,
-    last_user_input: Instant,
-    now: Instant,
-) -> TypedWakeStep {
-    if last_user_input > typed_at || now.duration_since(typed_at) > TYPED_WAKE_TIMEOUT {
-        TypedWakeStep::GiveUp
-    } else if now.duration_since(last_enter) >= TYPED_WAKE_ENTER_INTERVAL {
-        TypedWakeStep::PressEnter
-    } else {
-        TypedWakeStep::Wait
+impl TypedWake {
+    /// The composer has focus and ends with the wake. The wake can also be
+    /// readable behind a dialog, but then the cursor is hidden or elsewhere.
+    fn in_composer(&self, screen: &ScreenState) -> bool {
+        // A long wake wraps between words, so its last row may hold only the last.
+        let last_word = self.text.rsplit(' ').next().unwrap_or(&self.text);
+        screen
+            .before_cursor
+            .as_deref()
+            .is_some_and(|before| before.ends_with(last_word))
+    }
+
+    /// Once the user types, the composer is theirs and Enter could submit a draft.
+    fn user_typed(&self, screen: &ScreenState) -> bool {
+        screen.last_user_input > self.typed_at
+    }
+
+    fn wants_enter(&self, screen: &ScreenState, now: Instant) -> bool {
+        self.in_composer(screen)
+            && !self.user_typed(screen)
+            && now.duration_since(self.typed_at) <= TYPED_WAKE_TIMEOUT
+            && self
+                .last_enter
+                .is_none_or(|at| now.duration_since(at) >= TYPED_WAKE_ENTER_INTERVAL)
+    }
+
+    /// Why the wake cannot start a session right now, if it cannot.
+    fn stuck(&self, screen: &ScreenState, now: Instant) -> Option<&'static str> {
+        if screen.before_cursor.is_none() {
+            Some("dialog open")
+        } else if self.user_typed(screen) {
+            None
+        } else if !self.in_composer(screen) {
+            Some("dialog open")
+        } else if now.duration_since(self.typed_at) > TYPED_WAKE_TIMEOUT {
+            Some("message not sent")
+        } else {
+            None
+        }
+    }
+
+    /// Submit the wake if the composer still holds it, and show the agent as
+    /// blocked while something else is in the way.
+    fn drive(&mut self, db: &HcomDb, state: &DeliveryState, name: &str) {
+        let now = Instant::now();
+        let (enter, stuck) = match state.screen.read() {
+            Ok(screen) => (self.wants_enter(&screen, now), self.stuck(&screen, now)),
+            Err(_) => return,
+        };
+        if enter {
+            inject_enter(state.inject_port);
+            if self.last_enter.replace(now).is_some() {
+                log_info(
+                    "native",
+                    "delivery.bootstrap_enter_retry",
+                    &format!("{name}: no session yet, pressed Enter again"),
+                );
+            }
+        }
+        let Some(reason) = stuck else {
+            self.stuck_since = None;
+            if std::mem::take(&mut self.blocked) {
+                lifecycle::set_status(db, name, ST_LISTENING, "", Default::default());
+            }
+            return;
+        };
+        let since = *self.stuck_since.get_or_insert(now);
+        if !self.blocked && now.duration_since(since) >= TYPED_WAKE_BLOCKED_AFTER {
+            self.blocked = true;
+            let detail = format!("waiting to start its first session; run `hcom term {name}`");
+            log_warn(
+                "native",
+                "delivery.bootstrap_blocked",
+                &format!("{name}: {reason}, {detail}"),
+            );
+            lifecycle::set_status(
+                db,
+                name,
+                ST_BLOCKED,
+                reason,
+                lifecycle::StatusUpdate {
+                    detail: &detail,
+                    ..Default::default()
+                },
+            );
+        }
     }
 }
 
@@ -1878,8 +1967,7 @@ pub fn run_delivery_loop(
         let mut first_pass = true;
         // Mail is waiting for the TUI to come up; poll its screen.
         let mut awaiting_ready = false;
-        // When the wake was typed, and when Enter was last pressed on it.
-        let mut typed_wake: Option<(Instant, Instant)> = None;
+        let mut typed_wake: Option<TypedWake> = None;
         let mut stall_since: Option<Instant> = None;
         let mut stall_warned = false;
 
@@ -1953,44 +2041,17 @@ pub fn run_delivery_loop(
             }
             awaiting_ready = false;
             if !session_started && db.has_pending(&current_name) {
-                if let Some((typed_at, last_enter)) = typed_wake {
-                    awaiting_ready = true;
-                    let now = Instant::now();
-                    let last_user_input = state
+                if typed_wake.is_none() && state.screen.read().is_ok_and(|s| s.ready) {
+                    typed_wake = start_plugin_session(db, state, &current_name);
+                }
+                if let Some(wake) = &mut typed_wake {
+                    wake.drive(db, state, &current_name);
+                }
+                awaiting_ready = typed_wake.is_some()
+                    || state
                         .screen
                         .read()
-                        .map(|s| s.last_user_input)
-                        .unwrap_or(typed_at);
-                    match typed_wake_step(typed_at, last_enter, last_user_input, now) {
-                        TypedWakeStep::Wait => {}
-                        TypedWakeStep::PressEnter => {
-                            inject_enter(state.inject_port);
-                            typed_wake = Some((typed_at, now));
-                            log_info(
-                                "native",
-                                "delivery.bootstrap_enter_retry",
-                                &format!("{current_name}: no session yet, pressed Enter again"),
-                            );
-                        }
-                        TypedWakeStep::GiveUp => {
-                            session_started = true;
-                            log_warn(
-                                "native",
-                                "delivery.bootstrap_unconfirmed",
-                                &format!("{current_name}: typed wake never started a session"),
-                            );
-                        }
-                    }
-                } else {
-                    let ready = state.screen.read().map(|s| s.ready).unwrap_or(false);
-                    awaiting_ready = !ready;
-                    // Taken first: the user may type before the wake's own Enter.
-                    let typed_at = Instant::now();
-                    if ready && start_plugin_session(db, state, &current_name) {
-                        typed_wake = Some((typed_at, Instant::now()));
-                        awaiting_ready = true;
-                    }
-                }
+                        .is_ok_and(|s| !s.ready || s.before_cursor.is_none());
             }
 
             // Detect DB file replacement (hcom reset / schema bump) and reconnect
@@ -3014,6 +3075,7 @@ mod tests {
             last_user_input: Instant::now() - Duration::from_secs(10),
             last_output: Instant::now() - Duration::from_secs(10),
             cols: 80,
+            before_cursor: None,
             last_prompt_submit: None,
             approval_scrape_latched: false,
             approval_scrape_negative_since: None,
@@ -3867,19 +3929,58 @@ mod tests {
         assert!(launch_ready_observed(&db, "vupo", &config, &state));
     }
 
-    #[test]
-    fn typed_wake_presses_enter_again_until_the_user_types() {
-        let typed = Instant::now();
-        let before = typed - Duration::from_secs(1);
-        let at = |secs| typed + Duration::from_secs(secs);
-        let step = |enter, user, now| typed_wake_step(typed, enter, user, now);
+    fn typed_wake(text: &str) -> TypedWake {
+        TypedWake {
+            text: text.to_string(),
+            typed_at: Instant::now(),
+            last_enter: None,
+            stuck_since: None,
+            blocked: false,
+        }
+    }
 
-        assert_eq!(step(typed, before, at(1)), TypedWakeStep::Wait);
-        assert_eq!(step(typed, before, at(5)), TypedWakeStep::PressEnter);
-        assert_eq!(step(at(5), before, at(6)), TypedWakeStep::Wait);
-        assert_eq!(step(at(5), before, at(10)), TypedWakeStep::PressEnter);
-        assert_eq!(step(typed, at(2), at(5)), TypedWakeStep::GiveUp);
-        assert_eq!(step(at(60), before, at(61)), TypedWakeStep::GiveUp);
+    #[test]
+    fn typed_wake_presses_enter_until_accepted_or_the_user_types() {
+        let mut wake = typed_wake("<hcom>[request #18] rave -> zeno</hcom>");
+        let at = |secs| wake.typed_at + Duration::from_secs(secs);
+        let (t0, t4, t5, t61) = (at(0), at(4), at(5), at(61));
+        let mut screen = ScreenState {
+            last_user_input: t0,
+            before_cursor: Some("  \u{2503}  ".into()),
+            ..Default::default()
+        };
+        assert!(!wake.wants_enter(&screen, t0), "not rendered yet");
+
+        // Wrapped onto a second row.
+        screen.before_cursor = Some("  \u{2503}  zeno</hcom>".into());
+        assert!(wake.wants_enter(&screen, t0));
+        wake.last_enter = Some(t0);
+        assert!(!wake.wants_enter(&screen, t4));
+        assert!(wake.wants_enter(&screen, t5), "slow start dropped it");
+        assert_eq!(wake.stuck(&screen, t5), None);
+        assert!(!wake.wants_enter(&screen, t61));
+        assert_eq!(wake.stuck(&screen, t61), Some("message not sent"));
+
+        screen.last_user_input = t4;
+        assert!(!wake.wants_enter(&screen, t5));
+        assert_eq!(wake.stuck(&screen, t5), None);
+    }
+
+    /// OpenCode's sign-in dialog opens the browser on Enter.
+    #[test]
+    fn typed_wake_never_presses_enter_into_a_dialog() {
+        let wake = typed_wake("<hcom>");
+        let later = wake.typed_at + Duration::from_secs(5);
+        // No input (cursor hidden), and an input of its own.
+        for before_cursor in [None, Some("   Search ".to_string())] {
+            let screen = ScreenState {
+                last_user_input: wake.typed_at,
+                before_cursor,
+                ..Default::default()
+            };
+            assert!(!wake.wants_enter(&screen, later));
+            assert_eq!(wake.stuck(&screen, later), Some("dialog open"));
+        }
     }
 
     #[test]

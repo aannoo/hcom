@@ -856,6 +856,18 @@ impl ScreenTracker {
         compact_tail(self.get_screen_lines(), max_lines, max_chars)
     }
 
+    /// Text left of the cursor on its row, or `None` while the TUI hides the
+    /// cursor. Says what has focus when the screen text alone cannot: an input
+    /// box stays readable behind the dialog that took its focus.
+    pub fn text_before_cursor(&self) -> Option<String> {
+        let screen = self.parser.screen();
+        if screen.hide_cursor() {
+            return None;
+        }
+        let (row, col) = screen.cursor_position();
+        Some(screen.contents_between(row, 0, row, col))
+    }
+
     /// Like `visible_tail`, but reaches into scrollback: a crash prints its error
     /// above a stack trace that can push it off a short pane.
     pub fn exit_tail(&mut self, max_lines: usize, max_chars: usize) -> Option<String> {
@@ -1661,6 +1673,24 @@ mod tests {
             assert_eq!((t.rows, t.cols), (rows.max(1), cols.max(1)));
             assert_eq!(t.parser.screen().cell(0, 0).unwrap().contents(), "x");
         }
+    }
+
+    // ---- text_before_cursor ----
+
+    #[test]
+    fn text_before_cursor_follows_focus_not_visible_text() {
+        let mut t = make_tracker(24, 80, "");
+        t.process("\x1b[14;4H\u{2503}  <hcom>".as_bytes());
+        assert_eq!(
+            t.text_before_cursor().as_deref(),
+            Some("   \u{2503}  <hcom>")
+        );
+        // A dialog with an input takes the cursor, one without hides it. The
+        // composer's text is still on screen in both.
+        t.process(b"\x1b[9;25H");
+        assert_eq!(t.text_before_cursor().unwrap().trim(), "");
+        t.process(b"\x1b[14;13H\x1b[?25l");
+        assert_eq!(t.text_before_cursor(), None);
     }
 
     // ---- is_ready ----
