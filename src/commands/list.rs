@@ -961,7 +961,7 @@ fn cmd_list_stopped(db: &HcomDb, args: &ListArgs) -> i32 {
             }
             (true, None) => println!("[]"),
             (false, Some(name)) => println!("No stopped events found for '{name}'"),
-            (false, None) => println!("No recently stopped agents (last 60m)"),
+            (false, None) => println!("No stopped agents"),
         }
         return 0;
     }
