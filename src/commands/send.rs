@@ -492,7 +492,7 @@ pub fn send_message(
 }
 
 /// Resolve reply_to to local event ID. Returns None if not found or ambiguous.
-fn resolve_reply_to_local(db: &HcomDb, reply_to: &str) -> Option<i64> {
+pub(crate) fn resolve_reply_to_local(db: &HcomDb, reply_to: &str) -> Option<i64> {
     let reply_to = reply_to.trim();
     if reply_to.is_empty() {
         return None;
