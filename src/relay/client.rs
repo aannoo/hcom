@@ -50,11 +50,17 @@ pub(super) fn relay_tls_config() -> TlsConfiguration {
         );
     }
 
-    let tls_config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    TlsConfiguration::Rustls(Arc::new(tls_client_config(root_store)))
+}
 
-    TlsConfiguration::Rustls(Arc::new(tls_config))
+/// TLS settings for every broker connection, trusting the given roots.
+pub(super) fn tls_client_config(roots: rustls::RootCertStore) -> rustls::ClientConfig {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs supports rustls' default TLS versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth()
 }
 
 /// Commands sent from the main thread to the relay event loop.

@@ -904,19 +904,6 @@ mod tests {
         assert!(db.has_pending("nova"));
     }
 
-    fn commit_counter(db: &HcomDb) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let n = std::sync::Arc::new(AtomicUsize::new(0));
-        let hook = n.clone();
-        db.conn()
-            .commit_hook(Some(move || {
-                hook.fetch_add(1, Ordering::SeqCst);
-                false
-            }))
-            .expect("install commit hook");
-        n
-    }
-
     fn commits(n: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> usize {
         n.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -929,7 +916,7 @@ mod tests {
         db.conn().execute(
             "INSERT INTO events (type,timestamp,instance,data) VALUES ('message','2026-01-01T00:00:00Z','luna','{\"from\":\"luna\",\"text\":\"hello\",\"scope\":\"broadcast\"}')", [],
         ).unwrap();
-        let n = commit_counter(&db);
+        let n = db.count_commits();
         // Mail pending and the instance idle: a wake is due, so no wait.
         let out = poll_cycle(&mut db, "session-1", "process-1", false, |_, _| {}).unwrap();
         assert_eq!(commits(&n), 2);

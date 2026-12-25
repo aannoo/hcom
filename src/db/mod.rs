@@ -201,6 +201,20 @@ impl HcomDb {
         &self.conn
     }
 
+    /// Counts the commits made on this connection from now on.
+    #[cfg(test)]
+    pub fn count_commits(&mut self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hook = count.clone();
+        self.conn
+            .commit_hook(Some(move || {
+                hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                false
+            }))
+            .expect("install commit hook");
+        count
+    }
+
     /// Run `f` inside a `BEGIN IMMEDIATE` transaction and commit on success.
     ///
     /// The immediate write lock makes read-modify-write sequences atomic

@@ -45,9 +45,7 @@ pub fn ping_broker(host: &str, port: u16, use_tls: bool) -> Option<u64> {
 
         let mut root_store = rustls::RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let config = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
+        let config = super::client::tls_client_config(root_store);
         let server_name: rustls::pki_types::ServerName<'static> =
             host.to_string().try_into().ok()?;
         let mut conn = rustls::ClientConnection::new(Arc::new(config), server_name).ok()?;

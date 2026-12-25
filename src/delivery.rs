@@ -3079,18 +3079,6 @@ mod tests {
         side
     }
 
-    fn count_commits(db: &HcomDb) -> Arc<AtomicUsize> {
-        let n = Arc::new(AtomicUsize::new(0));
-        let hook = n.clone();
-        db.conn()
-            .commit_hook(Some(move || {
-                hook.fetch_add(1, Ordering::SeqCst);
-                false
-            }))
-            .expect("install commit hook");
-        n
-    }
-
     fn commits(n: &Arc<AtomicUsize>) -> usize {
         n.load(Ordering::SeqCst)
     }
@@ -3124,8 +3112,8 @@ mod tests {
     fn liveness_commits_once_per_window() {
         let _guard = crate::instance_lifecycle::tests::wake_test_guard();
         let fx = live_fx();
-        let side = relaxed_side(&fx.path, 5000);
-        let n = count_commits(&side);
+        let mut side = relaxed_side(&fx.path, 5000);
+        let n = side.count_commits();
         let mut lr = LivenessRefresh::with_side(Some(side));
         for k in 0..60 {
             let t = T0 + k as f64;
@@ -3142,8 +3130,8 @@ mod tests {
         // Each case primes a commit at T0, then calls once at T0+1.
         let run = |case: &str| -> usize {
             let fx = live_fx();
-            let side = relaxed_side(&fx.path, 5000);
-            let n = count_commits(&side);
+            let mut side = relaxed_side(&fx.path, 5000);
+            let n = side.count_commits();
             let mut lr = LivenessRefresh::with_side(Some(side));
             lr.refresh(&fx.delivery, "halo", NP, IP, GAP, T0);
             assert_eq!(commits(&n), 1);
@@ -3170,8 +3158,8 @@ mod tests {
     fn liveness_failure_retries() {
         let _guard = crate::instance_lifecycle::tests::wake_test_guard();
         let fx = live_fx();
-        let side = relaxed_side(&fx.path, 50);
-        let n = count_commits(&side);
+        let mut side = relaxed_side(&fx.path, 50);
+        let n = side.count_commits();
         let mut lr = LivenessRefresh::with_side(Some(side));
 
         let blocker = HcomDb::open_raw_with(&fx.path, PROD).unwrap();
@@ -3194,10 +3182,10 @@ mod tests {
     #[test]
     fn liveness_side_connection_is_relaxed() {
         let _guard = crate::instance_lifecycle::tests::wake_test_guard();
-        let fx = live_fx();
-        let side = relaxed_side(&fx.path, 5000);
-        let side_n = count_commits(&side);
-        let delivery_n = count_commits(&fx.delivery);
+        let mut fx = live_fx();
+        let mut side = relaxed_side(&fx.path, 5000);
+        let side_n = side.count_commits();
+        let delivery_n = fx.delivery.count_commits();
         let sync = |db: &HcomDb| -> i64 {
             db.conn()
                 .query_row("PRAGMA synchronous", [], |r| r.get(0))
