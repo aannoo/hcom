@@ -1197,7 +1197,7 @@ impl OutputModeFilter {
                 }
                 FilterState::OscStart => {
                     self.buf.push(b);
-                    if matches!(b, b'0' | b'1' | b'2') {
+                    if matches!(b, b'0'..=b'2') {
                         self.state = FilterState::OscDigit(b);
                     } else {
                         // Not a title OSC. Emit its prefix immediately and keep

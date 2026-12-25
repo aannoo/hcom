@@ -500,19 +500,18 @@ mod tests {
         use nix::sys::signal::kill;
         use nix::unistd::Pid;
 
-        if matches!(kill(Pid::from_raw(pid), None), Err(Errno::ESRCH)) {
-            return true;
-        }
+        let exited = matches!(kill(Pid::from_raw(pid), None), Err(Errno::ESRCH));
 
+        // A zombie still accepts signals.
         #[cfg(any(target_os = "android", target_os = "linux"))]
-        if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
-            return stat
-                .rsplit_once(") ")
-                .and_then(|(_, fields)| fields.chars().next())
-                == Some('Z');
-        }
+        let exited = exited
+            || fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                stat.rsplit_once(") ")
+                    .and_then(|(_, fields)| fields.chars().next())
+                    == Some('Z')
+            });
 
-        false
+        exited
     }
 
     #[test]
