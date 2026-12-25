@@ -423,6 +423,7 @@ const QODER_HOOKS: &[&str] = &[
     "qoder-permissionrequest",
     "qoder-notification",
     "qoder-stop",
+    "qoder-stopfailure",
     "qoder-sessionend",
 ];
 
