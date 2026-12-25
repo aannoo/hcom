@@ -540,7 +540,10 @@ const LISTEN_HELP: &[HelpEntry] = &[
     ("listen [timeout]", "Block until message arrives"),
     ("  [timeout]", "Timeout in seconds (alias for --timeout)"),
     ("  --timeout N", "Timeout in seconds (default: 86400)"),
-    ("  --json", "Output messages as JSON"),
+    (
+        "  --json",
+        "One JSON object per message; {\"timed_out\": true} on timeout",
+    ),
     ("", ""),
     ("Filter flags:", ""),
     ("", "Supports all filter flags from 'events' command"),
@@ -557,8 +560,8 @@ const LISTEN_HELP: &[HelpEntry] = &[
     ("  --idle NAME", "Shortcut: wait for agent to go idle"),
     ("", ""),
     ("Exit codes:", ""),
-    ("  0", "Message received / event matched"),
-    ("  1", "Timeout or error"),
+    ("  0", "Message received, event matched, or timeout"),
+    ("  1", "Error"),
     ("", ""),
     ("", "Quick unread check: hcom listen 1"),
 ];

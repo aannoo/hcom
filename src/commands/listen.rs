@@ -101,6 +101,9 @@ fn message_json(msg: &crate::db::Message) -> String {
     .to_string()
 }
 
+/// The `--json` line for a listen that timed out, as in `hcom events --wait`.
+const TIMEOUT_JSON: &str = r#"{"timed_out":true}"#;
+
 /// Listen writes status only for adhoc rows: with no hooks, `hcom listen` is
 /// their idle state. Every other row runs listen as a tool call mid-turn and
 /// its hooks own status. Marking it listening would read as turn end to
@@ -150,7 +153,9 @@ fn expand_sql_preset(sql: &str) -> Result<String, &'static str> {
 
 /// Main entry point for `hcom listen` command.
 ///
-/// Returns exit code (0 = success, 1 = error, 130 = interrupted).
+/// Returns exit code (0 = message, match or timeout, 1 = error, 130 = interrupted).
+/// A timeout is not a failure: agents run listen in place of `sleep`, and a
+/// failed tool call also skips Claude's PostToolUse message delivery.
 pub fn cmd_listen(db: &HcomDb, args: &ListenArgs, ctx: Option<&CommandContext>) -> i32 {
     let explicit_name = ctx.and_then(|c| c.explicit_name.as_deref());
 
@@ -391,7 +396,9 @@ fn listen_loop(
         let elapsed = start_time.elapsed().as_secs_f64();
         if elapsed >= timeout {
             set_listen_done_status(db, instance_name, instance_data, "listen timeout");
-            if !json_output {
+            if json_output {
+                println!("{TIMEOUT_JSON}");
+            } else {
                 eprintln!("\n[Timeout: no messages after {timeout}s]");
             }
             return 0;
@@ -560,7 +567,9 @@ fn filter_listen_loop(
 
         let elapsed = start_time.elapsed().as_secs_f64();
         if elapsed >= timeout {
-            if !json_output {
+            if json_output {
+                println!("{TIMEOUT_JSON}");
+            } else {
                 eprintln!("\n[Timeout: no match after {timeout}s]");
             }
             set_listen_done_status(db, instance_name, instance_data, "listen timeout");

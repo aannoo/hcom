@@ -728,3 +728,22 @@ fn message_arriving_mid_listen_is_noticed() {
     assert!(rest.contains("new message(s) arrived"), "{rest}");
     assert!(cursor(&db, &receiver) < late);
 }
+
+/// A quiet listen exits 0 like `sleep`; `--json` says it timed out.
+#[test]
+fn quiet_listen_exits_zero_and_json_reports_timeout() {
+    let (h, _db, _sender, receiver) = setup("adhoc");
+    for filter in [&[][..], &["--sql", "type='status' AND 0"][..]] {
+        let mut args = vec!["listen", "--name", &receiver, "--timeout", "1"];
+        args.extend(filter);
+        let (code, out, err) = h.run(&args);
+        assert_eq!(code, 0, "{filter:?}: {err}");
+        assert_eq!(out, "", "{filter:?}");
+        assert!(err.contains("[Timeout: "), "{filter:?}: {err}");
+
+        args.push("--json");
+        let (code, out, err) = h.run(&args);
+        assert_eq!(code, 0, "{filter:?}: {err}");
+        assert_eq!(out, "{\"timed_out\":true}\n", "{filter:?}");
+    }
+}
