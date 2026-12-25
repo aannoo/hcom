@@ -1216,7 +1216,7 @@ fn bind_picker(db: &HcomDb, process: &str, session: &str) -> anyhow::Result<Stri
                 "UPDATE instances SET last_event_id = COALESCE(
                     (SELECT json_extract(data, '$.snapshot.last_event_id') FROM events
                       WHERE id=?1 AND instance=?2
-                        AND json_extract(data, '$.reason')='exit:resume'
+                        AND json_extract(data, '$.reason') IN ('exit:clear', 'exit:resume')
                         AND json_extract(data, '$.snapshot.pid')=instances.pid
                         AND json_extract(data, '$.snapshot.tool')='claude'
                         AND json_type(data, '$.snapshot.last_event_id')='integer'
@@ -2152,7 +2152,10 @@ fn handle_sessionend(
         return (0, String::new());
     }
 
-    let handoff = (reason == "resume"
+    // `/clear`, `/resume` and `/branch` end one conversation while Claude keeps
+    // running. Hand its process, terminal and settings to a placeholder that the
+    // next SessionStart binds.
+    let handoff = (matches!(reason, "clear" | "resume")
         && std::env::var("HCOM_PTY_MODE").as_deref() == Ok("1")
         && std::env::var("HCOM_LAUNCHED").as_deref() == Ok("1"))
     .then(|| {
@@ -2221,7 +2224,7 @@ fn handle_sessionend(
                 Ok(name)
             })
         });
-        log::log_info("hooks", "sessionend.resume_handoff", &format!("{result:?}"));
+        log::log_info("hooks", "sessionend.handoff", &format!("{result:?}"));
     }
     cleanup_sessionend_scoped_state(db, session_id);
 
@@ -7108,12 +7111,12 @@ mod tests {
         );
     }
 
-    /// `/branch` ends the old conversation with reason=resume and starts the new
-    /// one with source=fork. The branch is a new conversation, so a new name;
-    /// going back to the original restores its own.
+    /// Every new conversation in one Claude process gets a new name, and going
+    /// back to an earlier one restores its own. `/branch` ends the old
+    /// conversation with reason=resume and starts the new one with source=fork.
     #[test]
     #[serial]
-    fn branch_gets_a_new_identity_and_the_original_comes_back() {
+    fn conversations_keep_their_own_identity_across_clear_branch_and_resume() {
         use crate::hooks::test_helpers::EnvVarGuard;
         crate::config::Config::init();
         let (dir, _guard, db) = make_isolated_test_db();
@@ -7127,8 +7130,8 @@ mod tests {
         let identity = crate::db::observe_pid_identity(pid).unwrap().unwrap();
         db.conn()
             .execute_batch(
-                "INSERT INTO instances (name, session_id, tool, status, status_time, created_at, last_event_id)
-                 VALUES ('nova', 'original', 'claude', 'listening', 0, 0, 0);",
+                "INSERT INTO instances (name, session_id, tool, status, status_time, created_at, last_event_id, tag, launch_args)
+                 VALUES ('nova', 'original', 'claude', 'listening', 0, 0, 0, 'dev', '[\"--model\",\"haiku\"]');",
             )
             .unwrap();
         db.update_instance_pid_with_identity("nova", pid, Some(&identity))
@@ -7137,14 +7140,15 @@ mod tests {
         let transcript = dir.path().join("branch.jsonl");
         std::fs::write(&transcript, "{\"sessionId\":\"original\"}\n").unwrap();
 
-        let switch = |owner: &str, from: &str, to: &str, source: &str| {
+        let switch = |owner: &str, from: &str, to: &str, reason: &str, source: &str| {
             handle_sessionend(
                 &db,
                 owner,
                 from,
-                &serde_json::json!({"reason":"resume"}),
+                &serde_json::json!({"reason": reason}),
                 &serde_json::Map::new(),
             );
+            assert!(db.get_instance_full(owner).unwrap().is_none());
             handle_sessionstart(
                 &db,
                 &ctx,
@@ -7152,15 +7156,37 @@ mod tests {
                 transcript.to_str(),
                 &serde_json::json!({"source": source}),
             );
-            db.get_session_binding(to).unwrap().expect("bound session")
+            let name = db.get_session_binding(to).unwrap().expect("bound session");
+            assert_eq!(
+                db.get_process_binding("process-test").unwrap().as_ref(),
+                Some(&name)
+            );
+            let row = db.get_instance_full(&name).unwrap().unwrap();
+            assert_eq!(row.pid_identity().as_ref(), Some(&identity));
+            assert_eq!(row.tag.as_deref(), Some("dev"));
+            assert_eq!(row.launch_args.as_deref(), Some(r#"["--model","haiku"]"#));
+            name
         };
-        let branch = switch("nova", "original", "branched", "fork");
-        assert_ne!(branch, "nova");
+        db.log_event(
+            "message",
+            "peer",
+            &serde_json::json!({"text":"queued before /clear","mentions":["nova"],"scope":"mentions"}),
+        )
+        .unwrap();
+        let cleared = switch("nova", "original", "cleared", "clear", "clear");
+        assert_ne!(cleared, "nova");
+        assert!(!db.has_pending(&cleared));
+        let branch = switch(&cleared, "cleared", "branched", "resume", "fork");
+        assert!(branch != "nova" && branch != cleared);
         assert_eq!(
-            db.get_process_binding("process-test").unwrap().as_ref(),
-            Some(&branch)
+            switch(&branch, "branched", "original", "resume", "resume"),
+            "nova"
         );
-        assert_eq!(switch(&branch, "branched", "original", "resume"), "nova");
+        assert!(db.has_pending("nova"));
+        assert_eq!(
+            switch("nova", "original", "cleared", "resume", "resume"),
+            cleared
+        );
     }
 
     /// An identity stopped in another terminal comes back at the switch point,
