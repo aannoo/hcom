@@ -269,19 +269,27 @@ fn real_claude_approval_gate_blocks_pending_message_then_clears_on_approval() {
 
     // Approve. Claude's permission prompt defaults to "1. Yes", so a bare Enter
     // accepts it; this runs the command once and releases the held message.
-    let (approve_code, approve_stdout, approve_stderr) =
-        h.run(["term", "inject", &name, "", "--enter"]);
-    assert_eq!(
-        approve_code, 0,
-        "approval keystroke failed: stdout={approve_stdout} stderr={approve_stderr}"
-    );
-
+    // The hook reports the block before the dialog takes keys, so press again
+    // for as long as the dialog is up.
+    let mut last_enter: Option<std::time::Instant> = None;
     h.eventually(
         "approved command executed with the exact gated content",
         Duration::from_secs(40),
-        || match fs::read_to_string(&approval_result) {
-            Ok(content) if content.trim() == gated_token => Ok(Some(())),
-            _ => Ok(None),
+        || {
+            if fs::read_to_string(&approval_result).is_ok_and(|c| c.trim() == gated_token) {
+                return Ok(Some(()));
+            }
+            if last_enter.is_none_or(|at| at.elapsed() > Duration::from_secs(2))
+                && h.run(["term", &name]).1.contains("Do you want to proceed?")
+            {
+                let (code, stdout, stderr) = h.run(["term", "inject", &name, "", "--enter"]);
+                assert_eq!(
+                    code, 0,
+                    "approval keystroke failed: stdout={stdout} stderr={stderr}"
+                );
+                last_enter = Some(std::time::Instant::now());
+            }
+            Ok(None)
         },
     );
     let approval_transcript = h.eventually(
