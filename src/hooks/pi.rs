@@ -206,10 +206,13 @@ mod tests {
         cleanup(path);
     }
 
-    /// reload/new keep the process alive and skip pi-stop, so the next pi-start
-    /// must rebind the same identity through the process binding.
+    /// reload, new and resume keep the process alive and skip pi-stop. The same
+    /// session keeps its name, a new one gets a new name, and going back
+    /// restores the first.
     #[test]
-    fn start_handler_keeps_identity_across_same_process_session_restart() {
+    #[serial_test::serial]
+    fn start_handler_names_each_session_in_a_process() {
+        crate::config::Config::init();
         let (db, path) = setup_test_db();
         let temp = tempfile::TempDir::new().unwrap();
         save_test_instance(&db, "soba", ST_LISTENING);
@@ -229,15 +232,16 @@ mod tests {
                 .map(str::to_string)
         };
 
-        // initial bind, /reload (same session), /new (fresh session)
-        for sid in ["sid-1", "sid-1", "sid-2"] {
-            assert_eq!(start(sid).as_deref(), Some("soba"));
-            let inst = db.get_instance_full("soba").unwrap().unwrap();
+        assert_eq!(start("sid-1").as_deref(), Some("soba")); // launch
+        assert_eq!(start("sid-1").as_deref(), Some("soba")); // /reload
+        let new = start("sid-2").unwrap(); // /new
+        assert_ne!(new, "soba");
+        assert_eq!(start("sid-2").as_deref(), Some(new.as_str()));
+        assert_eq!(start("sid-1").as_deref(), Some("soba")); // /resume
+        assert_eq!(start("sid-2").as_deref(), Some(new.as_str()));
+        for (sid, name) in [("sid-1", "soba"), ("sid-2", new.as_str())] {
+            let inst = db.get_instance_full(name).unwrap().unwrap();
             assert_eq!(inst.session_id.as_deref(), Some(sid));
-            assert_eq!(
-                db.get_session_binding(sid).unwrap().as_deref(),
-                Some("soba")
-            );
         }
 
         cleanup(path);

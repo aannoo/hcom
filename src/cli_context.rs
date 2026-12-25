@@ -111,6 +111,18 @@ fn drift_warning(
         return None;
     }
     let name = &resolved.name;
+    let switched_away = resolved
+        .instance_data
+        .as_ref()
+        .and_then(|d| d.get("status_context"))
+        .and_then(|v| v.as_str())
+        == Some("exit:session_switch");
+    if switched_away {
+        return Some(format!(
+            "[hcom] warning: '{name}' is an earlier conversation. \
+             This conversation is '{bound}': use --name {bound}."
+        ));
+    }
     Some(format!(
         "[hcom] warning: --name '{name}' but this shell is bound to '{bound}'. \
          If you are '{name}', run 'hcom start --as {name}'."
@@ -660,6 +672,24 @@ mod tests {
         };
         let err = check_identity_gate("listen", &ctx, false, true).unwrap_err();
         assert!(err.contains("start --as"));
+    }
+
+    #[test]
+    fn name_of_an_earlier_conversation_points_to_the_current_one() {
+        let (db, _dir) = make_test_db();
+        insert_instance(&db, "kiri", "codex");
+        insert_process_binding(&db, "proc-1", "kiri");
+        let warning = |status_context: &str| {
+            let resolved = SenderIdentity {
+                kind: SenderKind::Instance,
+                name: "luna".into(),
+                instance_data: Some(serde_json::json!({"status_context": status_context})),
+                session_id: None,
+            };
+            drift_warning(&db, &resolved, Some("proc-1")).unwrap()
+        };
+        assert!(warning("exit:session_switch").contains("use --name kiri"));
+        assert!(warning("").contains("hcom start --as luna"));
     }
 
     // ── set_hookless_command_status tests ──

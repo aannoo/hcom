@@ -425,6 +425,7 @@ fn handle_sessionstart(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) ->
     let Some(session_id) = payload.session_id.as_deref().filter(|sid| !sid.is_empty()) else {
         return json!({});
     };
+    let in_turn = resolve_instance(db, ctx, payload).is_some_and(|old| old.status == ST_ACTIVE);
     let instance_name = ctx
         .process_id
         .as_deref()
@@ -441,15 +442,15 @@ fn handle_sessionstart(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) ->
     update_position(db, ctx, payload, &instance_name);
     // Copilot creates the session lazily: SessionStart arrives right after the
     // first UserPromptSubmit, inside that turn. Marking it listening there would
-    // invite idle delivery into a busy agent.
+    // invite idle delivery into a busy agent. After `/clear` that prompt marked
+    // the previous identity active, so a new one takes it over.
     if instance.status != ST_ACTIVE {
-        lifecycle::set_status(
-            db,
-            &instance_name,
-            ST_LISTENING,
-            "start",
-            Default::default(),
-        );
+        let (status, context) = if in_turn {
+            (ST_ACTIVE, "prompt")
+        } else {
+            (ST_LISTENING, "start")
+        };
+        lifecycle::set_status(db, &instance_name, status, context, Default::default());
     }
     crate::runtime_env::set_terminal_title(&instance_name);
     crate::relay::worker::try_spawn_worker();
@@ -467,7 +468,15 @@ fn handle_sessionstart(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) ->
 /// hook comes from a subagent's session, which must not rebind it.
 fn resolved_instance(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) -> Option<InstanceRow> {
     let instance = resolve_instance(db, ctx, payload)?;
-    if !from_subagent_session(payload, &instance) {
+    // The first prompt after `/clear` arrives before its SessionStart, while the
+    // process still has the previous conversation's name and transcript.
+    let unbound = instance_binding::session_left_behind(
+        db,
+        payload.session_id.as_deref().unwrap_or(""),
+        ctx.process_id.as_deref(),
+    )
+    .is_ok_and(|left| left.is_some());
+    if !unbound && !from_subagent_session(payload, &instance) {
         update_position(db, ctx, payload, &instance.name);
     }
     Some(instance)
@@ -1221,6 +1230,34 @@ mod tests {
             inst.name_announced, 0,
             "new session needs the bootstrap again"
         );
+    }
+
+    #[test]
+    #[serial]
+    fn clear_starts_a_new_identity_and_leaves_the_old_transcript() {
+        let (_env_dir, _workspace, _guard) = copilot_test_env();
+        let (_dir, db, ctx) = stop_test_db();
+        db.conn()
+            .execute(
+                "UPDATE instances SET tcp_mode = 1, transcript_path = '/old.jsonl'",
+                [],
+            )
+            .unwrap();
+        let hook = |name: &str, raw: Value| HookPayload::from_copilot_native(name, raw);
+        let end = json!({"sessionId": "sid-fg", "reason": "user_exit"});
+        handle_sessionend(&db, &ctx, &hook("SessionEnd", end));
+        let new = json!({"sessionId": "sid-2", "transcriptPath": "/new.jsonl", "prompt": "hi"});
+        handle_userpromptsubmit(&db, &ctx, &hook("UserPromptSubmit", new.clone()));
+        handle_sessionstart(&db, &ctx, &hook("SessionStart", new));
+
+        let name = db.get_process_binding("proc-1").unwrap().unwrap();
+        assert_ne!(name, "memo");
+        let row = db.get_instance_full(&name).unwrap().unwrap();
+        assert_eq!(row.session_id.as_deref(), Some("sid-2"));
+        assert_eq!(row.status, ST_ACTIVE, "the first turn is running");
+        let old = db.get_instance_full("memo").unwrap().unwrap();
+        assert_eq!(old.session_id.as_deref(), Some("sid-fg"));
+        assert_eq!(old.transcript_path, "/old.jsonl");
     }
 
     #[test]

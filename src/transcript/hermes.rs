@@ -22,6 +22,31 @@ fn open(path: &Path) -> Result<rusqlite::Connection, String> {
         .map_err(|e| format!("Cannot open Hermes state.db: {e}"))
 }
 
+/// Whether `session_id` is `earlier` compacted, once or more: each session on
+/// the way back was ended by compression.
+pub(crate) fn compacted_from(path: &Path, session_id: &str, earlier: &str) -> bool {
+    let found = open(path).and_then(|conn| {
+        conn.query_row(
+            "WITH RECURSIVE back(id) AS (
+                 SELECT ?1
+                 UNION
+                 SELECT parent.id FROM back
+                 JOIN sessions child ON child.id = back.id
+                 JOIN sessions parent ON parent.id = child.parent_session_id
+                 WHERE parent.end_reason = 'compression'
+             )
+             SELECT ?1 <> ?2 AND EXISTS (SELECT 1 FROM back WHERE id = ?2)",
+            [session_id, earlier],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("Unexpected Hermes state.db schema: {e}"))
+    });
+    found.unwrap_or_else(|e| {
+        crate::log::log_warn("hooks", "hermes.compacted_from", &e);
+        false
+    })
+}
+
 /// User hook context is persisted in the exact API-content sidecar on newer
 /// Hermes versions, while content retains the human's clean prompt.
 fn content_column(conn: &rusqlite::Connection) -> String {
@@ -506,5 +531,26 @@ mod tests {
                 .cost_usd,
             Some(0.2)
         );
+    }
+
+    #[test]
+    fn compaction_is_told_apart_from_other_new_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, end_reason TEXT);
+             INSERT INTO sessions VALUES
+                 ('a', NULL, 'compression'), ('b', 'a', 'compression'), ('c', 'b', 'branched'),
+                 ('fork', 'c', NULL), ('new', NULL, NULL);",
+        )
+        .unwrap();
+        assert!(compacted_from(&path, "b", "a"));
+        assert!(compacted_from(&path, "c", "a"));
+        assert!(!compacted_from(&path, "a", "a"));
+        assert!(!compacted_from(&path, "a", "b"));
+        assert!(!compacted_from(&path, "fork", "c"));
+        assert!(!compacted_from(&path, "new", "c"));
+        assert!(!compacted_from(&dir.path().join("none.db"), "b", "a"));
     }
 }

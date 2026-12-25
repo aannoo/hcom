@@ -709,6 +709,22 @@ pub fn inject_bootstrap_once(
     Some(bootstrap_text)
 }
 
+/// The bootstrap for a conversation whose launch instructions carry another
+/// agent's name (Codex and Grok take theirs as launch arguments).
+pub(crate) fn renamed_bootstrap(
+    db: &HcomDb,
+    ctx: &HcomContext,
+    instance_name: &str,
+    launched_name: &str,
+    tool: &str,
+) -> String {
+    format!(
+        "This conversation's hcom name is '{instance_name}', not '{launched_name}'. \
+         Use --name {instance_name}. This replaces your earlier hcom instructions.\n\n{}",
+        bootstrap::get_bootstrap(db, ctx, instance_name, tool)
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TranscriptOwnerResolution {
     Owner(String),

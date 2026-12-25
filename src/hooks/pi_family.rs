@@ -2,6 +2,7 @@
 //! call `hcom <tool>-{start,status,read,beforetool,stop}` with the same argv
 //! shape; only the tool name and OMP's soft-stop recovery differ.
 
+use std::path::Path;
 use std::time::Instant;
 
 use crate::bootstrap;
@@ -84,6 +85,30 @@ impl PiFamily {
         instance_binding::recover_process_binding_for_instance(db, name, session_id, process_id)
     }
 
+    /// Hermes can compact into a new session id (`compression.in_place: false`)
+    /// and records that in its database. The other tools keep the id.
+    fn session_change(
+        &self,
+        db: &HcomDb,
+        process_id: &str,
+        session_id: &str,
+        transcript_path: Option<&str>,
+    ) -> instance_binding::SessionChange {
+        let held = db
+            .get_process_binding_full(process_id)
+            .ok()
+            .flatten()
+            .and_then(|(held, _)| held);
+        if self.tool == Tool::Hermes
+            && let Some(held) = held
+            && let Some(path) = transcript_path
+            && crate::transcript::hermes::compacted_from(Path::new(path), session_id, &held)
+        {
+            return instance_binding::SessionChange::SameConversation;
+        }
+        instance_binding::SessionChange::NewConversation
+    }
+
     pub(crate) fn handle_start(
         &self,
         ctx: &HcomContext,
@@ -111,8 +136,9 @@ impl PiFamily {
             return reply;
         }
 
+        let change = self.session_change(db, &process_id, &session_id, transcript_path.as_deref());
         let Some(instance_name) =
-            instance_binding::bind_session_to_process(db, &session_id, Some(&process_id))
+            instance_binding::bind_session_change(db, &session_id, Some(&process_id), change)
                 .or_else(|| self.recover_binding(ctx, &session_id, &process_id, db))
         else {
             return (

@@ -108,6 +108,7 @@ pub(crate) fn handle_sessionstart(
         session_id,
         ctx.process_id.as_deref(),
         "kimi",
+        instance_binding::SessionChange::NewConversation,
         true,
     );
 

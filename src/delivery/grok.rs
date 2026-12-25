@@ -950,6 +950,7 @@ fn apply_bind(
     // Resolves resume placeholders and identity switches; may rename.
     let name = crate::instance_binding::bind_session_to_process(db, session, Some(process_id))
         .unwrap_or_else(|| current_name.to_string());
+    let first = first || name != current_name;
     let _ = db.rebind_instance_session(&name, session);
     let mut updates = serde_json::Map::new();
     if !cwd.is_empty() {
@@ -975,6 +976,16 @@ fn apply_bind(
         &format!("instance={name} session={session}"),
     );
     name
+}
+
+/// Grok takes its bootstrap at launch, as rules every session keeps, and runs
+/// no hcom hooks. A session with another name learns it with its first batch.
+fn introduction(db: &HcomDb, name: &str) -> Option<String> {
+    let instance = db.get_instance_full(name).ok().flatten()?;
+    let ctx = crate::shared::context::HcomContext::from_os();
+    let launched = ctx.raw_env.get("HCOM_INSTANCE_NAME")?;
+    (instance.name_announced == 0 && !launched.is_empty() && launched != name)
+        .then(|| common::renamed_bootstrap(db, &ctx, name, launched, "grok"))
 }
 
 /// Report a pending launch as blocked. `drive_launch_outcome` clears it to
@@ -1427,16 +1438,26 @@ pub(super) fn run(
             && !matches!(current_status.as_str(), "stopped" | "inactive")
             && let Some(prepared) = common::prepare_pending_messages(db, current_name)
         {
+            let introduction = introduction(db, current_name);
+            let text = match &introduction {
+                Some(introduction) => format!("{introduction}\n\n{}", prepared.formatted),
+                None => prepared.formatted,
+            };
             let prompt_id = format!("{HCOM_PROMPT_ID_PREFIX}{}", uuid::Uuid::new_v4());
             match conn.send(
                 "session/prompt",
                 json!({
                     "sessionId": session,
-                    "prompt": [{"type": "text", "text": &prepared.formatted}],
+                    "prompt": [{"type": "text", "text": &text}],
                     "_meta": {"promptId": prompt_id, "sendNow": false, "clientIdentifier": "hcom"}
                 }),
             ) {
                 Ok(request_id) => {
+                    if introduction.is_some() {
+                        let updates =
+                            serde_json::Map::from_iter([("name_announced".into(), json!(true))]);
+                        crate::instances::update_instance_position(db, current_name, &updates);
+                    }
                     log_info(
                         "native",
                         "grok.acp.enqueued",
@@ -1459,7 +1480,7 @@ pub(super) fn run(
                         ),
                         session,
                         prompt_id,
-                        text: prepared.formatted,
+                        text,
                         ack: prepared.ack,
                         removed_at: None,
                         detached_at: None,

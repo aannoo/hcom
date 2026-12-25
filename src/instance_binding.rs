@@ -502,6 +502,87 @@ fn recreate_instance_from_placeholder(
     }
 }
 
+/// Whether a session id the process has not reported before is a different
+/// conversation. Only the tool can tell, so callers with a signal pass it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionChange {
+    /// `/new`, `/clear`, a fork: the conversation gets its own name.
+    NewConversation,
+    /// The tool gave the running conversation a new id (compaction).
+    SameConversation,
+}
+
+/// The session `process_id` last ran, when it is not `session_id` and its
+/// identity is a started agent. A launch, `hcom r` and a Claude `/resume`
+/// hand-off all start with no session on the process, so their first bind
+/// keeps the name they were given.
+pub(crate) fn session_left_behind(
+    db: &HcomDb,
+    session_id: &str,
+    process_id: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    let Some(pid) = process_id else {
+        return Ok(None);
+    };
+    Ok(db
+        .get_process_binding_full(pid)?
+        .and_then(|(held, _)| held)
+        .filter(|held| !held.is_empty() && held != session_id))
+}
+
+fn latest_stop_event(db: &HcomDb, name: &str) -> anyhow::Result<Option<i64>> {
+    Ok(db.conn().query_row(
+        "SELECT MAX(id) FROM events
+         WHERE type = 'life' AND instance = ?1
+           AND json_extract(data, '$.action') = 'stopped'",
+        [name],
+        |row| row.get(0),
+    )?)
+}
+
+/// Give a new conversation in a running process its own identity, with the
+/// settings of the one it replaces, and stop that one.
+fn start_new_conversation(
+    db: &HcomDb,
+    old: &InstanceRow,
+    old_session_id: &str,
+    session_id: &str,
+    process_id: &str,
+) -> anyhow::Result<String> {
+    let boundary = db.get_last_event_id();
+    let name = crate::instance_names::allocate_unreserved_name(db)?;
+
+    // A hook of the new conversation can reach the old row before this bind.
+    // Going back to the old conversation finds its name by this session id.
+    let updates =
+        serde_json::Map::from_iter([("session_id".into(), serde_json::json!(old_session_id))]);
+    db.update_instance_fields(&old.name, &updates)?;
+
+    recreate_instance_from_placeholder(db, &name, session_id, Some(old));
+    let updates = serde_json::Map::from_iter([
+        ("last_event_id".into(), serde_json::json!(boundary)),
+        ("transcript_path".into(), serde_json::json!("")),
+    ]);
+    db.update_instance_fields(&name, &updates)?;
+
+    migrate_placeholder_notify(db, &old.name, &name);
+    let old = db.get_instance_full(&old.name)?;
+    let Some(old) = old else {
+        anyhow::bail!("old identity is gone");
+    };
+    if !retire_switched_identity(db, &old.name, &name, Some(&old)) {
+        anyhow::bail!("runtime state was not migrated");
+    }
+    db.rebind_session(session_id, &name)?;
+    db.set_process_binding(process_id, session_id, &name)?;
+    crate::log::log_info(
+        "binding",
+        "bind_session_to_process.new_conversation",
+        &format!("old={} new={name} session_id={session_id}", old.name),
+    );
+    Ok(name)
+}
+
 /// Bind session_id to canonical instance for process_id.
 /// Handles 4 paths: canonical exists (with placeholder merge/switch), placeholder bind,
 /// and two no-op paths.
@@ -510,7 +591,28 @@ pub fn bind_session_to_process(
     session_id: &str,
     process_id: Option<&str>,
 ) -> Option<String> {
-    bind_session_to_process_checked(db, session_id, process_id).unwrap_or(None)
+    bind_session_change(db, session_id, process_id, SessionChange::NewConversation)
+}
+
+/// [`bind_session_to_process`] for a tool that says what a new id means.
+pub fn bind_session_change(
+    db: &HcomDb,
+    session_id: &str,
+    process_id: Option<&str>,
+    change: SessionChange,
+) -> Option<String> {
+    // Taken before the write scope, in the order a launch takes them.
+    let bound = name_lock_for_bind(db, session_id, process_id, change, false).and_then(|lock| {
+        bind_session_to_process_checked(db, session_id, process_id, change, &lock)
+    });
+    bound.unwrap_or_else(|e| {
+        crate::log::log_error(
+            "binding",
+            "bind_session_to_process.failed",
+            &format!("session_id={session_id} process_id={process_id:?} err={e}"),
+        );
+        None
+    })
 }
 
 /// Like [`bind_session_to_process`], but distinguishes "nothing to bind"
@@ -521,8 +623,12 @@ fn bind_session_to_process_checked(
     db: &HcomDb,
     session_id: &str,
     process_id: Option<&str>,
+    change: SessionChange,
+    name_lock: &Option<std::fs::File>,
 ) -> anyhow::Result<Option<String>> {
-    let result = db.with_write_scope(|| bind_session_to_process_inner(db, session_id, process_id));
+    let result = db.with_write_scope(|| {
+        bind_session_to_process_inner(db, session_id, process_id, change, name_lock)
+    });
     if let Err(ref e) = result {
         crate::log::log_error(
             "binding",
@@ -537,6 +643,8 @@ fn bind_session_to_process_inner(
     db: &HcomDb,
     session_id: &str,
     process_id: Option<&str>,
+    change: SessionChange,
+    name_lock: &Option<std::fs::File>,
 ) -> anyhow::Result<Option<String>> {
     if session_id.is_empty() {
         crate::log::log_info("binding", "bind_session_to_process.no_session_id", "");
@@ -672,19 +780,34 @@ fn bind_session_to_process_inner(
 
     // Path 2: session_bindings CASCADE'd on delete — recover canonical name from life.stopped
     if canonical.is_none()
-        && let Ok(Some(stopped_name)) = db.find_stopped_instance_by_session_id(session_id)
+        && let Ok(Some((stopped_name, stopped_event))) =
+            db.find_stopped_event_by_session_id(session_id)
     {
         crate::log::log_info(
             "binding",
             "bind_session_to_process.restore_stopped",
             &format!("stopped_name={stopped_name}, session_id={session_id}"),
         );
+        let row_is_gone = db.get_instance_full(&stopped_name)?.is_none();
         recreate_instance_from_placeholder(
             db,
             &stopped_name,
             session_id,
             placeholder_data.as_ref(),
         );
+        if row_is_gone {
+            // A new row starts at the event this process was launched at, which
+            // would deliver messages this conversation has already read.
+            db.conn().execute(
+                "UPDATE instances SET last_event_id = COALESCE(
+                    (SELECT json_extract(data, '$.snapshot.last_event_id') FROM events
+                      WHERE id = ?1
+                        AND json_extract(data, '$.snapshot.last_event_id') BETWEEN 0 AND ?1),
+                    last_event_id)
+                 WHERE name = ?2",
+                rusqlite::params![stopped_event, stopped_name],
+            )?;
+        }
         // Without a live placeholder there is nothing to restore into (e.g. the
         // instance was stopped while its process kept running). Binding anyway
         // would point the process at a missing row and report a bogus identity.
@@ -725,11 +848,34 @@ fn bind_session_to_process_inner(
         if let Some(pid) = process_id {
             db.set_process_binding(pid, session_id, &stopped_name)?;
         }
+        // `hcom r` has already done this for the row it starts. The latest stop
+        // of a reused name can belong to another conversation.
+        if placeholder_name.as_ref() != Some(&stopped_name)
+            && latest_stop_event(db, &stopped_name)? == Some(stopped_event)
+            && let Err(e) =
+                crate::db::subscriptions::restore_stopped_subscriptions(db, &stopped_name)
+        {
+            crate::log::log_warn(
+                "binding",
+                "restore_stopped.subscriptions_failed",
+                &format!("stopped_name={stopped_name} err={e}"),
+            );
+        }
 
         return Ok(Some(stopped_name));
     }
 
-    // Path 3: No canonical, but placeholder exists — bind session to placeholder
+    // Path 3a: the process was running another conversation.
+    if change == SessionChange::NewConversation
+        && let Some(ref old) = placeholder_data
+        && let Some(pid) = process_id
+        && let Some(old_session_id) = session_left_behind(db, session_id, process_id)?
+    {
+        anyhow::ensure!(name_lock.is_some(), "process binding changed during bind");
+        return start_new_conversation(db, old, &old_session_id, session_id, pid).map(Some);
+    }
+
+    // Path 3b: first bind, or the same conversation under a new id.
     if let Some(ref ph_name) = placeholder_name {
         crate::log::log_info(
             "binding",
@@ -755,6 +901,31 @@ fn bind_session_to_process_inner(
     Ok(None)
 }
 
+/// The name lock, when this bind may have to create a name: for a new
+/// conversation, or for a process with no identity whose caller wants one.
+fn name_lock_for_bind(
+    db: &HcomDb,
+    session_id: &str,
+    process_id: Option<&str>,
+    change: SessionChange,
+    create_if_unbound: bool,
+) -> anyhow::Result<Option<std::fs::File>> {
+    if change == SessionChange::NewConversation
+        && !session_id.is_empty()
+        && session_left_behind(db, session_id, process_id)?.is_some()
+    {
+        return crate::instance_names::acquire_name_generation_lock(db).map(Some);
+    }
+    let bound = match process_id {
+        Some(pid) => db.get_process_binding(pid)?.is_some(),
+        None => false,
+    };
+    if create_if_unbound && !bound {
+        return crate::instance_names::acquire_name_generation_lock(db).map(Some);
+    }
+    Ok(None)
+}
+
 /// Bind a session without allowing a hook from one tool to adopt another
 /// tool's process, live session, or stopped-session identity.
 ///
@@ -766,8 +937,22 @@ pub fn bind_session_to_process_for_tool(
     session_id: &str,
     process_id: Option<&str>,
     expected_tool: &str,
+    change: SessionChange,
     create_if_unbound: bool,
 ) -> ToolCheckedBind {
+    // Taken before the write transaction, in the order a launch takes them.
+    let name_lock = match name_lock_for_bind(db, session_id, process_id, change, create_if_unbound)
+    {
+        Ok(lock) => lock,
+        Err(error) => {
+            crate::log::log_error(
+                "binding",
+                "bind_for_tool.name_lock",
+                &format!("session_id={session_id} expected_tool={expected_tool} err={error}"),
+            );
+            return ToolCheckedBind::Rejected;
+        }
+    };
     let transaction = match rusqlite::Transaction::new_unchecked(
         db.conn(),
         rusqlite::TransactionBehavior::Immediate,
@@ -876,14 +1061,27 @@ pub fn bind_session_to_process_for_tool(
 
     // A failed migration must not fall through to orphan creation: reject so
     // the transaction drops and ownership stays where it was.
-    let bound = match bind_session_to_process_checked(db, session_id, process_id) {
-        Ok(Some(name)) => Some(name),
-        Ok(None) if create_if_unbound => {
-            create_orphaned_pty_identity(db, session_id, process_id, expected_tool)
-        }
-        Ok(None) => None,
-        Err(_) => return ToolCheckedBind::Rejected,
-    };
+    let bound =
+        match bind_session_to_process_checked(db, session_id, process_id, change, &name_lock) {
+            Ok(Some(name)) => Some(name),
+            Ok(None) if create_if_unbound && name_lock.is_some() => {
+                match crate::instance_names::allocate_unreserved_name(db) {
+                    Ok(name) => initialize_orphaned_identity(
+                        db,
+                        name,
+                        session_id,
+                        process_id,
+                        expected_tool,
+                    ),
+                    Err(error) => {
+                        crate::log::log_error("binding", "bind_for_tool.name", &error.to_string());
+                        return ToolCheckedBind::Rejected;
+                    }
+                }
+            }
+            Ok(None) => None,
+            Err(_) => return ToolCheckedBind::Rejected,
+        };
     if let Some(ref name) = bound {
         let tool = db
             .get_instance_full(name)
@@ -1185,7 +1383,18 @@ pub fn create_orphaned_pty_identity(
             return None;
         }
     };
+    initialize_orphaned_identity(db, name, session_id, process_id, tool)
+}
 
+fn initialize_orphaned_identity(
+    db: &HcomDb,
+    name: String,
+    session_id: &str,
+    process_id: Option<&str>,
+    tool: &str,
+) -> Option<String> {
+    // Unread starts here, not at the launch event the environment still names.
+    let boundary = db.get_last_event_id();
     // Same process as before /clear, so it keeps the tag it was launched with.
     let launch_tag = std::env::var("HCOM_TAG").ok().filter(|tag| !tag.is_empty());
 
@@ -1209,6 +1418,9 @@ pub fn create_orphaned_pty_identity(
     if !success {
         return None;
     }
+    let updates =
+        serde_json::Map::from_iter([("last_event_id".into(), serde_json::json!(boundary))]);
+    crate::instances::update_instance_position(db, &name, &updates);
 
     if let Err(e) = db.rebind_session(session_id, &name) {
         eprintln!("[hcom] warn: rebind_session failed for {name}: {e}");
@@ -2052,7 +2264,14 @@ mod tests {
         db.set_process_binding("pid-kimi", "", "mozi").unwrap();
         db.conn().execute_batch("CREATE TRIGGER fail_rebind BEFORE INSERT ON session_bindings BEGIN SELECT RAISE(ABORT, 'test rebind failure'); END;").unwrap();
         assert_eq!(
-            bind_session_to_process_for_tool(&db, "ses-kimi", Some("pid-kimi"), "kimi", true),
+            bind_session_to_process_for_tool(
+                &db,
+                "ses-kimi",
+                Some("pid-kimi"),
+                "kimi",
+                SessionChange::NewConversation,
+                true
+            ),
             ToolCheckedBind::Rejected
         );
         assert!(
@@ -2063,6 +2282,141 @@ mod tests {
                 .is_none()
         );
         assert!(db.conn().is_autocommit());
+        cleanup(path);
+    }
+
+    /// An unbound process gets a new name without waiting for the name lock
+    /// inside the write transaction, and starts with nothing unread.
+    #[test]
+    #[serial]
+    fn test_tool_checked_bind_names_an_unbound_process() {
+        crate::config::Config::init();
+        let (db, path) = setup_test_db();
+        let _launch_event = EnvVarGuard::set("HCOM_LAUNCH_EVENT_ID", "0");
+        db.log_event("message", "luna", &serde_json::json!({"text": "old"}))
+            .unwrap();
+        let before = db.get_last_event_id();
+
+        let ToolCheckedBind::Bound(name) = bind_session_to_process_for_tool(
+            &db,
+            "ses-kimi",
+            Some("pid-kimi"),
+            "kimi",
+            SessionChange::NewConversation,
+            true,
+        ) else {
+            panic!("expected a new identity");
+        };
+        let row = db.get_instance_full(&name).unwrap().unwrap();
+        assert_eq!(row.tool, "kimi");
+        assert_eq!(row.session_id.as_deref(), Some("ses-kimi"));
+        assert_eq!(row.last_event_id, before);
+        assert_eq!(db.get_process_binding("pid-kimi").unwrap(), Some(name));
+        cleanup(path);
+    }
+
+    fn listening_agent(db: &HcomDb, name: &str, session_id: &str, pid: &str) {
+        let data = serde_json::json!({
+            "tool": "codex", "created_at": 1.0, "status": "listening", "tag": "api",
+            "directory": "/work", "session_id": session_id, "last_event_id": 0,
+            "launch_args": "[\"--model\",\"x\"]", "transcript_path": "/old.jsonl",
+        });
+        db.save_instance_named(name, data.as_object().unwrap())
+            .unwrap();
+        db.update_instance_pid(name, std::process::id()).unwrap();
+        db.rebind_session(session_id, name).unwrap();
+        db.set_process_binding(pid, session_id, name).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn test_new_session_in_a_running_process_gets_a_new_name() {
+        crate::config::Config::init();
+        let (db, path) = setup_test_db();
+        let _launch_event = EnvVarGuard::set("HCOM_LAUNCH_EVENT_ID", "0");
+        listening_agent(&db, "luna", "ses-1", "pid-1");
+        db.log_event("message", "nova", &serde_json::json!({"text": "old"}))
+            .unwrap();
+        let before = db.get_last_event_id();
+        db.advance_instance_cursor("luna", before).unwrap();
+        let watch = |name: &str| {
+            let key = format!("events_sub:sub-{name}");
+            let sub = serde_json::json!({
+                "id": format!("sub-{name}"), "caller": name, "sql": "type = 'none'",
+                "created": 1.0, "last_id": 0, "once": false,
+            });
+            (key, sub.to_string())
+        };
+        let (luna_watch, sub) = watch("luna");
+        db.kv_set(&luna_watch, Some(&sub)).unwrap();
+        // A prompt hook of the new session can write its id on the old row first.
+        let updates = serde_json::json!({"session_id": "ses-2"});
+        db.update_instance_fields("luna", updates.as_object().unwrap())
+            .unwrap();
+
+        let name = bind_session_to_process(&db, "ses-2", Some("pid-1")).unwrap();
+        assert_ne!(name, "luna");
+        let new = db.get_instance_full(&name).unwrap().unwrap();
+        assert_eq!(new.session_id.as_deref(), Some("ses-2"));
+        assert_eq!(new.tag.as_deref(), Some("api"));
+        assert_eq!(new.tool, "codex");
+        assert_eq!(new.directory, "/work");
+        assert_eq!(new.launch_args.as_deref(), Some("[\"--model\",\"x\"]"));
+        assert_eq!(new.transcript_path, "");
+        assert_eq!(new.name_announced, 0);
+        assert_eq!(new.last_event_id, before, "old messages are not unread");
+        assert_eq!(new.pid, Some(std::process::id() as i64));
+
+        let old = db.get_instance_full("luna").unwrap().unwrap();
+        assert_eq!(old.status, ST_INACTIVE);
+        assert_eq!(old.pid, None);
+        assert_eq!(db.get_session_binding("ses-1").unwrap(), None);
+        assert!(db.kv_get(&luna_watch).unwrap().is_none());
+        let (new_watch, sub) = watch(&name);
+        db.kv_set(&new_watch, Some(&sub)).unwrap();
+
+        // Back to the first conversation, whose stopped row has been cleaned up:
+        // it has read what it had read. Then forward again.
+        crate::hooks::common::stop_instance(&db, "luna", "system", "exit_cleanup");
+        assert!(db.get_instance_full("luna").unwrap().is_none());
+        let back = bind_session_to_process(&db, "ses-1", Some("pid-1"));
+        assert_eq!(back.as_deref(), Some("luna"));
+        let row = db.get_instance_full("luna").unwrap().unwrap();
+        assert_eq!(row.last_event_id, before);
+        assert!(db.kv_get(&luna_watch).unwrap().is_some(), "keeps its watch");
+        assert!(db.kv_get(&new_watch).unwrap().is_none());
+
+        let forward = bind_session_to_process(&db, "ses-2", Some("pid-1"));
+        assert_eq!(forward.as_deref(), Some(name.as_str()));
+        assert!(db.kv_get(&new_watch).unwrap().is_some());
+        assert!(db.kv_get(&luna_watch).unwrap().is_none(), "stopped again");
+        cleanup(path);
+    }
+
+    #[test]
+    #[serial]
+    fn test_same_conversation_under_a_new_id_keeps_its_name() {
+        crate::config::Config::init();
+        let (db, path) = setup_test_db();
+        listening_agent(&db, "luna", "ses-1", "pid-1");
+        let bound =
+            bind_session_change(&db, "ses-2", Some("pid-1"), SessionChange::SameConversation);
+        assert_eq!(bound.as_deref(), Some("luna"));
+        let row = db.get_instance_full("luna").unwrap().unwrap();
+        assert_eq!(row.session_id.as_deref(), Some("ses-2"));
+        cleanup(path);
+    }
+
+    /// `hcom r` fills in the session it asks for; the tool may report another.
+    #[test]
+    #[serial]
+    fn test_first_bind_keeps_the_launch_name() {
+        crate::config::Config::init();
+        let (db, path) = setup_test_db();
+        listening_agent(&db, "luna", "ses-1", "pid-1");
+        db.set_process_binding("pid-2", "", "luna").unwrap();
+        let bound = bind_session_to_process(&db, "ses-9", Some("pid-2"));
+        assert_eq!(bound.as_deref(), Some("luna"));
         cleanup(path);
     }
 
@@ -2107,8 +2461,14 @@ mod tests {
         )
         .unwrap();
 
-        let result =
-            bind_session_to_process_for_tool(&db, "ses-kimi", Some("pid-kimi"), "kimi", true);
+        let result = bind_session_to_process_for_tool(
+            &db,
+            "ses-kimi",
+            Some("pid-kimi"),
+            "kimi",
+            SessionChange::NewConversation,
+            true,
+        );
         assert_eq!(result, ToolCheckedBind::Bound("fano".to_string()));
 
         assert!(db.get_instance_full("mozi").unwrap().is_none());

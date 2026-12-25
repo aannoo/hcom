@@ -204,19 +204,24 @@ fn bind_session(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) -> Option
         );
         return None;
     }
+    // Compaction continues the conversation, whatever id it reports.
+    let change = match payload.raw.get("source").and_then(Value::as_str) {
+        Some("compact") => instance_binding::SessionChange::SameConversation,
+        _ => instance_binding::SessionChange::NewConversation,
+    };
     let instance_name = match instance_binding::bind_session_to_process_for_tool(
         db,
         session_id,
         Some(process_id),
         "qoder",
+        change,
         true,
     ) {
         instance_binding::ToolCheckedBind::Bound(name) => name,
         instance_binding::ToolCheckedBind::Rejected
         | instance_binding::ToolCheckedBind::Unbound => return None,
     };
-    // The session id changes in a live process (`/clear`, `/resume`, `new`);
-    // keep exactly one session bound to the instance.
+    // Keep exactly one session bound to the instance.
     let _ = db.rebind_instance_session(&instance_name, session_id);
     instance_binding::capture_and_store_launch_context(db, &instance_name);
     update_position(db, ctx, payload, &instance_name);
