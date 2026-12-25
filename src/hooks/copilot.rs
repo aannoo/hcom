@@ -68,6 +68,10 @@ const COPILOT_PLUGIN_MANIFEST: &[u8] =
 const COPILOT_PLUGIN_MANIFEST_WITH_EXTENSION: &[u8] = br#"{"name":"hcom","description":"hcom per-run hooks","hooks":"hooks.json","extensions":"extensions"}"#;
 const EXTENSION_SOURCE: &str = include_str!("../copilot_plugin/extension.mjs");
 const EXTENSION_PATH: &str = "extensions/hcom/extension.mjs";
+/// Copilot asks before it starts any plugin extension, once per repository.
+/// This approves hcom's own, for this launch only; other extensions still ask.
+/// One `=` token because `--allow-tool` takes any number of values.
+const EXTENSION_APPROVAL_ARG: &str = "--allow-tool=extension-permission-access(plugin:hcom:hcom)";
 
 /// Set on a launch whose idle delivery belongs to the extension; the PTY
 /// delivery loop reads it and never injects.
@@ -326,13 +330,14 @@ fn prepare_per_run(ctx: &LaunchCtx) -> Result<RuntimeInjection> {
     let plugin_dir =
         runtime::publish_dir("copilot", &files).context("Cannot publish Copilot runtime plugin")?;
     let mut args = ctx.args.clone();
-    runtime::insert_before_separator(
-        &mut args,
-        [
-            "--plugin-dir".to_string(),
-            plugin_dir.to_string_lossy().into_owned(),
-        ],
-    );
+    let mut flags = vec![
+        "--plugin-dir".to_string(),
+        plugin_dir.to_string_lossy().into_owned(),
+    ];
+    if with_extension {
+        flags.push(EXTENSION_APPROVAL_ARG.to_string());
+    }
+    runtime::insert_before_separator(&mut args, flags);
     Ok(RuntimeInjection { args, env })
 }
 
@@ -1267,7 +1272,7 @@ mod tests {
         let injection = prepare_per_run(&ctx).unwrap();
         let plugin_dir = PathBuf::from(&injection.args[3]);
         assert_eq!(&injection.args[..3], ["--model", "gpt-5", "--plugin-dir"]);
-        assert_eq!(&injection.args[4..], ["--", "hi"]);
+        assert_eq!(&injection.args[4..], [EXTENSION_APPROVAL_ARG, "--", "hi"]);
         assert!(plugin_dir.join("plugin.json").is_file());
         let root: Value =
             serde_json::from_slice(&std::fs::read(plugin_dir.join("hooks.json")).unwrap()).unwrap();
@@ -1321,10 +1326,12 @@ mod tests {
         assert!(manifest.get("extensions").is_none());
         assert!(!plugin_dir.join(EXTENSION_PATH).exists());
         assert!(injection.env.is_empty());
+        assert!(!injection.args.iter().any(|a| a == EXTENSION_APPROVAL_ARG));
         assert!(!copilot_home.join("settings.json").exists());
 
         let (injection, plugin_dir, manifest) = launch("native");
         assert_eq!(manifest["extensions"], "extensions");
+        assert!(injection.args.iter().any(|a| a == EXTENSION_APPROVAL_ARG));
         assert_eq!(
             injection.env,
             [(EXTENSION_DELIVERY_ENV.to_string(), "1".to_string())]
