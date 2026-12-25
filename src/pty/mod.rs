@@ -1543,11 +1543,11 @@ impl Proxy {
         // The tool ended on its own, so the user ended the agent. A signal
         // means the terminal is going away, which is what the record is for.
         if !EXIT_WAS_KILLED.load(Ordering::Acquire)
+            && !terminal_gone
             && let Some(clear) = resume.as_ref().and_then(|r| r.clear())
         {
-            let mut stdout = io::stdout();
-            let _ = io::Write::write_all(&mut stdout, clear.as_bytes());
-            let _ = io::Write::flush(&mut stdout);
+            terminal_output.push(clear.as_bytes());
+            flush_terminal_output(&output_writer, &mut terminal_output);
         }
 
         if !EXIT_WAS_KILLED.load(Ordering::Acquire) {

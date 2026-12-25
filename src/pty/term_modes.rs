@@ -58,8 +58,8 @@ const DYNAMIC_COLORS: &[(u16, u16)] = &[
     (12, 112), // cursor
 ];
 
-/// OSC bytes kept to recognize a color: `4;255;?` is the longest needed.
-const MAX_OSC_HEAD: usize = 16;
+/// OSC bytes kept to recognize colors; one sequence can set several.
+const MAX_OSC_HEAD: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -311,19 +311,24 @@ impl TerminalModes {
             }
             return;
         }
+        // `OSC 104 ; index` resets only that entry; others may still be set.
+        if code == 104 && fields.clone().any(|index| !index.is_empty()) {
+            return;
+        }
+        // `OSC 4` takes `index ; spec` pairs. `OSC 10` and up take specs for
+        // that color and the ones after it. An empty or `?` spec sets nothing.
+        let is_set = |spec: &[u8]| spec.first().is_some_and(|&c| c != b'?');
         for (i, &(set, reset)) in DYNAMIC_COLORS.iter().enumerate() {
             if code == reset {
                 self.colors &= !(1 << i);
-            } else if code == set {
-                // `OSC 4 ; index ; spec`, `OSC 1x ; spec`. A `?` spec queries.
-                let spec = if set == 4 {
-                    fields.nth(1)
-                } else {
-                    fields.next()
-                };
-                if spec.is_some_and(|s| s.first().is_some_and(|&c| c != b'?')) {
-                    self.colors |= 1 << i;
+            } else if match set {
+                4 => code == 4 && fields.clone().skip(1).step_by(2).any(is_set),
+                _ => {
+                    (10..=set).contains(&code)
+                        && fields.clone().nth((set - code).into()).is_some_and(is_set)
                 }
+            } {
+                self.colors |= 1 << i;
             }
         }
     }
@@ -593,6 +598,20 @@ mod tests {
         assert_eq!(show(&restore_after(&[b"\x1b[5 q"])), "ESC[0 q");
         assert_eq!(show(&restore_after(&[b"\x1b[5 q\x1b[0 q"])), "");
         assert_eq!(show(&restore_after(&[b"\x1b[1 q\x1b[ q"])), "");
+    }
+
+    #[test]
+    fn every_color_in_one_osc_counts() {
+        for (sequence, restored) in [
+            (&b"\x1b]10;red;blue\x07"[..], "ESC]110ESC\\ESC]111ESC\\"),
+            (b"\x1b]10;?;blue\x07", "ESC]111ESC\\"),
+            (b"\x1b]4;0;?;1;red\x07", "ESC]104ESC\\"),
+            // Entry 2 is still changed after entry 1 is reset.
+            (b"\x1b]4;1;red;2;blue\x07\x1b]104;1\x07", "ESC]104ESC\\"),
+            (b"\x1b]4;1;red;2;blue\x07\x1b]104\x07", ""),
+        ] {
+            assert_eq!(show(&restore_after(&[sequence])), restored);
+        }
     }
 
     #[test]
