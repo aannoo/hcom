@@ -15,6 +15,8 @@ let backoff = 0;
 // keeps that directory after a Bash command deletes it, and every spawn then
 // fails with ENOENT until the command ends. hcom needs no particular directory.
 const CWD = '/';
+// How long one poll process waits for a wake before it is replaced.
+const WAIT_SECS = 60;
 
 async function report($, session, event, detail) {
   try {
@@ -42,8 +44,9 @@ async function poll($) {
     // session.start does not fire after /clear or /resume.
     session = await $.session.id();
     const result = await $.process.run(
-      [...command, 'claude-mod-poll', '--session-id', session, ...(submitting ? ['--observe'] : [])],
-      { cwd: CWD, timeoutMs: 30000 },
+      [...command, 'claude-mod-poll', '--session-id', session, '--wait', String(WAIT_SECS),
+        ...(submitting ? ['--observe'] : [])],
+      { cwd: CWD, timeoutMs: (WAIT_SECS + 30) * 1000 },
     );
     if (result.exitCode !== 0) throw new Error(result.stderr || result.stdout || 'hcom poll failed');
     const state = JSON.parse(result.stdout);

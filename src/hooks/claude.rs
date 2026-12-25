@@ -837,7 +837,17 @@ fn handle_sessionstart(
     transcript_path: Option<&str>,
     raw: &Value,
 ) -> (i32, String) {
+    let poll_port = ctx
+        .process_id
+        .as_deref()
+        .and_then(|process| db.get_process_binding(process).ok().flatten())
+        .and_then(|name| db.get_notify_endpoint_port(&name, "plugin"));
     let result = bind_sessionstart(db, ctx, session_id, transcript_path, raw);
+    // The mod's poll may still be waiting for the previous session in this
+    // process; it only polls for the new one once it returns.
+    if let Some(port) = poll_port {
+        crate::notify::wake_ports(&[port], crate::notify::WAKE_TARGETED_MS);
+    }
     // Print mode has no PTY delivery loop to observe readiness. A successful
     // binding and bootstrap is its readiness signal, including resume/fork.
     if ctx.is_launched

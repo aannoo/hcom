@@ -1879,7 +1879,6 @@ pub fn run_delivery_loop(
         let mut awaiting_ready = false;
         // When the wake was typed, and when Enter was last pressed on it.
         let mut typed_wake: Option<(Instant, Instant)> = None;
-        let mut was_idle = true;
         let mut stall_since: Option<Instant> = None;
         let mut stall_warned = false;
 
@@ -2018,14 +2017,11 @@ pub fn run_delivery_loop(
                     }
                 }
             }
-            // Status changes wake this loop but not the mod's poll, which would
-            // otherwise sleep out its wait after Stop. Forward each idle edge.
-            if claude_mod {
-                let idle = db.is_idle(&current_name);
-                if idle && !was_idle && db.has_pending(&current_name) {
-                    crate::notify::wake(db, &current_name, &[crate::notify::WakeKind::Plugin]);
-                }
-                was_idle = idle;
+            if claude_mod
+                && let Err(error) =
+                    crate::hooks::claude_mod::wake_if_due(db, &process_id, &current_name)
+            {
+                log_warn("native", "claude.mod_wake_failed", &error.to_string());
             }
 
             // Heartbeat + port re-registration, throttled

@@ -11,9 +11,18 @@ use crate::hooks::runtime;
 use crate::shared::context::HcomContext;
 use crate::shared::time::now_epoch_f64;
 
-const WAIT: Duration = Duration::from_secs(10);
-// Allow the bounded wait, SQLite contention, and process startup to complete.
-const HEALTH_TIMEOUT: f64 = 40.0;
+/// Longest one poll process waits for a wake. Every event that needs the mod
+/// (mail, turning idle, a session switch, a stop) wakes it, so this only sets
+/// how often an idle session starts a new process.
+const MAX_WAIT: Duration = Duration::from_secs(60);
+/// Wait for a mod that passes no `--wait`: one loaded before an hcom upgrade
+/// still stops its polls after 30 s.
+const DEFAULT_WAIT: Duration = Duration::from_secs(10);
+/// How long an ownerless poll holds its process, so a session hcom does not own
+/// is not re-polled on every 250 ms tick.
+const UNOWNED_WAIT: Duration = Duration::from_secs(2);
+// Allow `MAX_WAIT`, SQLite contention, and process startup to complete.
+const HEALTH_TIMEOUT: f64 = 100.0;
 /// Time after SessionStart binds the session for the mod to load and first poll.
 const CONNECT_GRACE: Duration = Duration::from_secs(15);
 /// Launch env and `claude_delivery` config values; the launch freezes one.
@@ -269,24 +278,47 @@ fn poll(args: &[String]) -> Result<serde_json::Value> {
         return Ok(serde_json::json!({"wake": false}));
     }
 
-    // A wait of up to 8 s on each of the two write locks, plus the 10 s
-    // listen, stays inside the 30 s the JS side allows.
+    // The JS side allows 30 s beyond the wait it asks for, or 30 s in all when
+    // it asks for none: room for up to 8 s on each of the two write locks.
     db.set_busy_timeout(8000)?;
     let observe = args.iter().any(|arg| arg == "--observe");
-    poll_cycle(&mut db, session, process, observe, |notify| {
-        notify.wait(WAIT);
+    let wait = args
+        .windows(2)
+        .find(|pair| pair[0] == "--wait")
+        .and_then(|pair| pair[1].parse().ok())
+        .map_or(DEFAULT_WAIT, |secs| Duration::from_secs(secs).min(MAX_WAIT));
+    poll_cycle(&mut db, session, process, observe, |notify, owned| {
+        notify.wait(if owned { wait } else { UNOWNED_WAIT });
     })
+}
+
+/// Wake the mod's poll when it has a wake to claim. The delivery loop calls this
+/// every pass: status changes wake that loop but not the poll, which would
+/// otherwise sleep out its wait after Stop.
+pub fn wake_if_due(db: &HcomDb, process: &str, name: &str) -> Result<()> {
+    if !db.has_pending(name) {
+        return Ok(());
+    }
+    if let Some((Some(session), owner)) = db.get_process_binding_full(process)?
+        && owner == name
+        && let Some(current) = state(db, &session, process)?
+        && wake_due(db, name, &current)
+    {
+        crate::notify::wake(db, name, &[crate::notify::WakeKind::Plugin]);
+    }
+    Ok(())
 }
 
 /// One poll cycle with two write locks: lock 1 loads the state, refreshes the
 /// heartbeat and registers the plugin endpoint; lock 2 drops the endpoint and
-/// completes the cycle in `finish`. Never hold a lock across `wait`.
+/// completes the cycle in `finish`. Never hold a lock across `wait`, which is
+/// told whether hcom owns the session.
 fn poll_cycle(
     db: &mut HcomDb,
     session: &str,
     process: &str,
     observe: bool,
-    wait: impl FnOnce(&crate::notify::NotifyServer),
+    wait: impl FnOnce(&crate::notify::NotifyServer, bool),
 ) -> Result<serde_json::Value> {
     let notify = crate::notify::NotifyServer::new()?;
     let Some(current) = db.with_write_scope(|| {
@@ -298,10 +330,15 @@ fn poll_cycle(
         Ok(Some(current))
     })?
     else {
+        wait(&notify, false);
         return Ok(serde_json::json!({"wake": false}));
     };
-    if observe || !wake_due(db, &current.name, &current) {
-        wait(&notify);
+    // The first cycle, and the first one after a failed poll, finish at once so
+    // health does not take a whole wait to turn good.
+    let settled =
+        current.checked_at > 0.0 && (current.error.is_none() || current.submission_failed);
+    if observe || (settled && !wake_due(db, &current.name, &current)) {
+        wait(&notify, true);
     }
     db.reconnect_if_stale();
     let finished = db.with_write_scope(|| {
@@ -894,7 +931,7 @@ mod tests {
         ).unwrap();
         let n = commit_counter(&db);
         // Mail pending and the instance idle: a wake is due, so no wait.
-        let out = poll_cycle(&mut db, "session-1", "process-1", false, |_| {}).unwrap();
+        let out = poll_cycle(&mut db, "session-1", "process-1", false, |_, _| {}).unwrap();
         assert_eq!(commits(&n), 2);
         assert_eq!(out, serde_json::json!({"wake": true}));
         assert!(!db.has_notify_endpoint_kind("nova", "plugin"));
@@ -907,13 +944,68 @@ mod tests {
     }
 
     #[test]
+    fn poll_waits_only_when_there_is_nothing_to_report() {
+        let (_dir, mut db) = database();
+        let waits = std::cell::RefCell::new(Vec::new());
+        let cycle = |db: &mut HcomDb, session: &str| {
+            poll_cycle(db, session, "process-1", false, |_, owned| {
+                waits.borrow_mut().push(owned)
+            })
+            .unwrap();
+            waits.take()
+        };
+        // Not validated by a root hook yet, or another session: throttled.
+        assert_eq!(cycle(&mut db, "session-1"), [false]);
+        db.mark_claude_session_validated("session-1", "nova")
+            .unwrap();
+        assert_eq!(cycle(&mut db, "session-2"), [false]);
+
+        assert!(cycle(&mut db, "session-1").is_empty(), "first cycle");
+        assert_eq!(cycle(&mut db, "session-1"), [true]);
+
+        // A poll failure clears on the next cycle, without a wait.
+        record_report(&db, "session-1", "process-1", "poll-failed", "x").unwrap();
+        assert!(cycle(&mut db, "session-1").is_empty());
+        assert_eq!(cycle(&mut db, "session-1"), [true]);
+
+        // A submission failure stays until hook progress, so it must not spin.
+        record_report(&db, "session-1", "process-1", "submission-failed", "x").unwrap();
+        assert_eq!(cycle(&mut db, "session-1"), [true]);
+    }
+
+    #[test]
+    fn wake_if_due_reaches_a_waiting_poll_until_it_claims() {
+        let (_dir, db) = database();
+        db.mark_claude_session_validated("session-1", "nova")
+            .unwrap();
+        finish(&db, "session-1", "process-1", false).unwrap();
+        let notify = crate::notify::NotifyServer::new().unwrap();
+        db.upsert_notify_endpoint("nova", "plugin", notify.port())
+            .unwrap();
+        let woken = || {
+            wake_if_due(&db, "process-1", "nova").unwrap();
+            notify.wait(Duration::from_millis(50))
+        };
+        assert!(!woken(), "no mail");
+        db.set_status("nova", "active", "tool").unwrap();
+        db.conn().execute(
+            "INSERT INTO events (type,timestamp,instance,data) VALUES ('message','2026-01-01T00:00:00Z','luna','{\"from\":\"luna\",\"text\":\"hello\",\"scope\":\"broadcast\"}')", [],
+        ).unwrap();
+        assert!(!woken(), "busy");
+        db.set_status("nova", "listening", "").unwrap();
+        assert!(woken());
+        assert!(finish(&db, "session-1", "process-1", true).unwrap());
+        assert!(!woken(), "already claimed");
+    }
+
+    #[test]
     fn finish_failure_still_drops_plugin_endpoint() {
         let (dir, mut db) = database();
         db.mark_claude_session_validated("session-1", "nova")
             .unwrap();
         let state_key = key("session-1", "process-1");
         let path = dir.path().join("hcom.db");
-        let result = poll_cycle(&mut db, "session-1", "process-1", true, |_| {
+        let result = poll_cycle(&mut db, "session-1", "process-1", true, |_, _| {
             let other = HcomDb::open_raw(&path).unwrap();
             other
                 .conn()

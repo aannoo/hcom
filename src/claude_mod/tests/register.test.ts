@@ -206,7 +206,7 @@ test('an isolated failed poll, as after host sleep, stays silent', async () => {
   h.api.ui.log = (text: string) => { logs.push(text) }
   h.api.process.run = async (argv: string[]) => {
     if (argv.includes('--event')) { reports.push(argv); return { exitCode: 0, stdout: '{"wake":false}' } }
-    return ok ? { exitCode: 0, stdout: '{"wake":false}' } : { exitCode: 1, stdout: '', stderr: 'aborted: still running after 30000ms' }
+    return ok ? { exitCode: 0, stdout: '{"wake":false}' } : { exitCode: 1, stdout: '', stderr: 'aborted: still running after 90000ms' }
   }
   await h.handlers['session.start'](h.api, interactive, next)
   for (let round = 0; round < 3; round++) {
