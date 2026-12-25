@@ -19,6 +19,7 @@ UTC release dates from [PyPI](https://pypi.org/project/hcom/#history).
 - Gave each conversation its own hcom name in every tool: `/new`, `/clear` and forks start a new agent, and going back to a conversation brings its name back. OpenCode and Kilo don't do this yet for a new session in the same directory.
 - Made `hcom listen --json` print `{"timed_out": true}` on timeout, and corrected its exit code help.
 - Made `hcom r <name> --terminal <preset>` open a headless agent in that terminal.
+- Made `--terminal <preset>` open that terminal for a single launch too, instead of running in the current one.
 - Made `auto_trust_workspace` cover Grok.
 - Approved hcom's own Copilot extension at launch, so Copilot no longer asks about it once per repository.
 

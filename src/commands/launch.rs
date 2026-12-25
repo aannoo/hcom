@@ -482,12 +482,16 @@ pub(crate) struct HcomLaunchFlags {
     pub json: bool,
 }
 
-/// `--json` output is meant to be captured by a script, so the agent must not
-/// take over the caller's terminal: open it elsewhere, and reject an explicit
-/// request to run here.
+/// Where the flags ask the agent to run; `None` leaves it to the launcher.
+///
+/// Naming a terminal with `--terminal` opens it, even for a single launch that
+/// would otherwise run here. `--json` output is meant to be captured by a script,
+/// so the agent must not take over the caller's terminal: open it elsewhere, and
+/// reject an explicit request to run here.
 pub(crate) fn json_run_here(flags: &HcomLaunchFlags) -> Result<Option<bool>> {
     if !flags.json {
-        return Ok(flags.run_here);
+        let opens_window = flags.terminal.as_deref().is_some_and(|t| t != "here");
+        return Ok(flags.run_here.or(opens_window.then_some(false)));
     }
     if flags.run_here == Some(true) || flags.terminal.as_deref() == Some("here") {
         bail!("--json cannot be combined with --run-here or --terminal here");
@@ -1271,6 +1275,21 @@ mod tests {
         };
         assert_eq!(json_run_here(&plain).unwrap(), Some(true));
         assert_eq!(json_run_here(&HcomLaunchFlags::default()).unwrap(), None);
+    }
+
+    #[test]
+    fn test_explicit_terminal_opens_it_unless_run_here_is_given() {
+        let flags = |terminal: &str, run_here| HcomLaunchFlags {
+            terminal: Some(terminal.to_string()),
+            run_here,
+            ..Default::default()
+        };
+        assert_eq!(json_run_here(&flags("kitty", None)).unwrap(), Some(false));
+        assert_eq!(json_run_here(&flags("here", None)).unwrap(), None);
+        assert_eq!(
+            json_run_here(&flags("kitty", Some(true))).unwrap(),
+            Some(true)
+        );
     }
 
     #[test]
