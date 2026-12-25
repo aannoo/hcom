@@ -1575,7 +1575,7 @@ fn resolve_explicit_name_conflict(db: &HcomDb, name: &str) -> Result<()> {
     );
 }
 
-/// Inject ephemeral workspace trust flags into args for gemini and codex.
+/// Inject workspace trust flags into args for gemini, codex and grok.
 ///
 /// - gemini: adds `--skip-trust` (session-scoped, no persisted state)
 /// - codex: adds `-c` with a TOML inline-table value that sets trust for the
@@ -1584,6 +1584,8 @@ fn resolve_explicit_name_conflict(db: &HcomDb, name: &str) -> Result<()> {
 ///   dotted directory components. The path is TOML-escaped (`\` and `"`) —
 ///   every Windows path carries backslashes, and unescaped they made codex
 ///   reject the value as "invalid type: string, expected a map".
+///
+/// - grok: adds `--trust`, which saves the folder to `~/.grok/trusted_folders.toml`
 ///
 /// When `auto_trust` is false, returns immediately without modifying args.
 /// Idempotent: no-op if the relevant flag is already present.
@@ -1632,6 +1634,9 @@ pub(crate) fn inject_workspace_trust_args(
                 args.push("-c".to_string());
                 args.push(trust_override);
             }
+        }
+        Tool::Grok if !args.iter().any(|a| a == "--trust" || a == "--trust-folder") => {
+            crate::hooks::runtime::insert_before_separator(args, ["--trust".to_string()]);
         }
         _ => {}
     }
@@ -1949,7 +1954,7 @@ pub fn launch(db: &HcomDb, mut params: LaunchParams) -> Result<LaunchResult> {
     // agent launches another agent via hcom, auto-approve the prompt for the
     // launch dir to smooth the process. Cursor's lever is a marker file (its
     // `--trust` flag is print-only, inert in our PTY), so it's seeded here;
-    // gemini/codex use arg injection below.
+    // gemini/codex/grok use arg injection below.
     if hcom_config.auto_trust_workspace && normalized.tool() == Tool::Cursor {
         cursor_preprocessing::ensure_cursor_workspace_trusted(&canonical_dir)?;
     }
@@ -1966,7 +1971,7 @@ pub fn launch(db: &HcomDb, mut params: LaunchParams) -> Result<LaunchResult> {
 
     // Capture the persistable args BEFORE any hcom launch injection below.
     // Resume replays only user/config args; workspace-trust injection
-    // (gemini `--skip-trust`, codex `-c projects=…trust_level`) and the `--hcom-prompt`
+    // (gemini `--skip-trust`, codex `-c projects=…trust_level`, grok `--trust`) and the `--hcom-prompt`
     // translation are session/path-specific and must not be baked into
     // launch_args, or they would replay stale state on resume/fork.
     let stored_launch_args = params
@@ -4273,6 +4278,20 @@ mod tests {
             val.contains(r#""\\\\server\\share\\dir""#),
             "UNC path must keep its \\\\server form, escaped: {val}"
         );
+    }
+
+    #[test]
+    fn test_grok_gets_trust_flag_once_and_before_the_separator() {
+        let dir = std::path::Path::new("/some/workspace");
+        let tool = LaunchTool::from(crate::tool::Tool::Grok);
+        let mut args = vec!["--".to_string(), "--trust".to_string()];
+        inject_workspace_trust_args(&tool, dir, &mut args, false);
+        assert_eq!(args, ["--", "--trust"]);
+        let mut args = vec!["--model".to_string(), "x".to_string(), "--".to_string()];
+        for _ in 0..2 {
+            inject_workspace_trust_args(&tool, dir, &mut args, true);
+            assert_eq!(args, ["--model", "x", "--trust", "--"]);
+        }
     }
 
     #[test]
