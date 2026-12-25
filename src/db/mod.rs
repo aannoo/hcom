@@ -300,36 +300,11 @@ impl HcomDb {
     /// fsyncs the WAL (checkpoints and FULL commits on other connections still
     /// do, and make earlier frames durable). Only for connections that commit
     /// no message, cursor or ack. Call after `open()` so a schema migration
-    /// commits FULL. The setting survives `reconnect_if_stale`. Logs one INFO
-    /// line on success, so use it for long-lived connections only; a failure
-    /// is always logged as a warning.
-    pub fn relax_commit_sync(&mut self, role: &str) {
-        self.relax_commit_sync_inner(role, false);
-    }
-
-    /// Same as `relax_commit_sync` but writes no log line on success. For
-    /// short-lived, frequently spawned processes (claude-mod-poll), where one
-    /// line per spawn would flood the log. A failure is still logged.
-    pub fn relax_commit_sync_quiet(&mut self, role: &str) {
-        self.relax_commit_sync_inner(role, true);
-    }
-
-    fn relax_commit_sync_inner(&mut self, role: &str, quiet: bool) {
+    /// commits FULL. The setting survives `reconnect_if_stale`.
+    pub fn relax_commit_sync(&mut self) {
         self.settings.relaxed_sync = true;
-        if let Err(e) = self.conn.execute_batch(if self.settings.no_sync {
-            "PRAGMA synchronous=OFF;"
-        } else {
-            "PRAGMA synchronous=NORMAL;"
-        }) {
-            crate::log::log_warn(
-                "native",
-                "db.sync_relax_fail",
-                &format!("{role}: failed to relax synchronous: {e}"),
-            );
-            return;
-        }
-        if !quiet {
-            crate::log::log_info("native", "db.sync_relaxed", role);
+        if let Err(e) = self.settings.apply(&self.conn) {
+            crate::log::log_warn("native", "db.sync_relax_fail", &e.to_string());
         }
     }
 
@@ -1282,7 +1257,7 @@ pub(super) mod tests {
         let mut a = HcomDb::open_raw_with(&path, PROD).unwrap();
         let b = HcomDb::open_raw_with(&path, PROD).unwrap();
         assert_eq!(pragma_i64(&a, "synchronous"), 2);
-        a.relax_commit_sync("test");
+        a.relax_commit_sync();
         assert_eq!(pragma_i64(&a, "synchronous"), 1);
         assert_eq!(pragma_i64(&b, "synchronous"), 2, "relax is per connection");
     }

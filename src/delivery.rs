@@ -1564,7 +1564,7 @@ fn open_side() -> Option<HcomDb> {
     // open() runs any schema migration, which therefore commits FULL.
     match HcomDb::open() {
         Ok(mut db) => {
-            db.relax_commit_sync("pty-liveness");
+            db.relax_commit_sync();
             Some(db)
         }
         Err(e) => {
@@ -3009,7 +3009,7 @@ mod tests {
             },
         )
         .unwrap();
-        side.relax_commit_sync("test");
+        side.relax_commit_sync();
         side
     }
 

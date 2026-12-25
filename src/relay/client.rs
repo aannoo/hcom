@@ -1038,7 +1038,7 @@ const PUSH_FAILURE_LOG_INTERVAL_SECS: u64 = 60;
 /// A power loss can only roll the heartbeat back to an older value.
 fn open_heartbeat_db() -> Option<HcomDb> {
     let mut db = HcomDb::open().ok()?;
-    db.relax_commit_sync("relay-heartbeat");
+    db.relax_commit_sync();
     Some(db)
 }
 

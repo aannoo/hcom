@@ -240,7 +240,7 @@ fn poll(args: &[String]) -> Result<serde_json::Value> {
     let mut db = HcomDb::open()?;
     // Everything this process commits (ModState, plugin endpoint, gate status,
     // heartbeat) is rebuilt on the next cycle; no message, cursor or ack.
-    db.relax_commit_sync_quiet("claude-mod-poll");
+    db.relax_commit_sync();
     if let Some(event) = args
         .windows(2)
         .find(|pair| pair[0] == "--event")
