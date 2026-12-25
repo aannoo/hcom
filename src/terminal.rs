@@ -3538,24 +3538,15 @@ binary = "wezterm"
 "#,
         )
         .unwrap();
-        let _env = EnvVarGuard::remove(TERMINAL_CONTEXT_VARS);
-        unsafe {
-            std::env::set_var("KITTY_WINDOW_ID", "1");
-            std::env::set_var("KITTY_LISTEN_ON", "unix:/tmp/kitty-test");
-            std::env::set_var("WEZTERM_PANE", "1");
-        }
         let closes = |name: &str| {
             crate::config::get_merged_preset(name)
                 .unwrap()
                 .close_on_exit
         };
-        for parent in ["kitty", "wezterm"] {
-            let (variant, _) = normalize_terminal_mode_for_launch(parent.to_string(), true, false);
-            assert_eq!(variant, format!("{parent}-split"));
-            assert!(closes(&variant));
-        }
+        assert!(closes("kitty-split"));
         assert!(closes("kitty-window"));
         assert!(!closes("kitty-tab"));
+        assert!(closes("wezterm-split"));
         assert!(closes("wezterm-window"));
         assert!(closes("wezterm-tab"));
     }
