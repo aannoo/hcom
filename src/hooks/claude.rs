@@ -2203,7 +2203,7 @@ fn handle_sessionend(
                     None,
                     None,
                     Some("claude"),
-                    false,
+                    old.background != 0,
                     old.tag.as_deref(),
                     old.wait_timeout,
                     old.subagent_timeout,
@@ -2212,8 +2212,9 @@ fn handle_sessionend(
                 ));
                 anyhow::ensure!(
                     tx.execute(
-                        "UPDATE instances SET last_event_id=?1, launch_args=?2 WHERE name=?3",
-                        rusqlite::params![boundary, old.launch_args, name]
+                        "UPDATE instances SET last_event_id=?1, launch_args=?2,
+                            background_log_file=?3 WHERE name=?4",
+                        rusqlite::params![boundary, old.launch_args, old.background_log_file, name]
                     )? == 1
                 );
                 if let Some(context) = &old.launch_context {
@@ -7130,8 +7131,8 @@ mod tests {
         let identity = crate::db::observe_pid_identity(pid).unwrap().unwrap();
         db.conn()
             .execute_batch(
-                "INSERT INTO instances (name, session_id, tool, status, status_time, created_at, last_event_id, tag, launch_args)
-                 VALUES ('nova', 'original', 'claude', 'listening', 0, 0, 0, 'dev', '[\"--model\",\"haiku\"]');",
+                "INSERT INTO instances (name, session_id, tool, status, status_time, created_at, last_event_id, tag, launch_args, background, background_log_file)
+                 VALUES ('nova', 'original', 'claude', 'listening', 0, 0, 0, 'dev', '[\"--model\",\"haiku\"]', 1, '/tmp/nova.log');",
             )
             .unwrap();
         db.update_instance_pid_with_identity("nova", pid, Some(&identity))
@@ -7165,6 +7166,10 @@ mod tests {
             assert_eq!(row.pid_identity().as_ref(), Some(&identity));
             assert_eq!(row.tag.as_deref(), Some("dev"));
             assert_eq!(row.launch_args.as_deref(), Some(r#"["--model","haiku"]"#));
+            assert_eq!(
+                (row.background, row.background_log_file.as_str()),
+                (1, "/tmp/nova.log")
+            );
             name
         };
         db.log_event(

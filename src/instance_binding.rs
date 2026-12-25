@@ -485,8 +485,17 @@ fn recreate_instance_from_placeholder(
         ph.hints.as_deref(),
         Some(ph.directory.as_str()),
     );
+    let mut updates = serde_json::Map::new();
     if let Some(ref args) = ph.launch_args {
-        let updates = serde_json::Map::from_iter([("launch_args".into(), serde_json::json!(args))]);
+        updates.insert("launch_args".into(), serde_json::json!(args));
+    }
+    if !ph.background_log_file.is_empty() {
+        updates.insert(
+            "background_log_file".into(),
+            serde_json::json!(ph.background_log_file),
+        );
+    }
+    if !updates.is_empty() {
         crate::instances::update_instance_position(db, target_name, &updates);
     }
 }
