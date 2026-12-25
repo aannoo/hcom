@@ -7108,6 +7108,61 @@ mod tests {
         );
     }
 
+    /// `/branch` ends the old conversation with reason=resume and starts the new
+    /// one with source=fork. The branch is a new conversation, so a new name;
+    /// going back to the original restores its own.
+    #[test]
+    #[serial]
+    fn branch_gets_a_new_identity_and_the_original_comes_back() {
+        use crate::hooks::test_helpers::EnvVarGuard;
+        crate::config::Config::init();
+        let (dir, _guard, db) = make_isolated_test_db();
+        let _pty = EnvVarGuard::set("HCOM_PTY_MODE", "1");
+        let _launched = EnvVarGuard::set("HCOM_LAUNCHED", "1");
+        let _proc = EnvVarGuard::set("HCOM_PROCESS_ID", "process-test");
+        let mut ctx = make_ctx();
+        ctx.is_launched = true;
+        ctx.is_pty_mode = true;
+        let pid = std::process::id();
+        let identity = crate::db::observe_pid_identity(pid).unwrap().unwrap();
+        db.conn()
+            .execute_batch(
+                "INSERT INTO instances (name, session_id, tool, status, status_time, created_at, last_event_id)
+                 VALUES ('nova', 'original', 'claude', 'listening', 0, 0, 0);",
+            )
+            .unwrap();
+        db.update_instance_pid_with_identity("nova", pid, Some(&identity))
+            .unwrap();
+        bind_validated_session(&db, "original", "nova");
+        let transcript = dir.path().join("branch.jsonl");
+        std::fs::write(&transcript, "{\"sessionId\":\"original\"}\n").unwrap();
+
+        let switch = |owner: &str, from: &str, to: &str, source: &str| {
+            handle_sessionend(
+                &db,
+                owner,
+                from,
+                &serde_json::json!({"reason":"resume"}),
+                &serde_json::Map::new(),
+            );
+            handle_sessionstart(
+                &db,
+                &ctx,
+                to,
+                transcript.to_str(),
+                &serde_json::json!({"source": source}),
+            );
+            db.get_session_binding(to).unwrap().expect("bound session")
+        };
+        let branch = switch("nova", "original", "branched", "fork");
+        assert_ne!(branch, "nova");
+        assert_eq!(
+            db.get_process_binding("process-test").unwrap().as_ref(),
+            Some(&branch)
+        );
+        assert_eq!(switch(&branch, "branched", "original", "resume"), "nova");
+    }
+
     /// An identity stopped in another terminal comes back at the switch point,
     /// not at the event this PTY was launched at.
     #[test]
