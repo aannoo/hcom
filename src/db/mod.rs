@@ -1643,16 +1643,9 @@ pub(super) mod tests {
 
     #[test]
     fn test_ensure_schema_archives_old_version() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(2000);
-
-        let temp_dir = std::env::temp_dir();
-        let test_id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let db_path = temp_dir.join(format!(
-            "test_hcom_archive_{}_{}.db",
-            std::process::id(),
-            test_id
-        ));
+        // Archiving writes an `archive` folder next to the database.
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("hcom.db");
 
         // Create a DB with old schema version
         {
@@ -1678,13 +1671,7 @@ pub(super) mod tests {
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
 
-        // Archive directory should exist
-        let archive_dir = temp_dir.join("archive");
-        if archive_dir.exists() {
-            let _ = std::fs::remove_dir_all(&archive_dir);
-        }
-
-        cleanup_test_db(db_path);
+        assert!(dir.path().join("archive").exists());
     }
 
     #[test]
@@ -1827,16 +1814,9 @@ pub(super) mod tests {
 
     #[test]
     fn test_ensure_schema_column_guard() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(3000);
-
-        let temp_dir = std::env::temp_dir();
-        let test_id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let db_path = temp_dir.join(format!(
-            "test_hcom_colguard_{}_{}.db",
-            std::process::id(),
-            test_id
-        ));
+        // Archiving writes an `archive` folder next to the database.
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("hcom.db");
 
         // Create a DB at current version but missing 'tool' column
         {
@@ -1882,8 +1862,6 @@ pub(super) mod tests {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
-
-        cleanup_test_db(db_path);
     }
 
     /// Regression test for issue #16: init_db() stamped user_version=17 without
