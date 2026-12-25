@@ -640,7 +640,7 @@ const CONFIG_KEYS_HELP: &[HelpEntry] = &[
     ),
     (
         "  subagent_timeout",
-        "Subagent keep-alive seconds after task",
+        "Seconds a finished Claude subagent waits for messages",
     ),
     (
         "  claude_args / gemini_args / codex_args / opencode_args / kilo_args / pi_args / omp_args / cursor_args / kimi_args / copilot_args / qoder_args / grok_args / hermes_args",

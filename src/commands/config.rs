@@ -1330,22 +1330,22 @@ Usage (if needed):
 
         "HCOM_SUBAGENT_TIMEOUT" => Some(
             "\
-HCOM_SUBAGENT_TIMEOUT - Timeout for Claude subagents (seconds)
+HCOM_SUBAGENT_TIMEOUT - How long a finished Claude subagent waits for messages (seconds)
 
 Default: 30
 
-Purpose:
-  How long Claude waits for a subagent (Task tool) to complete.
-  Shorter than main timeout since subagents should be quick.
+When a subagent that used hcom finishes its task, it stays for this long. A
+message sends it back to work; otherwise it ends. This does not limit how long
+the task itself may run.
 
 Usage:
-  hcom config subagent_timeout 60    # 1 minute
-  hcom config subagent_timeout 30    # 30 seconds (default)
+  hcom config subagent_timeout 60             # Default for all agents
+  hcom config -i self subagent_timeout 60     # Only your own subagents
 
 Notes:
-  - Only applies to Claude Code's Task tool spawned agents
-  - Parent agent blocks until subagent completes or times out
-  - Increase for complex subagent tasks",
+  - Claude Code subagents only
+  - The parent gets the subagent's result after the wait
+  - Subagents that never used hcom end at once, unless a message @mentions them",
         ),
 
         "HCOM_CLAUDE_DELIVERY" => Some(
