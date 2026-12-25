@@ -169,14 +169,21 @@ function serverPort(server: Server | null): number | null {
 // would close when OpenCode evicts that copy's idle location, while the other
 // copy stays bound and never registers again. Every bound copy shares this port
 // instead; a wake goes to the copy that bound last, since only the latest binding
-// counts. Kept on globalThis, which outlives this module if a reload imports it again.
-type WakeReceiver = { wake: () => void }
+// counts. A copy still holding a session the agent has left gets none: it would
+// deliver the mail there. Unread mail waits for the current session's plugin to reload.
+// Kept on globalThis, which outlives this module if a reload imports it again.
+type WakeReceiver = { wake: () => void; sessionId: () => string | null }
 const wakeHub: { server: Server | null; starting: Promise<Server | null> | null; receivers: WakeReceiver[] } =
   ((globalThis as any)[Symbol.for("hcom.opencode.wakeHub")] ??= { server: null, starting: null, receivers: [] })
 
+function wakeLatest(): void {
+  const latest = wakeHub.receivers.at(-1)
+  if (!lastBinding.sessionId || latest?.sessionId() === lastBinding.sessionId) latest?.wake()
+}
+
 async function joinWakeHub(receiver: WakeReceiver): Promise<number | null> {
   if (!wakeHub.server) {
-    const starting = (wakeHub.starting ??= startNotifyServer(() => wakeHub.receivers.at(-1)?.wake()))
+    const starting = (wakeHub.starting ??= startNotifyServer(wakeLatest))
     const server = await starting
     if (wakeHub.starting === starting) wakeHub.starting = null
     if (!wakeHub.server) wakeHub.server = server
@@ -501,6 +508,7 @@ function createCore(transport: Transport) {
           log("DEBUG", "notify_server.wake", instanceName, { pending_ack: delivery?.ackId ?? null })
           void deliverPending("notify")
         },
+        sessionId: () => sessionId,
       }
       let endTurn = () => {}
       try {

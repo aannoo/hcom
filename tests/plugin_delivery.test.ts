@@ -661,3 +661,21 @@ test("OpenCode 2 delivers a wake that arrives while another location is still bi
 	await drain();
 	assert.equal(parent.prompts.length + sub.prompts.length, 1);
 });
+
+test("OpenCode 2 does not deliver to a session the agent left when the location of its current session unloads", async () => {
+	const first = openCode2("/project/left");
+	const second = openCode2("/project/current");
+	tracked(await opencodeModule.setup(first.ctx));
+	const disposeSecond = tracked(await opencodeModule.setup(second.ctx));
+	first.push("session.created", { sessionID: "s28" });
+	await settle(() => notifyPorts().length === 1);
+	// The user opens a session at another location: the agent is bound to that one now.
+	second.push("session.created", { sessionID: "s29" });
+	await settle(() => notifyPorts().length === 2);
+	await drain();
+	await disposeSecond();
+	pending = [{ event_id: 30, from: "luna", message: "FOR-CURRENT" }];
+	await wakePort(notifyPorts()[0]);
+	await drain();
+	assert.equal(first.prompts.length, 0, "the mail stays unread for the current session");
+});
