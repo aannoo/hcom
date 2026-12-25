@@ -923,11 +923,34 @@ function createCore(transport: Transport) {
     }
   }
 
+  // The user prompted another session, such as one from /new. OpenCode reports no
+  // switch, so the prompt is the first sign. hcom gives that conversation its own
+  // name and stops this one. A session still running keeps its name.
+  async function followConversation(sid: string): Promise<void> {
+    const left = sessionId
+    if (!left || sessionBusy || childSessions.has(sid)) return
+    const gen = generation
+    let parent: string | undefined
+    try {
+      parent = await transport.parentOf(sid)
+    } catch (e) {
+      log("WARN", "plugin.parent_lookup_failed", instanceName, { session_id: sid, error: String(e) })
+      return
+    }
+    if (parent) childSessions.add(sid)
+    if (parent || gen !== generation || disposed || sessionBusy) return
+    log("INFO", "plugin.new_conversation", instanceName, { from: left, session_id: sid })
+    reset()
+    await bindIdentity(sid)
+    if (!instanceName && !disposed) await bindIdentity(left)
+  }
+
   async function onChatMessage(input: any): Promise<void> {
     const sid = input?.sessionID
     if (typeof sid !== "string") return
     if (!instanceName) await bindIdentity(sid)
     else if (bindingPromise) await bindingPromise
+    if (instanceName && !isBoundSession(sid)) await followConversation(sid)
     if (!isBoundSession(sid)) return
     if (input.agent) currentAgent = input.agent
     const resolvedModel = normalizePromptModel(input.model, input.variant)

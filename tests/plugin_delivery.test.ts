@@ -357,6 +357,29 @@ test("OpenCode 2 never binds a subagent's session, in any plugin copy", async ()
 	assert.deepEqual(starts(), ["main2"]);
 });
 
+test("OpenCode 2 binds a new conversation the user prompts, but not while busy or for a subagent", async () => {
+	const seen = openCode2();
+	openCodeCleanups.push(await opencodeModule.setup(seen.ctx));
+	const type = (sessionID: string) => seen.hooks.prompt({ sessionID, messageID: "msg_x", prompt: { text: "hello" } });
+	seen.push("session.created", { sessionID: "first" });
+	await settle(() => starts().length === 1);
+	// Opening a session is not a switch: only a prompt in it is.
+	seen.push("session.created", { sessionID: "second" });
+	await drain();
+	await type("old-sub3");
+	seen.push("session.execution.started", { sessionID: "first" });
+	await drain();
+	await type("second");
+	assert.deepEqual(starts(), ["first"]);
+	seen.push("session.execution.succeeded", { sessionID: "first" });
+	await drain();
+	await type("second");
+	assert.deepEqual(starts(), ["first", "second"]);
+	// Going back binds the earlier conversation again.
+	await type("first");
+	assert.deepEqual(starts(), ["first", "second", "first"]);
+});
+
 test("OpenCode never binds a subagent's session", async () => {
 	const get = async ({ path }: any) => ({ data: { parentID: path.id === "old-sub2" ? "main3" : undefined } });
 	const hooks: any = await opencode1({ client: { session: { get }, tui: {} } } as any);

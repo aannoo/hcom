@@ -16,7 +16,7 @@ UTC release dates from [PyPI](https://pypi.org/project/hcom/#history).
 - Made `hcom pty` lead the terminal's foreground process group, so terminals that name a pane after its foreground process show hcom's title instead of `bash`.
 - Made kitty tab and split launches keep focus only while kitty has it; with another app focused, `--keep-focus` raised kitty.
 - Showed the terminal a launch will actually use in the launch preview.
-- Gave each conversation its own hcom name in every tool: `/new`, `/clear` and forks start a new agent, and going back to a conversation brings its name back. OpenCode and Kilo don't do this yet for a new session in the same directory.
+- Gave each conversation its own hcom name in every tool: `/new`, `/clear` and forks start a new agent, and going back to a conversation brings its name back. In OpenCode and Kilo the name changes with your first prompt in the other session.
 - Made `hcom listen --json` print `{"timed_out": true}` on timeout, and corrected its exit code help.
 - Made `hcom r <name> --terminal <preset>` open a headless agent in that terminal.
 - Made `--terminal <preset>` open that terminal for a single launch too, instead of running in the current one.
