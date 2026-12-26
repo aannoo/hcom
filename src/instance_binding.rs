@@ -102,6 +102,7 @@ pub fn capture_and_store_launch_context(db: &HcomDb, instance_name: &str) {
         "terminal_preset_effective",
         "pid_identity",
         "pid_namespace",
+        "context_window",
     ];
     let missing: Vec<&str> = preserve_keys
         .iter()

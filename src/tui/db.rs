@@ -351,7 +351,9 @@ fn load_instances(conn: &Connection, device_uuid: &str, now: f64) -> (Vec<Agent>
         "SELECT name, tool, status, status_context, status_detail,
                 created_at, status_time, last_stop, tcp_mode,
                 directory, tag, last_event_id, origin_device_id,
-                pid, session_id, background, terminal_preset_effective, transcript_path
+                pid, session_id, background, terminal_preset_effective, transcript_path,
+                CASE WHEN json_valid(launch_context)
+                     THEN json_extract(launch_context, '$.context_window') END
          FROM instances ORDER BY created_at DESC",
     ) {
         Ok(s) => s,
@@ -378,6 +380,7 @@ fn load_instances(conn: &Connection, device_uuid: &str, now: f64) -> (Vec<Agent>
             row.get::<_, Option<i64>>(15)?,    // background (headless)
             row.get::<_, Option<String>>(16)?, // terminal_preset_effective
             row.get::<_, Option<String>>(17)?, // transcript_path
+            row.get::<_, Option<i64>>(18)?,    // context_window
         ))
     }) {
         Ok(r) => r,
@@ -411,6 +414,7 @@ fn load_instances(conn: &Connection, device_uuid: &str, now: f64) -> (Vec<Agent>
             background,
             terminal_preset,
             transcript_path,
+            context_window,
         ) = row;
 
         let ctx = ctx.unwrap_or_default();
@@ -491,6 +495,7 @@ fn load_instances(conn: &Connection, device_uuid: &str, now: f64) -> (Vec<Agent>
             pid: pid.map(|p| p as u32),
             session_id: session_id.filter(|s| !s.is_empty()),
             transcript_path: transcript_path.filter(|s| !s.is_empty()),
+            context_window: context_window.map(|w| w as u64),
             headless: background != 0,
             terminal_preset,
         };
@@ -758,6 +763,7 @@ fn load_stopped(conn: &Connection, now: f64, max_age_secs: Option<f64>) -> Vec<A
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
+            context_window: None,
             pid: None,
             terminal_preset: None,
         });
@@ -1499,6 +1505,7 @@ mod tests {
             headless: false,
             session_id: None,
             transcript_path: None,
+            context_window: None,
             pid: None,
             terminal_preset: None,
         }
@@ -1649,7 +1656,8 @@ mod tests {
                 session_id TEXT,
                 background INTEGER,
                 terminal_preset_effective TEXT,
-                transcript_path TEXT
+                transcript_path TEXT,
+                launch_context TEXT
             );
             CREATE TABLE kv (key TEXT, value TEXT);
             ",

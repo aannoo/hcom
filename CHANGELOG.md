@@ -13,6 +13,7 @@ UTC release dates from [PyPI](https://pypi.org/project/hcom/#history).
 - Added `hcom config wake on|off|<intents>` to choose which messages wake idle agents, e.g. `hcom config wake request,ack`. The rest wait for the agent's next turn or tool call. A change applies to running agents and wakes those with messages it now allows.
 - Added `hcom send --file -` to read a message from stdin.
 - Added the model and context usage of Grok agents to `hcom list <name> --json`.
+- Added the size of Claude's context window, so `hcom list <name>` and the dashboard show how full it is.
 
 ### Changed
 

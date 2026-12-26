@@ -132,18 +132,22 @@ pub struct ListArgs {
     pub last: Option<usize>,
 }
 
-/// Usage is read only for an explicitly selected local agent.
+/// Usage is read only for an explicitly selected local agent. `window` is the
+/// context window its hooks reported, for transcripts that don't record one.
 fn read_usage(
     path: &str,
     tool: &str,
     session_id: Option<&str>,
+    window: Option<u64>,
 ) -> Option<crate::transcript::SessionUsage> {
     if path.is_empty() {
         return None;
     }
-    super::transcript::get_transcript(path, tool, 1, false, session_id, false)
+    let mut usage = super::transcript::get_transcript(path, tool, 1, false, session_id, false)
         .ok()?
-        .usage
+        .usage?;
+    usage.context_window = usage.context_window.or(window);
+    Some(usage)
 }
 
 /// Unread messages, and how many of them are held: sent with `--no-wake`, or
@@ -346,6 +350,7 @@ pub fn cmd_list(db: &HcomDb, args: &ListArgs, ctx: Option<&CommandContext>) -> i
                         &data.transcript_path,
                         &data.tool,
                         payload["session_id"].as_str(),
+                        data.context_window(),
                     )
                 } else {
                     None
@@ -1044,6 +1049,7 @@ fn cmd_list_stopped(db: &HcomDb, args: &ListArgs) -> i32 {
             snapshot["transcript_path"].as_str().unwrap_or(""),
             snapshot["tool"].as_str().unwrap_or(""),
             snapshot["session_id"].as_str(),
+            None,
         );
         if args.json || args.field.is_some() {
             let mut payload = snapshot.clone();
@@ -1241,15 +1247,17 @@ mod tests {
             "{\"type\":\"user\",\"message\":{\"content\":\"second\"}}\n",
             "{\"type\":\"assistant\",\"message\":{\"id\":\"two\",\"content\":[],\"usage\":{\"input_tokens\":20,\"output_tokens\":7}}}\n"
         )).unwrap();
-        let usage = read_usage(path.to_str().unwrap(), "claude", None).unwrap();
+        let usage = read_usage(path.to_str().unwrap(), "claude", None, None).unwrap();
         assert_eq!(usage.tokens.input, 30);
         assert_eq!(usage.tokens.output, 12);
         assert_eq!(usage.context_tokens, Some(20));
         assert_eq!(usage.context_window, None);
         assert_eq!(usage.cost_usd, None);
-        assert!(read_usage("", "claude", None).is_none());
+        let usage = read_usage(path.to_str().unwrap(), "claude", None, Some(200)).unwrap();
+        assert_eq!(usage.context_window, Some(200), "reported by hooks");
+        assert!(read_usage("", "claude", None, None).is_none());
         std::fs::write(&path, "").unwrap();
-        assert!(read_usage(path.to_str().unwrap(), "claude", None).is_none());
+        assert!(read_usage(path.to_str().unwrap(), "claude", None, None).is_none());
     }
 
     fn test_db() -> HcomDb {

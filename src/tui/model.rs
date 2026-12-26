@@ -172,6 +172,8 @@ pub struct Agent {
     pub headless: bool,
     pub session_id: Option<String>,
     pub transcript_path: Option<String>,
+    /// Context window the agent's hooks reported, in tokens.
+    pub context_window: Option<u64>,
     pub pid: Option<u32>,
     pub terminal_preset: Option<String>,
 }
@@ -958,6 +960,7 @@ mod tests {
             headless: false,
             session_id: None,
             transcript_path: None,
+            context_window: None,
             pid: None,
             terminal_preset: None,
         }

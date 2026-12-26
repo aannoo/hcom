@@ -481,6 +481,16 @@ fn route_claude_hook(
         return (0, String::new(), None, timing);
     }
 
+    // Claude's transcript, where usage is read from, doesn't have this.
+    if let Some(window) = payload
+        .raw
+        .pointer("/context_window/context_window_size")
+        .and_then(Value::as_u64)
+        && instance_data.context_window() != Some(window)
+    {
+        let _ = db.set_context_window(instance_name, window);
+    }
+
     if hook_type == HOOK_PRE && is_subagent_tool(tool_name) {
         let task_start = Instant::now();
         common::update_tool_status(db, instance_name, "claude", tool_name, &payload.tool_input);
@@ -5442,6 +5452,53 @@ mod tests {
             db.resolve_claude_actor_capability(token, "sess-1").unwrap(),
             None
         );
+    }
+
+    #[test]
+    #[serial]
+    fn context_window_follows_the_main_agent_and_survives_a_context_refresh() {
+        crate::config::Config::init();
+        let (_dir, _guard, db) = make_isolated_test_db();
+        db.conn()
+            .execute(
+                "INSERT INTO instances
+                 (name, session_id, tool, status, status_time, last_seen, created_at)
+                 VALUES ('nova', 'sess-1', 'claude', 'active', 0, 0, 0)",
+                [],
+            )
+            .unwrap();
+        bind_validated_session(&db, "sess-1", "nova");
+        insert_subagent_row(&db, "nova_task_1", "sub-agent-1", "nova", "sess-1");
+        let after_hook = |extra: Value| {
+            let mut raw = serde_json::json!({
+                "session_id": "sess-1", "tool_name": "Edit", "tool_input": {},
+            });
+            raw.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let mut payload = HookPayload::from_claude(raw);
+            let _ = route_claude_hook(&db, &make_ctx(), HOOK_PRE, &mut payload);
+            db.get_instance_full("nova")
+                .unwrap()
+                .unwrap()
+                .context_window()
+        };
+        let window =
+            |size: u64| serde_json::json!({"context_window": {"context_window_size": size}});
+
+        assert_eq!(after_hook(serde_json::json!({})), None);
+        assert_eq!(after_hook(window(200_000)), Some(200_000));
+        let mut subagent = window(1_000);
+        subagent["agent_id"] = "sub-agent-1".into();
+        assert_eq!(
+            after_hook(subagent),
+            Some(200_000),
+            "a subagent's own model"
+        );
+        assert_eq!(after_hook(window(1_000_000)), Some(1_000_000));
+
+        crate::instance_binding::capture_and_store_launch_context(&db, "nova");
+        assert_eq!(after_hook(serde_json::json!({})), Some(1_000_000));
     }
 
     #[test]

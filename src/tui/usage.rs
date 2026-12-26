@@ -11,6 +11,8 @@ struct Source {
     path: PathBuf,
     session: Option<String>,
     backend: TranscriptBackend,
+    /// For transcripts that don't record the context window.
+    window: Option<u64>,
 }
 
 impl Source {
@@ -22,6 +24,7 @@ impl Source {
             path: agent.transcript_path.as_ref()?.into(),
             session: agent.session_id.clone(),
             backend: transcript::backend_for_tool(agent.tool.canonical()?)?,
+            window: agent.context_window,
         })
     }
 
@@ -72,7 +75,10 @@ fn collect(source: &Source, cache: &mut Vec<Cached>) -> Option<String> {
     )
     .ok()
     .and_then(|t| t.usage)
-    .map(|u| usage_label(&u));
+    .map(|mut u| {
+        u.context_window = u.context_window.or(source.window);
+        usage_label(&u)
+    });
     cache.retain(|c| c.source != *source);
     if cache.len() >= 32 {
         cache.remove(0);
@@ -232,6 +238,7 @@ mod tests {
             path: path.clone(),
             session: Some("one".into()),
             backend: TranscriptBackend::ClaudeJsonl,
+            window: None,
         };
         let mut cache = Vec::new();
         assert_eq!(collect(&source, &mut cache), None);
@@ -240,9 +247,15 @@ mod tests {
         std::fs::write(&path, r#"{"type":"assistant","message":{"id":"a","content":[],"usage":{"input_tokens":100000,"output_tokens":1}}}"#).unwrap();
         assert_eq!(collect(&source, &mut cache).as_deref(), Some("ctx:100k"));
         assert_eq!(cache.len(), 1);
+        source.window = Some(200_000);
+        assert_eq!(
+            collect(&source, &mut cache).as_deref(),
+            Some("ctx:100k/200k")
+        );
+        source.window = None;
         source.session = Some("two".into());
         collect(&source, &mut cache);
-        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.len(), 3);
     }
 
     #[test]
@@ -252,6 +265,7 @@ mod tests {
             path: dir.path().join("sessions.db"),
             session: Some("one".into()),
             backend: TranscriptBackend::OpenCodeSqlite,
+            window: None,
         };
         std::fs::write(&source.path, "db").unwrap();
         let initial = source.stamp();

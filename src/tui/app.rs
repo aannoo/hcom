@@ -418,6 +418,7 @@ mod tests {
             headless: false,
             session_id: None,
             transcript_path: None,
+            context_window: None,
             pid: None,
             terminal_preset: None,
         }

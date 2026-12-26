@@ -151,6 +151,12 @@ impl InstanceRow {
         ctx.get("pid_identity")?.as_str().map(str::to_string)
     }
 
+    /// The model's context window in tokens, if the tool reports it to its hooks.
+    pub fn context_window(&self) -> Option<u64> {
+        let ctx: serde_json::Value = serde_json::from_str(self.launch_context.as_deref()?).ok()?;
+        ctx.get("context_window")?.as_u64()
+    }
+
     /// PID namespace `pid_identity` was observed from, if recorded.
     pub fn pid_namespace(&self) -> Option<String> {
         let ctx: serde_json::Value = serde_json::from_str(self.launch_context.as_deref()?).ok()?;
@@ -1151,6 +1157,19 @@ impl HcomDb {
             params![event_id, announce, name, created_at, created_at],
         )?;
         Ok(changed > 0)
+    }
+
+    pub fn set_context_window(&self, name: &str, window: u64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE instances
+             SET launch_context = json_set(
+                 CASE WHEN json_valid(launch_context) THEN launch_context ELSE '{}' END,
+                 '$.context_window', ?
+             )
+             WHERE name = ?",
+            params![window as i64, name],
+        )?;
+        Ok(())
     }
 
     /// Update specific fields on an instance row.
