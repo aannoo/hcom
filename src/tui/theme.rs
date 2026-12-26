@@ -74,11 +74,12 @@ impl Theme {
             return;
         }
         for cell in &mut buffer.content {
+            // Explicit backgrounds (selections, inputs, tabs and matches) need
+            // their paired foreground, even for text with no explicit color.
             cell.fg = match cell.fg {
-                // Search matches use a paired foreground and background.
-                Color::Reset | palette::FG if cell.bg != palette::SEARCH_BG => {
-                    self.fg.unwrap_or(cell.fg)
-                }
+                Color::Reset | palette::FG if cell.bg == Color::Reset => self.fg.unwrap_or(cell.fg),
+                Color::Reset | palette::FG if self.light => light_foreground(palette::FG),
+                Color::Reset | palette::FG => palette::FG,
                 fg if self.light => light_foreground(fg),
                 fg => fg,
             };
@@ -219,5 +220,46 @@ fn light_background(color: Color) -> Color {
         palette::MODE_FORK => Rgb(223, 236, 255),
         palette::MODE_RESUME => Rgb(224, 244, 226),
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::layout::Rect;
+
+    #[test]
+    fn foreground_override_only_applies_on_the_default_background() {
+        for mode in ["", "dark", "light"] {
+            let theme = Theme::from_config(&HcomConfig {
+                theme: mode.into(),
+                tui_fg: "#282c43".into(),
+                tui_bg: "#ffffff".into(),
+                ..Default::default()
+            });
+            for fg in [Color::Reset, palette::FG] {
+                let mut buf = Buffer::empty(Rect::new(0, 0, 4, 1));
+                for (cell, bg) in buf.content.iter_mut().zip([
+                    Color::Reset,
+                    palette::SELECTION,
+                    palette::MODE_SEARCH,
+                    palette::TAB_UNREAD,
+                ]) {
+                    cell.set_fg(fg).set_bg(bg);
+                }
+                theme.apply(&mut buf);
+
+                assert_eq!(buf[(0, 0)].fg, Color::Rgb(40, 44, 67));
+                let expected = if mode == "light" {
+                    Color::Rgb(38, 48, 76)
+                } else {
+                    palette::FG
+                };
+                for cell in &buf.content[1..] {
+                    assert_eq!(cell.fg, expected, "{mode} on {:?}", cell.bg);
+                    assert_ne!(cell.fg, cell.bg);
+                }
+            }
+        }
     }
 }
