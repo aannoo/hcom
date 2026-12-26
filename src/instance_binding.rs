@@ -482,11 +482,24 @@ fn recreate_instance_from_placeholder(
         Some(ph.tool.as_str()),
         ph.background != 0,
         ph.tag.as_deref(),
-        None,
-        None,
+        ph.wait_timeout,
+        ph.subagent_timeout,
         ph.hints.as_deref(),
         Some(ph.directory.as_str()),
     );
+    let mut updates = serde_json::Map::new();
+    if let Some(ref args) = ph.launch_args {
+        updates.insert("launch_args".into(), serde_json::json!(args));
+    }
+    if !ph.background_log_file.is_empty() {
+        updates.insert(
+            "background_log_file".into(),
+            serde_json::json!(ph.background_log_file),
+        );
+    }
+    if !updates.is_empty() {
+        crate::instances::update_instance_position(db, target_name, &updates);
+    }
 }
 
 /// Bind session_id to canonical instance for process_id.

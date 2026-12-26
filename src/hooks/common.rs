@@ -1246,9 +1246,11 @@ fn stop_instance_inner(
         }
     }
 
-    // Kill headless processes (background=true)
+    // Kill headless processes (background=true), unless only the conversation
+    // ended: after /clear or /resume the same process runs the next one.
     let pid = instance_data.pid;
-    let is_headless = instance_data.background != 0;
+    let kill_process =
+        instance_data.background != 0 && !matches!(reason, "exit:clear" | "exit:resume");
     // After a reboot or crash the PID may belong to an unrelated process now
     // (stored identity mismatch): never signal it or track it as an orphan.
     // A merely dead leader still gets its group signalled, which reaches any
@@ -1258,7 +1260,7 @@ fn stop_instance_inner(
         && !instance_data.pid_reused(pid_val as u32)
     {
         let pid_u32 = pid_val as u32;
-        if is_headless {
+        if kill_process {
             // Graceful-then-forceful group kill: terminate_group (Unix: SIGTERM;
             // Windows: forceful process-tree kill) → poll up to 2s for exit →
             // kill_group (Unix: SIGKILL; Windows: tree kill again). The poll also
@@ -2798,6 +2800,37 @@ mod tests {
             )
             .unwrap();
         assert_eq!(stopped, 1, "the retry winner publishes exactly once");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn headless_process_survives_a_conversation_switch() {
+        use std::os::unix::process::CommandExt;
+        crate::config::Config::init();
+        let (_dir, _hcom_dir, _home, _guard) = isolated_test_env();
+        let (_db_dir, db) = make_test_db();
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        for reason in ["clear", "resume"] {
+            db.conn()
+                .execute(
+                    "INSERT INTO instances (name, tool, status, status_context, created_at, background)
+                     VALUES ('inst', 'claude', 'listening', 'start', 0, 1)",
+                    [],
+                )
+                .unwrap();
+            db.update_instance_pid("inst", child.id()).unwrap();
+            finalize_session(&db, "inst", reason, None);
+            assert!(db.get_instance_full("inst").unwrap().is_none());
+        }
+        let survived = child.try_wait().unwrap().is_none();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(survived, "a conversation switch must not kill the tool");
     }
 
     #[test]
