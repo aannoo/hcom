@@ -9,6 +9,10 @@ homepage = "https://github.com/aannoo/hcom"
 repository = "https://github.com/aannoo/hcom"
 rust-version = "1.89"
 
+[lints.cargo]
+# dist puts `homepage` in the Homebrew formula and does not fall back to `repository`.
+redundant_homepage = "allow"
+
 [[bin]]
 name = "hcom"
 path = "src/main.rs"
