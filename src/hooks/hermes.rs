@@ -50,6 +50,28 @@ pub fn scrub_vars() -> Vec<&'static str> {
     vars
 }
 
+/// A launch's own environment. Hermes runs sessions in a shared gateway, which
+/// sees only the client variables a profile names: these tell the plugin which
+/// launch opened a session, and give its terminal commands their identity.
+const LAUNCH_ENV: &[&str] = &[
+    "HCOM_PROCESS_ID",
+    "HCOM_LAUNCHED",
+    "HCOM_TOOL",
+    "HCOM_DIR",
+    "HCOM_DEV_ROOT",
+    "HCOM_INSTANCE_NAME",
+    "HCOM_NAME",
+    "HCOM_TAG",
+    "HCOM_NOTES",
+    "HCOM_BACKGROUND",
+    "HCOM_LAUNCHED_BY",
+    "HCOM_LAUNCHED_PRESET",
+    "HCOM_LAUNCH_BATCH_ID",
+    "HCOM_LAUNCH_EVENT_ID",
+    crate::hooks::runtime::PLUGIN_HOST_PID_ENV,
+];
+const PASSTHROUGH: &str = "client_env_passthrough";
+
 /// How the plugin reaches this hcom from a process hcom did not start (a
 /// messaging gateway under launchd/systemd has neither hcom on PATH nor this
 /// shell's HCOM_DIR / HCOM_DEV_ROOT).
@@ -79,6 +101,7 @@ fn hcom_settings() -> serde_json::Value {
 fn plugin_files() -> [(&'static str, String); 3] {
     let mut settings = hcom_settings();
     settings["scrub_vars"] = serde_json::json!(scrub_vars());
+    settings["launch_env"] = serde_json::json!(LAUNCH_ENV);
     [
         ("plugin.yaml", PLUGIN_MANIFEST.to_string()),
         ("__init__.py", PLUGIN_SOURCE.to_string()),
@@ -274,6 +297,25 @@ fn files_current(dir: &Path, with_settings: bool) -> bool {
         })
 }
 
+/// The installed copy reports to this hcom's HCOM_DIR.
+fn serves_this_hcom(dir: &Path) -> bool {
+    let Some(settings) = std::fs::read_to_string(dir.join("hcom.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+    else {
+        return false;
+    };
+    // Recorded only when the installing shell set it: resolve the default too.
+    let mut env: std::collections::HashMap<String, String> = ["HOME", "USERPROFILE"]
+        .into_iter()
+        .filter_map(|key| Some((key.to_string(), std::env::var(key).ok()?)))
+        .collect();
+    if let Some(recorded) = settings["env"]["HCOM_DIR"].as_str() {
+        env.insert("HCOM_DIR".into(), recorded.into());
+    }
+    crate::paths::resolve_hcom_dir_from_env(&env, dir).0 == crate::paths::hcom_dir()
+}
+
 fn code_current(dir: &Path) -> bool {
     files_current(dir, false)
 }
@@ -352,7 +394,8 @@ pub fn verify_hermes_plugin_installed() -> bool {
 }
 
 /// Ask Hermes's CLI (seconds, not milliseconds) whether the ambient profile
-/// has the plugin enabled, re-stamping when it does; never enables it.
+/// has the plugin enabled, re-stamping when nothing is left for an install to
+/// configure; never enables it.
 /// `None`: the plugin files are not installed.
 pub fn check_enabled() -> Result<Option<bool>> {
     let home = ambient_home();
@@ -361,7 +404,10 @@ pub fn check_enabled() -> Result<Option<bool>> {
     }
     let on = enabled(&home)?;
     if on {
-        write_stamp(&home)?;
+        let listed = passthrough(&home)?;
+        if with_launch_env(&listed) == listed {
+            write_stamp(&home)?;
+        }
     }
     Ok(Some(on))
 }
@@ -446,10 +492,53 @@ fn run_bounded(cmd: &mut Command, timeout: std::time::Duration) -> Result<String
 /// keep nested Hermes runs from taking the identity, so it stays inert.
 /// Returns what `hermes plugins enable` printed when it had to run.
 fn configure(home: &Path) -> Result<Option<String>> {
-    if enabled(home)? {
+    let on = enabled(home)?;
+    grant_injection(home)?;
+    let listed = passthrough(home)?;
+    let wanted = with_launch_env(&listed);
+    if wanted != listed {
+        set_passthrough(home, &wanted)?;
+    }
+    if on {
         return Ok(None);
     }
     hermes(home, &["plugins", "enable", PLUGIN_NAME]).map(Some)
+}
+
+/// The profile's `terminal.client_env_passthrough`.
+fn passthrough(home: &Path) -> Result<Vec<String>> {
+    let raw = hermes(home, &["config", "get", "terminal", "--json"])?;
+    let terminal: serde_json::Value = serde_json::from_str(raw.trim()).unwrap_or_default();
+    Ok(terminal[PASSTHROUGH]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|name| name.as_str().map(str::to_string))
+        .collect())
+}
+
+fn set_passthrough(home: &Path, names: &[String]) -> Result<()> {
+    let key = format!("terminal.{PASSTHROUGH}");
+    if names.is_empty() {
+        return set_own_config(home, &["config", "unset", &key]);
+    }
+    let value = serde_json::json!(names).to_string();
+    set_own_config(home, &["config", "set", &key, &value])
+}
+
+/// The user's names, then hcom's.
+fn with_launch_env(names: &[String]) -> Vec<String> {
+    let mut names = without_launch_env(names);
+    names.extend(LAUNCH_ENV.iter().map(|name| name.to_string()));
+    names
+}
+
+fn without_launch_env(names: &[String]) -> Vec<String> {
+    names
+        .iter()
+        .filter(|name| !LAUNCH_ENV.contains(&name.as_str()))
+        .cloned()
+        .collect()
 }
 
 /// Whether Hermes has the plugin enabled; an error when it would run out of
@@ -482,8 +571,8 @@ fn grant_key(home: &Path) -> String {
     format!("hermes_grant:{}", home_key(home))
 }
 
-/// Let the plugin start turns through `ctx.inject_message` (gateway chats).
-/// Written when the first chat starts hcom, not at install: it is the opt-in.
+/// Let the plugin start turns through `ctx.inject_message`, its only way to
+/// wake an idle session. Installing hcom's plugin is the opt-in.
 pub(crate) fn grant_injection(home: &Path) -> Result<()> {
     let raw = hermes(home, &["config", "get", "plugins", "--json"])?;
     let plugins: serde_json::Value = serde_json::from_str(raw.trim()).unwrap_or_default();
@@ -552,10 +641,27 @@ fn install_at(home: &Path) -> Result<Installed> {
         }
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("Cannot create {}", dir.display()))?;
-        for (name, content) in plugin_files() {
-            crate::paths::atomic_write_io(&dir.join(name), &content)
-                .with_context(|| format!("Cannot write {}", dir.join(name).display()))?;
+        // New files can come with new settings, which a stamp from before
+        // lacks. Drop it first: if this install fails, the next one retries.
+        match std::fs::remove_file(dir.join(CONFIG_STAMP)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
         }
+        let write = |(name, content): &(&str, String)| {
+            crate::paths::atomic_write_io(&dir.join(name), content)
+                .with_context(|| format!("Cannot write {}", dir.join(name).display()))
+        };
+        let [manifest, code, settings] = plugin_files();
+        write(&manifest)?;
+        write(&code)?;
+        // A running gateway loads new files when the plugin gets enabled, or
+        // when its copy hears from hcom that it is outdated. Without a copy, or
+        // with one that asks the hcom of another HCOM_DIR, only the first works.
+        if !serves_this_hcom(&dir) && enabled(home)? {
+            hermes(home, &["plugins", "disable", PLUGIN_NAME])?;
+        }
+        // Last, so that an install that failed above starts over.
+        write(&settings)?;
     }
     if !config_confirmed(home) {
         done.enabled = configure(home)?;
@@ -683,6 +789,13 @@ fn remove_from(home: &Path) -> Result<bool> {
         for result in [
             hermes(home, &["plugins", "disable", PLUGIN_NAME]),
             revoke_injection(home).map(|()| String::new()),
+            passthrough(home).and_then(|listed| {
+                let kept = without_launch_env(&listed);
+                if kept != listed {
+                    set_passthrough(home, &kept)?;
+                }
+                Ok(String::new())
+            }),
         ] {
             if let Err(e) = result {
                 eprintln!("Warning: {e:#}");
@@ -715,6 +828,23 @@ mod tests {
             cwd: home.to_path_buf(),
             args: args.iter().map(|s| s.to_string()).collect(),
             auto_approve: false,
+        }
+    }
+
+    #[test]
+    fn launch_env_joins_and_leaves_the_users_passthrough_names() {
+        let users = vec!["GOFLAGS".to_string(), "MY_VAR".to_string()];
+        let ours = with_launch_env(&users);
+        assert_eq!(ours[..2], users[..]);
+        assert!(ours.iter().any(|name| name == "HCOM_PROCESS_ID"));
+        assert_eq!(with_launch_env(&ours), ours, "idempotent");
+        assert_eq!(without_launch_env(&ours), users);
+        // Names Hermes would refuse to carry (its secret and control names).
+        for name in LAUNCH_ENV {
+            assert!(!name.starts_with("HERMES_"), "{name}");
+            for secret in ["KEY", "TOKEN", "SECRET", "PASS", "CREDENTIAL", "AUTH"] {
+                assert!(!name.contains(secret), "{name}");
+            }
         }
     }
 
@@ -831,6 +961,59 @@ mod tests {
         std::fs::write(plugin.join("__init__.py"), "def register(ctx): pass").unwrap();
         assert!(!is_hcom_owned(&plugin).unwrap());
         assert_eq!(install_state_at(home), InstallState::Missing);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_copy_without_a_recorded_hcom_dir_serves_the_default_one() {
+        let (_dir, hcom_dir, home, _guard) = crate::hooks::test_helpers::isolated_test_env();
+        let recorded = |dir: Option<&Path>| {
+            let env = dir.map_or(
+                serde_json::json!({}),
+                |d| serde_json::json!({"HCOM_DIR": d}),
+            );
+            let settings = serde_json::json!({ "env": env }).to_string();
+            std::fs::write(home.join("hcom.json"), settings).unwrap();
+            serves_this_hcom(&home)
+        };
+        assert_eq!(hcom_dir, home.join(".hcom"), "the default");
+        assert!(recorded(None));
+        assert!(recorded(Some(&hcom_dir)));
+        assert!(!recorded(Some(Path::new("/elsewhere"))));
+        std::fs::remove_file(home.join("hcom.json")).unwrap();
+        assert!(!serves_this_hcom(&home));
+    }
+
+    #[test]
+    #[serial_test::serial] // hcom.json follows HCOM_DIR, which serial tests change
+    fn a_failed_upgrade_is_configured_by_the_next_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        std::fs::write(home.join("config.yaml"), "model: x\n").unwrap();
+        let plugin = plugin_dir(home);
+        std::fs::create_dir_all(&plugin).unwrap();
+        let old = "\"\"\"hcom plugin for Hermes Agent: old";
+        std::fs::write(plugin.join("__init__.py"), old).unwrap();
+        let [.., (_, settings)] = plugin_files();
+        std::fs::write(plugin.join("hcom.json"), settings).unwrap();
+        write_stamp(home).unwrap();
+
+        // Tests cannot run hermes, so the new files land and configuring fails.
+        for attempt in 1..=2 {
+            let err = install_at(home).unwrap_err();
+            assert!(err.to_string().contains("never run hermes"), "{err}");
+            assert!(code_current(&plugin));
+            assert!(!config_confirmed(home), "attempt {attempt}");
+        }
+
+        // A copy of another HCOM_DIR: until a running gateway was made to drop
+        // it, every install must see that it is still the other one's.
+        let other = r#"{"env": {"HCOM_DIR": "/elsewhere"}}"#;
+        std::fs::write(plugin.join("hcom.json"), other).unwrap();
+        assert!(install_at(home).is_err());
+        assert!(!serves_this_hcom(&plugin));
+        let kept = std::fs::read_to_string(plugin.join("hcom.json")).unwrap();
+        assert_eq!(kept, other);
     }
 
     #[test]

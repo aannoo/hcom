@@ -2041,9 +2041,8 @@ pub fn launch(db: &HcomDb, mut params: LaunchParams) -> Result<LaunchResult> {
     });
 
     if normalized.tool() == Tool::Hermes {
-        params.args = crate::tools::hermes_preprocessing::with_chat_subcommand(std::mem::take(
-            &mut params.args,
-        ));
+        params.args =
+            crate::tools::hermes_preprocessing::launch_args(std::mem::take(&mut params.args));
     }
 
     // Inject --hcom-prompt into tool args (translated per-tool).

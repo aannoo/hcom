@@ -4,13 +4,16 @@ scripts/typecheck.sh, so `just ci`)."""
 
 import asyncio
 import importlib.util
+import json
 import os
 import queue
+import sqlite3
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import closing
 
 sys.dont_write_bytecode = True  # no __pycache__ in src/hermes_plugin
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -24,39 +27,23 @@ _spec.loader.exec_module(plugin)
 LAUNCH_ENV = {"HCOM_LAUNCHED": "1", "HCOM_PROCESS_ID": "pid-1", "HCOM_TOOL": "hermes"}
 
 
-class FakeCli:
-    """The classic REPL: `_pending_input` is the between-turns queue."""
-
-    def __init__(self, session_id):
-        self.session_id = session_id
-        self._agent_running = False
-        self._single_query_mode = False
-        self._pending_input = queue.Queue()
-
-    def take_turn(self):
-        """The REPL pulls the next queued input, as its loop does."""
-        return self._pending_input.get_nowait()
-
-
 class FakeManager:
-    def __init__(self):
-        self._cli_ref = None
-        self.home_path = "/h/.hermes/profiles/work"
-        self.has_tui_message_injector = True
-        self.tui = []
-        self.accept = True
+    has_gateway_message_injector = True
 
-    def inject_tui_message(self, session_key, content, plugin_id):
-        self.tui.append((session_key, content, plugin_id))
-        return self.accept
+    def __init__(self, home="/h/.hermes/profiles/work"):
+        self.home_path = home
 
 
 class FakeCtx:
+    """The one gateway: public inject_message by session key or chat origin."""
+
     plugin_id = "hcom"
 
-    def __init__(self):
-        self._manager = FakeManager()
+    def __init__(self, home="/h/.hermes/profiles/work"):
+        self._manager = FakeManager(home)
         self.hooks = {}
+        self.injected = []
+        self.accept_key = True
 
     def register_hook(self, name, fn):
         self.hooks[name] = fn
@@ -64,8 +51,13 @@ class FakeCtx:
     def register_command(self, name, handler, **_):
         self.hooks["/" + name] = handler
 
-    def inject_message(self, *a, **k):
-        raise AssertionError("idle delivery must not use ctx.inject_message (it interrupts)")
+    def inject_message(self, text, role="user", session_key=None, origin=None):
+        self.injected.append((text, session_key, origin))
+        return self.accept_key if session_key else origin is not None
+
+    def take_turn(self):
+        """The gateway runs the next queued turn."""
+        return self.injected.pop(0)[0]
 
 
 class FakeHcom:
@@ -79,8 +71,12 @@ class FakeHcom:
         self.next_id = 100
         self.on_read = None
         self.names = ["kiri"]  # hermes-start answers these in turn, then the last
+        self.refuse = set()  # tokens hermes-start does not know
+        self.launches = []  # what the next sync lists
+        self.starts = []  # (token, session) of every accepted start
         self.held = set()  # event ids sent with --no-wake
         self.lose_ack_replies = 0  # acks that commit but whose reply is lost
+        self.lose_starts = 0  # hermes-start calls that hcom never answers
         self.ack_delay = 0.0
         self.lock = threading.Lock()
 
@@ -98,6 +94,22 @@ class FakeHcom:
         with self.lock:
             at = self.cursors.get(name, 0)
             return [m[:3] for m in self.mail if m[3] == name and m[0] > at]
+
+    def call(self, args, participant=None, refusal=False):
+        if args[:2] == ["hermes-bridge", "sync"]:
+            return {"bridges": [], "launches": self.launches}
+        if args[0] == "hermes-start":
+            session = args[args.index("--session-id") + 1]
+            if self.lose_starts:
+                self.lose_starts -= 1
+                self.calls.append(args)
+                return None
+            if participant.token in self.refuse or (
+                    "--renamed" in args and (participant.token, session) not in self.starts):
+                self.calls.append(args)
+                return {"error": "refused"} if refusal else None
+            self.starts.append((participant.token, session))
+        return self(args)
 
     def __call__(self, args):
         self.calls.append(args)
@@ -158,22 +170,55 @@ def apply_hooks(host):
         setattr(host, name, applied)
 
 
-def make(bind=None, env=None, receipts=True):
-    ctx = FakeCtx()
-    p = plugin.setup(ctx, dict(LAUNCH_ENV, **(env or {})), 4242, {"scrub_vars": ["CLAUDECODE"]})
+def policy(env=None, cwd="/work"):
+    """A session's frozen launch policy, as Hermes stores it."""
+    return json.dumps({"schema": 1, "policy": {
+        "cwd": cwd, "source": "tui",
+        "client_env_json": None if env is None else json.dumps(env)}})
+
+
+def key_of(session_id):
+    return f"agent:work:local:dm:{session_id}"
+
+
+def open_session(host, session_id, env=LAUNCH_ENV, reason="create"):
+    """A client creates (or reopens) a terminal session: Hermes commits its row
+    and policy, then announces it."""
+    with closing(sqlite3.connect(os.path.join(host.home, "state.db"))) as db:
+        db.execute("INSERT OR IGNORE INTO sessions VALUES (?, ?, 'tui', ?)",
+                   (session_id, key_of(session_id), time.time()))
+        db.execute("INSERT OR IGNORE INTO state_meta VALUES (?, ?)",
+                   (plugin.POLICY_KEY + session_id, policy(env)))
+        db.commit()
+    host.on_session_open(session_id=session_id, platform="tui", reason=reason)
+
+
+def add_row(host, session_id, source):
+    """A session of s1's chat: its compacted successor, or a subagent."""
+    with closing(sqlite3.connect(os.path.join(host.home, "state.db"))) as db:
+        db.execute("INSERT INTO sessions VALUES (?, ?, ?, 9)", (session_id, key_of("s1"), source))
+        db.commit()
+
+
+def make(session="s1", receipts=True, env=None, hcom=None):
+    """A gateway, with an `hcom hermes` launch's session open in it."""
+    home = tempfile.mkdtemp(dir=LAUNCH_ENV["HCOM_DIR"])
+    state_db(home)
+    ctx = FakeCtx(home)
+    p = plugin.setup(ctx, dict(env or {}, HCOM_DIR=LAUNCH_ENV["HCOM_DIR"]), {
+        "scrub_vars": ["CLAUDECODE"], "launch_env": [*LAUNCH_ENV],
+        "env": {"HCOM_DIR": LAUNCH_ENV["HCOM_DIR"]}})
     assert p is not None
-    hcom = FakeHcom()
-    p.rpc = lambda args, participant=None, **_: hcom(args)
+    hcom = hcom or FakeHcom()
+    p.rpc = lambda args, participant=None, refusal=False, **_: hcom.call(args, participant, refusal)
     p.start_notify_server = lambda: None
     p.start_threads = lambda: None
     if receipts:
         apply_hooks(p)
-    if bind:
-        sid, surface = bind
-        p.me.kind = surface
-        if surface == "cli":
-            ctx._manager._cli_ref = FakeCli(sid)
-        assert p.me.bind(sid)
+    p.me = None
+    if session:
+        open_session(p, session)
+        p.me = p.launches["pid-1"]
     return p, ctx, hcom
 
 
@@ -215,98 +260,177 @@ def statuses(p):
 
 
 class Gate(unittest.TestCase):
-    def test_scrubs_markers_even_when_inert(self):
-        env = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "x"}
+    def test_a_process_that_is_not_the_gateway_only_loses_foreign_markers(self):
+        env = {"CLAUDECODE": "1", **LAUNCH_ENV}
         ctx = FakeCtx()
-        settings = {"scrub_vars": ["CLAUDECODE", "CLAUDE_CODE_SESSION_ID"]}
-        host = plugin.setup(ctx, env, 1, settings)
-        self.assertEqual(env, {"HCOM_PLUGIN_HOST_PID": "1"})
-        # Not launched by hcom: only a possible gateway, idle without bridges.
-        self.assertIsInstance(host, plugin.GatewayHost)
-        self.assertIn("/hcom", ctx.hooks)
-        host.rpc = lambda *a: self.fail("no hcom call without bridges")
+        host = plugin.setup(ctx, env, {"scrub_vars": ["CLAUDECODE"], "launch_env": [*LAUNCH_ENV]})
+        self.assertEqual(env, LAUNCH_ENV)
+        self.assertEqual(sorted(k for k in ctx.hooks if k[0] != "/"), sorted(plugin.HOOKS))
+        host.rpc = lambda *a, **k: self.fail("no hcom call outside the gateway")
         self.assertIsNone(host.pre_llm_call(session_id="s", user_message="hi"))
         self.assertIsNone(host.transform_tool_result(result="r", session_id="s"))
 
-    def test_only_an_hcom_hermes_launch_binds(self):
-        for env in (
-            {"HCOM_LAUNCHED": "1", "HCOM_PROCESS_ID": "p"},
-            {"HCOM_LAUNCHED": "1", "HCOM_PROCESS_ID": "p", "HCOM_TOOL": "claude"},
-            {"HCOM_PROCESS_ID": "p", "HCOM_TOOL": "hermes"},
-            {"HCOM_LAUNCHED": "1", "HCOM_TOOL": "hermes"},
-        ):
-            self.assertIsInstance(plugin.setup(FakeCtx(), dict(env), 1, {}), plugin.GatewayHost, env)
-        ctx = FakeCtx()
-        self.assertIsNotNone(plugin.setup(ctx, dict(LAUNCH_ENV), 1, {}))
-        self.assertIn("pre_tool_call", ctx.hooks)
-        self.assertNotIn("post_tool_call", ctx.hooks)
+    def test_the_gateway_sheds_the_identity_of_whoever_started_it(self):
+        # A client hcom launched can start the shared gateway with its own env.
+        env = dict(LAUNCH_ENV, PATH="/bin")
+        host = plugin.setup(FakeCtx(), env, {"launch_env": [*LAUNCH_ENV]})
+        host.start_threads = lambda: None
+        host.serve()
+        self.assertEqual(env, {"PATH": "/bin", "HCOM_DIR": LAUNCH_ENV["HCOM_DIR"],
+                               "HCOM_PLUGIN_HOST_PID": str(os.getpid())})
+        self.assertNotIn("HCOM_PROCESS_ID", host.env)
 
-    def test_pid_claim_keeps_nested_processes_inert(self):
-        env = dict(LAUNCH_ENV)
-        self.assertTrue(plugin.claim_host(env, 10))
-        self.assertEqual(env["HCOM_PLUGIN_HOST_PID"], "10")
-        self.assertTrue(plugin.claim_host(env, 10), "same process may re-register")
-        # A child (nested hermes, `hermes plugins ...`) inherits the claim.
-        self.assertIsNone(plugin.setup(FakeCtx(), dict(env), 11, {}))
-
-    def test_host_isolation_stays_inert_and_says_why(self):
-        env = dict(LAUNCH_ENV, HERMES_PLUGIN_HOST_PROCESS="1")
+    def test_out_of_process_plugins_stay_inert(self):
         ctx = FakeCtx()
-        self.assertIsNone(plugin.setup(ctx, env, 50, {}))
+        self.assertIsNone(plugin.setup(ctx, {"HERMES_PLUGIN_HOST_PROCESS": "1"}, {}))
         self.assertEqual(ctx.hooks, {})
-        self.assertNotIn("HCOM_PLUGIN_HOST_PID", env)
-        with open(os.path.join(env["HCOM_DIR"], ".tmp", "logs", "hcom.log")) as f:
-            self.assertIn("plugins.isolation: in_process", f.read())
+
+    def test_the_manifest_lists_every_hook(self):
+        with open(os.path.join(ROOT, "src", "hermes_plugin", "plugin.yaml")) as f:
+            listed = [line[4:].strip() for line in f if line.startswith("  - ")]
+        self.assertEqual(listed, list(plugin.HOOKS))
 
 
 class Binding(unittest.TestCase):
-    def test_cli_binds_when_the_repl_attaches(self):
+    def test_a_launch_binds_when_its_session_opens(self):
         p, ctx, hcom = make()
-        ctx._manager._cli_ref = FakeCli("s1")
-        p.me.watch_cli()
-        self.assertEqual((p.me.name, p.me.session_id, p.me.kind), ("kiri", "s1", "cli"))
+        self.assertEqual((p.me.name, p.me.session_id, p.me.session_key), ("kiri", "s1", key_of("s1")))
         start = hcom.commands("hermes-start")[0]
-        self.assertEqual(start[start.index("--session-id") + 1], "s1")
-        self.assertEqual(
-            start[start.index("--transcript-path") + 1], "/h/.hermes/profiles/work/state.db"
-        )
+        self.assertEqual(start[1:7], ["--session-id", "s1", "--cwd", "/work", "--transcript-path",
+                                      os.path.join(p.home, "state.db")])
+        self.assertEqual(p.me.env["HCOM_PROCESS_ID"], "pid-1", "RPCs present the launch's token")
 
-    def test_quiet_one_shot_never_binds(self):
+    def test_only_an_hcom_hermes_launch_binds(self):
+        p, ctx, hcom = make(session=None)
+        for n, env in enumerate((
+            None, {},
+            {"HCOM_LAUNCHED": "1", "HCOM_PROCESS_ID": "p"},
+            {"HCOM_LAUNCHED": "1", "HCOM_PROCESS_ID": "p", "HCOM_TOOL": "claude"},
+            {"HCOM_PROCESS_ID": "p", "HCOM_TOOL": "hermes"},
+            # Hermes started from an agent's own terminal inherits its token.
+            dict(LAUNCH_ENV, HCOM_PLUGIN_HOST_PID="77"),
+        )):
+            open_session(p, f"other-{n}", env)
+        p.on_session_open(session_id="no-such-row", reason="create")
+        self.assertEqual((p.launches, hcom.calls), ({}, []))
+
+    def test_launches_share_the_gateway_without_mixing_mail(self):
         p, ctx, hcom = make()
-        cli = FakeCli("s1")
-        cli._single_query_mode = True
-        ctx._manager._cli_ref = cli
-        p.me.watch_cli()
-        self.assertIsNone(p.me.name)
-        self.assertEqual(hcom.calls, [])
+        hcom.names = ["sora"]
+        open_session(p, "s2", dict(LAUNCH_ENV, HCOM_PROCESS_ID="pid-2"))
+        self.assertEqual({t: x.name for t, x in p.launches.items()}, {"pid-1": "kiri", "pid-2": "sora"})
+        hcom.send("for sora", to="sora")
+        for launch in p.launches.values():
+            launch.tick()
+        self.assertEqual([key for _, key, _ in ctx.injected], [key_of("s2")])
+        self.assertIn("boot", p.pre_llm_call(session_id="s1", user_message="hi")["context"])
+        self.assertTrue(p.launches["pid-1"].busy)
+        self.assertFalse(p.launches["pid-2"].busy)
 
-    def test_tui_binds_on_session_build_and_queues_through_its_injector(self):
+    def test_a_new_session_rebinds_and_bootstraps_again(self):
         p, ctx, hcom = make()
-        p.on_session_reset(session_id="t1", platform="tui", reason=None)
-        self.assertEqual((p.me.name, p.me.kind), ("kiri", "tui"))
-        hcom.send("hello")
-        p.me.tick()
-        key, text, plugin_id = ctx._manager.tui[0]
-        self.assertEqual((key, plugin_id), ("t1", "hcom"))
-        self.assertIn("hello", text)
-
-    def test_cli_new_session_rebinds_and_bootstraps_again(self):
-        p, ctx, hcom = make(bind=("s1", "cli"))
         self.assertIn("boot", p.pre_llm_call(session_id="s1", user_message="hi")["context"])
         self.assertIsNone(p.pre_llm_call(session_id="s1", user_message="again"))
-        p.on_session_end(session_id="s1")
-        p.on_session_finalize(session_id="s1", reason="session_boundary")
-        self.assertEqual(hcom.commands("hermes-stop"), [])
-        ctx._manager._cli_ref.session_id = "s2"
-        p.on_session_reset(session_id="s2", platform="cli", reason="new_session")
-        self.assertEqual(p.me.session_id, "s2")
-        self.assertEqual(len(hcom.commands("hermes-start")), 2)
+        p.on_session_finalize(session_id="s1", reason="new_session")
+        open_session(p, "s2")
+        self.assertEqual((p.me.session_id, p.me.session_key), ("s2", key_of("s2")))
+        self.assertEqual(len(p.launches), 1)
         self.assertIn("boot", p.pre_llm_call(session_id="s2", user_message="x")["context"])
+
+    def test_a_second_viewer_does_not_disturb_a_running_turn(self):
+        p, ctx, hcom = make()
+        p.pre_llm_call(session_id="s1", user_message="go")
+        open_session(p, "s1", reason="resume")
+        self.assertIn("--renamed", hcom.commands("hermes-start")[-1], "reports no status")
+        self.assertEqual(len(hcom.commands("hermes-start")), 2)
+        self.assertTrue(p.me.busy)
+
+    def test_a_lost_reply_does_not_restart_a_running_turn(self):
+        p, ctx, hcom = make()
+        p.pre_llm_call(session_id="s1", user_message="go")
+        for lost, bound in ((1, True), (2, False)):
+            hcom.lose_starts, hcom.calls = lost, []
+            self.assertEqual(p.me.bind("s1", p.me.session_key, p.me.cwd), bound)
+            starts = hcom.commands("hermes-start")
+            self.assertEqual(len(starts), 2)
+            self.assertTrue(all("--renamed" in c for c in starts), "a plain start reports listening")
+        self.assertTrue(p.me.busy)
+
+    def test_a_late_recovery_does_not_undo_a_new_session(self):
+        p, ctx, hcom = make()
+        facts = p.local_session("s1")  # what a sync read just before /new
+        open_session(p, "s2")
+        p.attach("s1", facts, "pid-1")
+        self.assertEqual(p.launches["pid-1"].session_id, "s2")
+
+    def test_a_failed_attach_is_retried_by_the_next_sync(self):
+        p, ctx, hcom = make(session=None)
+        hcom.launches = [{"name": "kiri", "token": "pid-9", "session_id": "old", "bound": False}]
+        open_session(p, "old", None, reason="resume")
+        hcom.lose_starts = 1
+        p.sync()
+        self.assertEqual(p.launches, {})
+        p.sync()
+        self.assertEqual(p.launches["pid-9"].session_id, "old")
+        self.assertEqual(p.opened, {})
+
+    def test_a_compacted_session_keeps_its_launch(self):
+        p, ctx, hcom = make()
+        add_row(p, "s1b", "tui")
+        p.pre_llm_call(session_id="s1b", user_message="go")
+        self.assertEqual(p.me.session_id, "s1b")
+        self.assertEqual(hcom.commands("hermes-start")[-1][2], "s1b")
+
+    def test_a_resumed_session_without_a_token_is_matched_by_hcom(self):
+        p, ctx, hcom = make(session=None)
+        hcom.launches = [{"name": "kiri", "token": "pid-9", "session_id": "old", "bound": False}]
+        self.assertTrue(p.sync())
+        self.assertEqual(p.launches, {}, "not ready before its client opened the session")
+        open_session(p, "old", None, reason="resume")
+        self.assertTrue(p.beat.is_set(), "asks hcom at once")
+        p.sync()
+        self.assertEqual(p.launches["pid-9"].session_id, "old")
+        self.assertEqual(p.opened, {})
+
+    def test_sync_picks_up_launches_this_copy_missed(self):
+        p, ctx, hcom = make(session=None)
+        hook, p.on_session_open = p.on_session_open, lambda **_: None
+        open_session(p, "s1")  # opened just before this copy was loaded
+        open_session(p, "s2", dict(LAUNCH_ENV, HCOM_PROCESS_ID="pid-2"))
+        p.on_session_open = hook
+        hcom.starts.append(("pid-2", "s2"))
+        hcom.names = ["kiri", "sora"]
+        hcom.launches = [
+            {"name": "kiri", "token": "pid-1", "session_id": None, "bound": False},
+            {"name": "sora", "token": "pid-2", "session_id": "s2", "bound": True},
+            {"name": "vela", "token": "pid-3", "session_id": None, "bound": False},  # elsewhere
+        ]
+        p.sync()
+        self.assertEqual({t: x.session_id for t, x in p.launches.items()}, {"pid-1": "s1", "pid-2": "s2"})
+        calls = len(hcom.calls)
+        p.sync()
+        self.assertEqual(len(hcom.calls), calls, "served launches are left alone")
+
+    def test_a_reload_keeps_the_launch_its_turn_and_its_mail(self):
+        p, ctx, hcom = make()
+        eid = hcom.send("ping")
+        p.me.tick()
+        rec = p.me.out
+        new, _, _ = make(session=None, hcom=hcom)
+        new.home, new.ctx = p.home, ctx
+        new.serve()
+        launch = new.launches["pid-1"]
+        self.assertTrue(p.stopped)
+        self.assertIs(launch.out, rec)
+        self.assertIsNone(p.pre_llm_call(session_id="s1", user_message=rec.text))
+        new.pre_llm_call(session_id="s1", user_message=rec.text)
+        self.assertEqual(hcom.cursor, eid)
+        self.assertEqual(len(ctx.injected), 1, "one copy")
 
 
 class Detach(unittest.TestCase):
     def detached(self):
-        p, ctx, hcom = make(bind=("s1", "cli"))
+        p, ctx, hcom = make()
         fake = p.rpc
         del p.rpc  # the real wrapper, over a fake hcom binary
         with hcom_binary('{"error": "kiri is not attached to this process"}'):
@@ -314,43 +438,89 @@ class Detach(unittest.TestCase):
         p.rpc = fake
         return p, ctx, hcom
 
-    def test_a_killed_or_resumed_identity_never_binds_again(self):
+    def test_a_stopped_agent_is_dropped_until_its_session_opens_again(self):
         p, ctx, hcom = self.detached()
         self.assertTrue(p.me.detached)
-        starts = len(hcom.commands("hermes-start"))
-        ctx._manager._cli_ref.session_id = "s2"
-        p.on_session_reset(session_id="s2", platform="cli")
-        p.on_session_start(session_id="s2")
-        p.pre_llm_call(session_id="s2", user_message="x")
-        self.assertFalse(p.me.bind("s3"))
-        self.assertEqual(len(hcom.commands("hermes-start")), starts)
+        self.assertEqual(p.launches, {})
         hcom.send("late")
         p.me.tick()
+        self.assertIsNone(p.pre_llm_call(session_id="s1", user_message="x"))
         self.assertIsNone(p.transform_tool_result(result="r", session_id="s1"))
-        self.assertTrue(ctx._manager._cli_ref._pending_input.empty())
-        self.assertEqual(hcom.cursor, 0)
+        self.assertEqual((ctx.injected, hcom.cursor), ([], 0))
+        # `hcom r`: the same session, still carrying the first launch's token.
+        open_session(p, "s1", reason="resume")
+        self.assertIsNot(p.launches["pid-1"], p.me)
+        p.launches["pid-1"].tick()
+        self.assertIn("late", ctx.take_turn())
 
-    def test_a_failed_first_bind_is_retried(self):
+    def killed(self, reply):
         p, ctx, hcom = make()
+        self.addCleanup(setattr, plugin, "session_env", plugin.session_env)
+        plugin.session_env = lambda: {"HERMES_SESSION_KEY": key_of("s1")}
+        p.pre_llm_call(session_id="s1", user_message="go")
         fake = p.rpc
-        p.rpc = lambda args, participant=None, **_: None
-        self.assertFalse(p.me.bind("s1"))
-        self.assertFalse(p.me.detached)
+        del p.rpc
+        p.me.notify()  # hcom wakes the plugin after it drops the agent
+        with hcom_binary(reply):
+            p.me.tick()
         p.rpc = fake
-        self.assertTrue(p.me.bind("s1"))
+        return p, p.pre_tool_call(tool_name="terminal", args={}, session_id="s1")
+
+    def test_a_killed_agent_runs_no_more_tools(self):
+        # The turn runs in the gateway: killing the client does not end it.
+        p, verdict = self.killed('{"error": "kiri is not attached to this process", "killed": true}')
+        self.assertEqual(verdict["action"], "block")
+        self.assertEqual(p.pre_tool_call(tool_name="x", session_id="delegate")["action"], "block")
+        add_row(p, "delegate", "subagent")
+        p.on_session_end(session_id="delegate")
+        self.assertIsNotNone(p.pre_tool_call(tool_name="x", session_id="s1"))
+        p.on_session_end(session_id="s1")
+        self.assertIsNone(p.pre_tool_call(tool_name="x", session_id="s1"), "that turn only")
+
+    def test_a_killed_turn_can_end_under_a_compacted_session(self):
+        for done in ("on_session_end", "on_session_open"):  # it ended, or `hcom r`
+            p, _ = self.killed('{"error": "kiri is not attached to this process", "killed": true}')
+            add_row(p, "s1b", "tui")
+            getattr(p, done)(session_id="s1b")
+            self.assertIsNone(p.pre_tool_call(tool_name="x", session_id="s1b"), done)
+
+    def test_reopening_a_killed_session_lets_it_work(self):
+        p, _ = self.killed('{"error": "kiri is not attached to this process", "killed": true}')
+        open_session(p, "s1", reason="resume")
+        self.assertIsNone(p.pre_tool_call(tool_name="x", session_id="s1"))
+
+    def test_an_agent_that_only_left_hcom_keeps_working(self):
+        p, verdict = self.killed('{"error": "kiri is not attached to this process", "killed": false}')
+        self.assertIsNone(verdict)
+        self.assertEqual(p.launches, {})
+
+    def test_a_token_hcom_does_not_know_serves_nothing(self):
+        p, ctx, hcom = make(session=None)
+        hcom.refuse.add("pid-1")
+        open_session(p, "s1", reason="resume")  # reopened by hand, long after
+        self.assertEqual(p.launches, {})
+        hcom.refuse.clear()
+        open_session(p, "s1", reason="resume")
+        self.assertEqual(p.launches["pid-1"].name, "kiri")
+
+    def test_a_kill_not_yet_noticed_does_not_block_the_resume(self):
+        p, ctx, hcom = make()
+        hcom.starts.clear()  # hcom dropped the launch; nothing polled since
+        open_session(p, "s1", reason="resume")
+        self.assertEqual([("--renamed" in c) for c in hcom.commands("hermes-start")],
+                         [False, True, False])
 
 
 class Delivery(unittest.TestCase):
     def test_idle_delivery_queues_for_the_next_turn_and_acks_on_admission(self):
-        p, ctx, hcom = make(bind=("s1", "cli"))
-        cli = ctx._manager._cli_ref
+        p, ctx, hcom = make()
         eid = hcom.send("ping")
         p.me.tick()
-        text = cli.take_turn()
+        text = ctx.take_turn()
         self.assertEqual(text, f"<hcom>[new message #{eid}] luna -> kiri: ping</hcom>")
         self.assertEqual(hcom.cursor, 0, "not acked on hand-off")
         p.me.tick()
-        self.assertTrue(cli._pending_input.empty(), "one delivery in flight")
+        self.assertFalse(ctx.injected, "one delivery in flight")
         out = p.pre_llm_call(session_id="s1", user_message=text)
         self.assertEqual(hcom.cursor, eid)
         self.assertIsNone(p.me.out)
@@ -359,10 +529,10 @@ class Delivery(unittest.TestCase):
                        "--detail", ""], statuses(p))
 
     def test_admission_is_the_exact_text(self):
-        p, ctx, hcom = make(bind=("s1", "cli"))
+        p, ctx, hcom = make()
         hcom.send("ping")
         p.me.tick()
-        text = ctx._manager._cli_ref.take_turn()
+        text = ctx.take_turn()
         for prompt in (f"x{text}", f"{text} ", f"quote: '{text}'",
                        [{"type": "text", "text": f"see {text}"}]):
             p.pre_llm_call(session_id="s1", user_message=prompt)
@@ -374,80 +544,33 @@ class Delivery(unittest.TestCase):
     def test_a_photo_turn_carrying_the_batch_admits_it(self):
         # Hermes passes multimodal turns through as a list of parts.
         p, ctx, hcom = make()
-        p.on_session_reset(session_id="t1", platform="tui")
         eid = hcom.send("ping")
         p.me.tick()
-        text = ctx._manager.tui[0][1]
+        text = ctx.injected[0][0]
         photo = [{"type": "text", "text": f"look\n\n{text}"},
                  {"type": "image_url", "image_url": {"url": "x"}}]
-        p.pre_llm_call(session_id="t1", user_message=photo)
+        p.pre_llm_call(session_id="s1", user_message=photo)
         self.assertEqual(hcom.cursor, eid)
         self.assertIsNone(p.me.out)
 
     def test_an_unrecognized_turn_start_is_confirmed_from_persisted_rows(self):
-        home = tempfile.mkdtemp(dir=LAUNCH_ENV["HCOM_DIR"])
         p, ctx, hcom = make()
-        p.home = home
-        p.on_session_reset(session_id="t1", platform="tui")
         eid = hcom.send("ping")
         p.me.tick()
-        state_db(home, sessions=[("t1", None, "tui")], user_rows=[("t1", ctx._manager.tui[0][1])])
+        state_db(p.home, user_rows=[("s1", ctx.injected[0][0])])
         p.me.tick()
         self.assertEqual(hcom.cursor, eid, "acked, not held until the session ends")
         self.assertIsNone(p.me.out)
 
-    def test_delayed_admission_past_grace_delivers_one_copy(self):
-        # The /new confirmation (or a clarify) holds the CLI queue.
-        p, ctx, hcom = make(bind=("s1", "cli"))
-        cli = ctx._manager._cli_ref
-        hcom.send("ping")
-        p.me.tick()
-        p.me.out.sent_at -= plugin.ADMIT_GRACE + plugin.PENDING_POLL + 1
-        p.me.last_poll -= plugin.PENDING_POLL + 1
-        p.me.notify()
-        p.me.tick()
-        p.me.tick()
-        self.assertEqual(cli._pending_input.qsize(), 1, "still held: never released")
-        # The modal resolves into a new session whose first turn is the delivery.
-        p.on_session_finalize(session_id="s1", reason="session_boundary")
-        cli.session_id = "s2"
-        p.on_session_reset(session_id="s2", platform="cli", reason="new_session")
-        p.me.tick()
-        text = cli.take_turn()
-        self.assertTrue(cli._pending_input.empty())
-        p.me.tick()  # between the REPL dequeuing it and the turn starting
-        out = p.pre_llm_call(session_id="s2", user_message=text)
-        self.assertNotIn("ping", out["context"], "not also delivered as turn context")
-        self.assertEqual(hcom.cursor, 101)
-        p.on_session_end(session_id="s2")
-        p.me.tick()
-        self.assertTrue(cli._pending_input.empty(), "no second copy")
-
-    def test_delivery_dequeued_across_new_session_is_admitted_once(self):
-        # Live order: the REPL takes the queued text, the /new confirmation
-        # switches sessions, then the text runs as the new session's first turn.
-        p, ctx, hcom = make(bind=("s1", "cli"))
-        cli = ctx._manager._cli_ref
-        hcom.send("ping")
-        p.me.tick()
-        p.me.out.sent_at -= plugin.ADMIT_GRACE + 1
-        text = cli.take_turn()
-        p.on_session_finalize(session_id="s1", reason="session_boundary")
-        cli.session_id = "s2"
-        p.on_session_reset(session_id="s2", platform="cli", reason="new_session")
-        p.me.tick()
-        out = p.pre_llm_call(session_id="s2", user_message=text)
-        self.assertNotIn("ping", out["context"], "not also delivered as turn context")
-        self.assertEqual(hcom.cursor, 101)
-        self.assertIsNone(p.me.out)
-        self.assertTrue(cli._pending_input.empty(), "no second copy")
-
     def test_unadmitted_delivery_hermes_dropped_is_released_not_acked(self):
-        p, ctx, hcom = make(bind=("s1", "cli"))
+        p, ctx, hcom = make()
         hcom.send("ping")
         p.me.tick()
-        ctx._manager._cli_ref.take_turn()  # the REPL took it, then no turn ran
+        ctx.take_turn()  # the gateway took it, then no turn ran
         p.me.out.sent_at -= plugin.ADMIT_GRACE + 1
+        p.me.tick()
+        self.assertIsNotNone(p.me.out, "the gateway may still hold it")
+        p.me.out.sent_at -= plugin.HAND_OFF_GRACE
         p.me.tick()
         self.assertIsNone(p.me.out)
         self.assertEqual(hcom.cursor, 0)
@@ -456,28 +579,39 @@ class Delivery(unittest.TestCase):
         self.assertIsNotNone(p.me.out, "redelivered on the next poll")
 
     def test_never_queues_while_a_turn_runs(self):
-        p, ctx, hcom = make(bind=("s1", "cli"))
-        cli = ctx._manager._cli_ref
-        hcom.send("ping")
-        cli._agent_running = True
-        p.me.tick()
-        self.assertTrue(cli._pending_input.empty())
-        p.pre_llm_call(session_id="s1", user_message="user prompt")  # takes the mail
+        p, ctx, hcom = make()
+        p.pre_llm_call(session_id="s1", user_message="user prompt")
         hcom.send("pong")
         p.me.notify()
-        cli._agent_running = False
         p.me.tick()
-        self.assertTrue(cli._pending_input.empty(), "own busy flag holds until on_session_end")
+        self.assertEqual(ctx.injected, [])
         p.on_session_end(session_id="s1")
-        cli._agent_running = True  # lags on_session_end
         p.me.tick()
-        self.assertTrue(cli._pending_input.empty())
-        cli._agent_running = False
+        self.assertIn("pong", ctx.take_turn())
+
+    def test_a_batch_stays_with_the_session_and_mailbox_it_was_read_for(self):
+        p, ctx, hcom = make()
+        old = hcom.send("for kiri")
         p.me.tick()
-        self.assertIn("pong", cli.take_turn())
+        text = ctx.take_turn()
+        hcom.names = ["sora"]
+        open_session(p, "s2")  # /new: another conversation, another agent
+        self.assertEqual((p.me.name, p.me.out), ("sora", None))
+        p.pre_llm_call(session_id="s2", user_message=text)
+        acks = [c for c in hcom.commands("hermes-read") if "--ack" in c]
+        self.assertFalse(any(c[2] == "sora" and c[-1] == str(old) for c in acks), acks)
+
+    def test_stale_reads_are_dropped_after_a_session_change(self):
+        p, ctx, hcom = make()
+        hcom.send("ping")
+        hcom.on_read = lambda: open_session(p, "s2")  # /new, mid-read
+        p.me.tick()
+        self.assertEqual((ctx.injected, hcom.cursor), ([], 0), "the old session's read is dropped")
+        p.me.tick()
+        self.assertEqual(ctx.injected[0][1], key_of("s2"))
 
     def test_turn_start_and_mid_turn_deliveries_ack_after_host_applies_them(self):
-        p, ctx, hcom = make(bind=("s1", "cli"))
+        p, ctx, hcom = make()
         first = hcom.send("one")
         out = p.pre_llm_call(session_id="s1", user_message="do work")
         self.assertIn("luna -> kiri: one", out["context"])
@@ -499,13 +633,13 @@ class Delivery(unittest.TestCase):
             lambda p: p.pre_llm_call(session_id="s1", user_message="go")["context"],
             lambda p: p.transform_tool_result(result="ok", session_id="s1"),
         ):
-            p, ctx, hcom = make(bind=("s1", "cli"))
+            p, ctx, hcom = make()
             p.me.bootstrap = None
             sent = hcom.send("fyi")
             hcom.held.add(sent)
             p.me.notify()
             p.me.tick()
-            self.assertTrue(ctx._manager._cli_ref._pending_input.empty())
+            self.assertFalse(ctx.injected)
             self.assertEqual(hcom.cursor, 0)
             reads = len(hcom.commands("hermes-read"))
             p.me.tick()
@@ -514,7 +648,7 @@ class Delivery(unittest.TestCase):
             self.assertEqual(hcom.cursor, sent)
 
     def test_wake_during_read_is_not_lost(self):
-        p, ctx, hcom = make(bind=("s1", "cli"))
+        p, ctx, hcom = make()
         hcom.send("one")
         p.me.notify()
 
@@ -531,7 +665,7 @@ class Delivery(unittest.TestCase):
         self.assertIn("two", out)
 
     def test_threaded_wakes_drain_every_message(self):
-        p, ctx, hcom = make(bind=("s1", "cli"))
+        p, ctx, hcom = make()
         p.pre_llm_call(session_id="s1", user_message="go")
         done = threading.Event()
 
@@ -555,31 +689,13 @@ class Delivery(unittest.TestCase):
         for i in range(20):
             self.assertEqual(joined.count(f"kiri: m{i}<") + joined.count(f"kiri: m{i} |"), 1, i)
 
-    def test_stale_reads_are_dropped_after_a_session_change(self):
-        p, ctx, hcom = make(bind=("s1", "cli"))
-        cli = ctx._manager._cli_ref
-        hcom.send("ping")
-
-        def new_session():  # /new lands while the idle read is in flight
-            p.on_session_finalize(session_id="s1", reason="session_boundary")
-            cli.session_id = "s2"
-            p.on_session_reset(session_id="s2", platform="cli")
-
-        hcom.on_read = new_session
-        p.me.tick()
-        self.assertTrue(cli._pending_input.empty(), "the old session's read is dropped")
-        self.assertEqual(hcom.cursor, 0)
-        p.me.tick()
-        self.assertIn("ping", cli.take_turn())
-
     def test_rejected_hand_off_is_retried_on_the_next_wake_or_poll(self):
         p, ctx, hcom = make()
-        p.on_session_reset(session_id="t1", platform="tui")
-        ctx._manager.accept = False
+        ctx.accept_key = False
         hcom.send("ping")
         p.me.tick()
         self.assertIsNone(p.me.out)
-        ctx._manager.accept = True
+        ctx.accept_key = True
         p.me.tick()
         self.assertIsNone(p.me.out, "not re-sent every reconcile tick")
         self.assertEqual(hcom.cursor, 0, "still unread")
@@ -588,7 +704,7 @@ class Delivery(unittest.TestCase):
         self.assertIsNotNone(p.me.out)
 
     def test_batches_drain_in_order(self):
-        p, ctx, hcom = make(bind=("s1", "cli"))
+        p, ctx, hcom = make()
         ids = [hcom.send(f"m{i}") for i in range(3)]
         out = p.transform_tool_result(result="r", session_id="s1")
         self.assertIn("[2 new messages]", out)
@@ -598,7 +714,7 @@ class Delivery(unittest.TestCase):
         self.assertEqual(hcom.cursor, ids[-1])
 
     def test_subagent_hooks_are_ignored(self):
-        p, ctx, hcom = make(bind=("s1", "cli"))
+        p, ctx, hcom = make()
         self.assertIsNone(p.pre_llm_call(session_id="sub-1", user_message="task"))
         self.assertFalse(p.me.busy)
         p.pre_llm_call(session_id="s1", user_message="go")
@@ -609,7 +725,7 @@ class Delivery(unittest.TestCase):
 
 class Outstanding(unittest.TestCase):
     def test_callbacks_wait_for_selected_context_before_ack(self):
-        p, ctx, hcom = make(bind=("s1", "cli"), receipts=False)
+        p, ctx, hcom = make(receipts=False)
         first = hcom.send("context mail")
         out = p.pre_llm_call(session_id="s1", user_message="human")
         self.assertEqual(hcom.cursor, 0)
@@ -631,7 +747,7 @@ class Outstanding(unittest.TestCase):
         self.assertEqual(hcom.cursor, second)
 
     def test_dropped_output_is_released_after_turn_without_ack(self):
-        p, ctx, hcom = make(bind=("s1", "cli"), receipts=False)
+        p, ctx, hcom = make(receipts=False)
         eid = hcom.send("not accepted")
         p.pre_llm_call(session_id="s1", user_message="human")
         p.on_session_end(session_id="s1")
@@ -641,11 +757,11 @@ class Outstanding(unittest.TestCase):
         self.assertEqual(hcom.cursor, 0)
         p.me.notify()
         p.me.tick()
-        self.assertIn("not accepted", ctx._manager._cli_ref.take_turn())
+        self.assertIn("not accepted", ctx.take_turn())
         self.assertEqual(p.me.out.ack_id, eid)
 
     def test_a_lost_ack_reply_never_loses_the_mail(self):
-        p, ctx, hcom = make(bind=("s1", "cli"))
+        p, ctx, hcom = make()
         p.pre_llm_call(session_id="s1", user_message="go")
         eid = hcom.send("one")
         p.me.notify()
@@ -664,10 +780,10 @@ class Outstanding(unittest.TestCase):
         self.assertIn("two", out)
 
     def test_a_lost_ack_after_admission_is_retried(self):
-        p, ctx, hcom = make(bind=("s1", "cli"))
+        p, ctx, hcom = make()
         eid = hcom.send("ping")
         p.me.tick()
-        text = ctx._manager._cli_ref.take_turn()
+        text = ctx.take_turn()
         hcom.lose_ack_replies = 1
         p.pre_llm_call(session_id="s1", user_message=text)
         self.assertEqual(p.me.out.state, "admitted")
@@ -675,52 +791,10 @@ class Outstanding(unittest.TestCase):
         p.me.tick()
         self.assertIsNone(p.me.out)
         self.assertEqual(hcom.cursor, eid)
-        self.assertTrue(ctx._manager._cli_ref._pending_input.empty(), "not handed off again")
-
-    def test_rebind_to_another_identity_never_acks_its_mailbox(self):
-        p, ctx, hcom = make(bind=("s1", "cli"))
-        cli = ctx._manager._cli_ref
-        hcom.names = ["sora"]
-        old = hcom.send("for kiri")
-        p.me.tick()
-        text = cli.take_turn()
-        # In-process /resume into a session another identity owns.
-        cli.session_id = "s9"
-        p.on_session_reset(session_id="s9", platform="cli")
-        self.assertEqual(p.me.name, "sora")
-        self.assertIsNone(p.me.out, "kiri's batch is not carried into sora")
-        p.pre_llm_call(session_id="s9", user_message=text)
-        acks = [c for c in hcom.commands("hermes-read") if "--ack" in c]
-        self.assertFalse(any(c[2] == "sora" and c[-1] == str(old) for c in acks), acks)
-
-    def test_same_identity_new_session_keeps_the_batch(self):
-        p, ctx, hcom = make(bind=("s1", "cli"))
-        cli = ctx._manager._cli_ref
-        hcom.send("ping")
-        p.me.tick()
-        rec = p.me.out
-        cli.session_id = "s2"
-        p.on_session_reset(session_id="s2", platform="cli")
-        self.assertIs(p.me.out, rec)
-        self.assertEqual((rec.owner, rec.target), ("kiri", "s2"))
-
-    def test_hand_off_routes_to_the_session_it_was_read_for(self):
-        p, ctx, hcom = make()
-        p.on_session_reset(session_id="t1", platform="tui")
-        hcom.send("ping")
-        real_read = p.me.read
-
-        def read_then_reset(op, state):  # a TUI reset lands right after the read
-            rec = real_read(op, state)
-            p.me.session_id = "t2"
-            return rec
-
-        p.me.read = read_then_reset
-        p.me.tick()
-        self.assertEqual(ctx._manager.tui[0][0], "t1")
+        self.assertFalse(ctx.injected, "not handed off again")
 
     def test_acks_are_serialized(self):
-        p, ctx, hcom = make(bind=("s1", "cli"))
+        p, ctx, hcom = make()
         hcom.send("ping")
         p.me.tick()
         rec = p.me.out
@@ -734,51 +808,23 @@ class Outstanding(unittest.TestCase):
         self.assertEqual(len([c for c in hcom.commands("hermes-read") if "--ack" in c]), 1)
 
 
-class TuiQueue(unittest.TestCase):
-    """The TUI merges text queued behind a busy turn: earlier + "\n\n" + later
+class Merged(unittest.TestCase):
+    """The gateway merges text queued behind a busy turn: earlier + "\n\n" + later
     (tui_gateway/session_auto_continue.py)."""
 
     def test_a_merged_prompt_admits_the_batch_once(self):
         p, ctx, hcom = make()
-        p.on_session_reset(session_id="t1", platform="tui")
         eid = hcom.send("ping")
         p.me.tick()
-        text = ctx._manager.tui[0][1]
+        text = ctx.injected[0][0]
         for merged in (f"human first\n\n{text}", f"{text}\n\nhuman after",
                        f"a\n\n{text}\n\nb"):
             self.assertTrue(plugin.carries(merged, text), merged)
         for quoted in (f"see: {text}", f"{text}!", f"'{text}'\n\nx", text[:-1]):
             self.assertFalse(plugin.carries(quoted, text), quoted)
-        out = p.pre_llm_call(session_id="t1", user_message=f"human first\n\n{text}")
+        out = p.pre_llm_call(session_id="s1", user_message=f"human first\n\n{text}")
         self.assertEqual(hcom.cursor, eid)
         self.assertNotIn("ping", out["context"] if out else "")
-
-    def test_a_tui_hand_off_waits_for_its_turn(self):
-        p, ctx, hcom = make()
-        p.on_session_reset(session_id="t1", platform="tui")
-        hcom.send("ping")
-        p.me.tick()
-        p.me.out.sent_at -= plugin.ADMIT_GRACE * 10
-        p.me.tick()
-        self.assertIsNotNone(p.me.out, "not released while the TUI may still hold it")
-        self.assertEqual(len(ctx._manager.tui), 1)
-        p.on_session_finalize(session_id="t1", reason=None)
-        self.assertIsNone(p.me.out)
-
-
-class FakeGatewayCtx(FakeCtx):
-    """A multiplexed gateway: public inject_message by session key or origin."""
-
-    def __init__(self):
-        super().__init__()
-        self._manager.has_gateway_message_injector = True
-        self._manager.has_tui_message_injector = False
-        self.injected = []
-        self.accept_key = True
-
-    def inject_message(self, text, role="user", session_key=None, origin=None):
-        self.injected.append((text, session_key, origin))
-        return self.accept_key if session_key else origin is not None
 
 
 CHAT = {"HERMES_SESSION_KEY": "agent:work:irc:dm:anno", "HERMES_SESSION_ID": "g1",
@@ -849,10 +895,10 @@ class FakeDelegation:
 
 
 def gateway(chat=None, hcom=None, joined=True, home=None, receipts=True):
-    ctx = FakeGatewayCtx()
+    ctx = FakeCtx()
     env = {"HCOM_DIR": LAUNCH_ENV["HCOM_DIR"]}
-    host = plugin.setup(ctx, env, 4242, {})
-    assert isinstance(host, plugin.GatewayHost)
+    host = plugin.setup(ctx, env, {})
+    assert host is not None
     hcom = hcom or FakeBridgeHcom()
     host.rpc = lambda args, participant=None, **_: hcom.call(
         args, getattr(participant, "env", None) or host.env, participant)
@@ -871,15 +917,16 @@ def gateway(chat=None, hcom=None, joined=True, home=None, receipts=True):
 
 def state_db(home, sessions=(), user_rows=()):
     """A profile state.db with the columns the plugin reads."""
-    import sqlite3
     os.makedirs(home, exist_ok=True)
-    db = sqlite3.connect(os.path.join(home, "state.db"))
-    db.executescript("CREATE TABLE sessions (id TEXT PRIMARY KEY, session_key TEXT, source TEXT);"
-                     "CREATE TABLE messages (session_id TEXT, role TEXT, content TEXT);")
-    db.executemany("INSERT INTO sessions VALUES (?, ?, ?)", sessions)
-    db.executemany("INSERT INTO messages VALUES (?, 'user', ?)", user_rows)
-    db.commit()
-    db.close()
+    with closing(sqlite3.connect(os.path.join(home, "state.db"))) as db:
+        db.executescript(
+            "CREATE TABLE IF NOT EXISTS sessions "
+            "  (id TEXT PRIMARY KEY, session_key TEXT, source TEXT, started_at REAL);"
+            "CREATE TABLE IF NOT EXISTS state_meta (key TEXT PRIMARY KEY, value TEXT);"
+            "CREATE TABLE IF NOT EXISTS messages (session_id TEXT, role TEXT, content TEXT);")
+        db.executemany("INSERT INTO sessions VALUES (?, ?, ?, 0)", sessions)
+        db.executemany("INSERT INTO messages VALUES (?, 'user', ?)", user_rows)
+        db.commit()
 
 
 class Bridges(unittest.TestCase):
@@ -1021,7 +1068,7 @@ class Bridges(unittest.TestCase):
                                ("g2", role, text))
                 b = host.bridges["chat1"]
                 self.assertEqual(b.persisted_events(plugin.Outstanding(
-                    b.name, "g1", [message], eid, False, "offered")), set())
+                    b.name, [message], eid, False, "offered")), set())
                 with sqlite3.connect(os.path.join(home, "state.db")) as db:
                     db.execute(f"INSERT INTO messages (session_id, role, {column}) VALUES (?, ?, ?)",
                                ("g1", role, text))
@@ -1383,28 +1430,23 @@ class Bridges(unittest.TestCase):
                         host.pre_llm_call(session_id="g1", user_message=delivered)
                 self.assertEqual(hcom.cursors.get("chat1"), last)
 
-    def test_bridges_wait_for_the_gateway_process_only(self):
+    def test_a_process_serves_only_once_it_is_the_gateway(self):
         host, ctx, hcom, chat = gateway(joined=False)
-        hcom.join()
         plugin.GATEWAY_POLL = 0.01
         ctx._manager.has_gateway_message_injector = False
-        ctx._manager._cli_ref = FakeCli("s1")  # a CLI process of the profile
-        host.start()
-        time.sleep(0.05)
-        self.assertEqual(host.bridges, {})
-        self.assertFalse(any(t.name == "hcom-gateway" for t in threading.enumerate()),
-                         "a CLI process stops looking at once")
-        ctx._manager._cli_ref = None
         started = []
         host.start_threads = lambda: started.append(True)
         host.start()
-        time.sleep(0.03)
+        time.sleep(0.05)
+        self.assertEqual(started, [])
         ctx._manager.has_gateway_message_injector = True
         for _ in range(100):
             if started:
                 break
             time.sleep(0.01)
-        self.assertTrue(started)
+        self.assertEqual(started, [True])
+        host.serve()
+        self.assertEqual(started, [True], "once")
 
     def test_an_unloaded_copy_stops_delivering(self):
         old, ctx, hcom, chat = gateway()
@@ -1416,8 +1458,8 @@ class Bridges(unittest.TestCase):
         self.assertIsNone(old.transform_tool_result(result="r", session_id="g1"))
         self.assertEqual(ctx.injected, [])
         self.assertEqual(hcom.cursors.get("chat1", 0), 0)
-        # A launched host stops on unload too.
-        p, ctx, hcom = make(bind=("s1", "cli"))
+        # So does a launch.
+        p, ctx, hcom = make()
         p.stop()
         hcom.send("ping")
         p.me.notify()
@@ -1427,7 +1469,7 @@ class Bridges(unittest.TestCase):
 
 class Status(unittest.TestCase):
     def test_unload_releases_notify_socket_and_status_worker(self):
-        host = plugin.Host(FakeCtx(), dict(LAUNCH_ENV), None)
+        host = plugin.Host(FakeCtx(), dict(LAUNCH_ENV), None, {})
         port = host.notify_port()
         self.assertIsInstance(port, int)
         worker = threading.Thread(target=host.report_statuses, daemon=True)
@@ -1438,7 +1480,7 @@ class Status(unittest.TestCase):
         self.assertEqual(host.notify_socket.fileno(), -1)
 
     def test_the_status_worker_survives_a_failing_write(self):
-        p, ctx, hcom = make(bind=("s1", "cli"))
+        p, ctx, hcom = make()
         calls = []
 
         def rpc(args, participant=None, **_):
@@ -1461,7 +1503,7 @@ class Status(unittest.TestCase):
         worker.join(1)
 
     def test_a_turn_end_reports_listening_once(self):
-        p, ctx, hcom = make(bind=("s1", "cli"))
+        p, ctx, hcom = make()
         p.pre_llm_call(session_id="s1", user_message="go")
         statuses(p)
         p.on_session_end(session_id="s1")
@@ -1474,8 +1516,8 @@ class Status(unittest.TestCase):
         p.me.tick()
         self.assertEqual(len(statuses(p)), 1)
 
-    def test_status_mapping_and_shutdown(self):
-        p, ctx, hcom = make(bind=("s1", "cli"))
+    def test_status_mapping(self):
+        p, ctx, hcom = make()
         statuses(p)
         self.assertIsNone(p.pre_tool_call(tool_name="terminal", args={"command": "ls"},
                                            session_id="s1"))
@@ -1489,16 +1531,11 @@ class Status(unittest.TestCase):
                                   "approval", "--detail", "clarify"])
         self.assertEqual(got[2][2], "active")
         self.assertEqual(got[3][2], "listening")
-        p.on_session_finalize(session_id="s1", reason=None)  # TUI /new or exit
-        self.assertEqual(hcom.commands("hermes-stop"), [])
-        p.on_session_finalize(session_id="s1", reason="shutdown")
-        self.assertEqual(hcom.commands("hermes-stop"),
-                         [["hermes-stop", "--name", "kiri", "--reason", "shutdown"]])
 
     def test_human_input_matched_by_session_key_too(self):
-        p, ctx, hcom = make(bind=("s1", "cli"))
+        p, ctx, hcom = make()
         statuses(p)
-        p.on_human_input_request(kind="approval", session_id="", session_key="s1")
+        p.on_human_input_request(kind="approval", session_id="", session_key=key_of("s1"))
         p.on_human_input_request(kind="approval", session_id="sub", session_key="sub")
         got = statuses(p)
         self.assertEqual(len(got), 1)

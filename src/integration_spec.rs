@@ -499,12 +499,16 @@ const PI_HELP_EXAMPLES: &[HelpEntry] = &[("hcom pi --thinking high", "Flags forw
 
 const HERMES_HELP_EXAMPLES: &[HelpEntry] = &[
     ("hcom hermes -p work", "Run in a Hermes profile"),
-    ("hcom hermes --tui", "Flags forwarded to hermes chat"),
+    (
+        "hcom hermes --model gpt-6-luna",
+        "Flags forwarded to hermes chat",
+    ),
 ];
 
 const HERMES_HELP_NOTES: &[&str] = &[
     "Profile: -p NAME, else HERMES_HOME, else Hermes's active profile.",
     "    Needs plugins.isolation: in_process.",
+    "Opens the TUI. The classic CLI (--cli) runs delivered messages without showing them.",
     "",
     "Gateway chats (Telegram, Discord, ...):",
     "    hcom hooks add hermes              Install; a running gateway loads it (~20s)",
@@ -831,7 +835,7 @@ static HERMES_ARG_FLAGS: ArgFlags = ArgFlags {
     ],
     multi_value: &["--continue"],
     subcommands: &["chat"],
-    boolean: &["--tui", "--yolo", "--help", "--version"],
+    boolean: &["--tui", "--cli", "--yolo", "--help", "--version"],
     aliases: &[
         ("-p", "--profile"),
         ("-m", "--model"),

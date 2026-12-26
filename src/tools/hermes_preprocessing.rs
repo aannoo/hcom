@@ -90,9 +90,21 @@ fn has_chat_subcommand(args: &[String]) -> bool {
 
 /// `-q` (hcom's initial prompt) and `--resume` are `chat` options, so the
 /// argv needs `chat`; it goes first unless the user already gave it.
-pub fn with_chat_subcommand(mut args: Vec<String>) -> Vec<String> {
+///
+/// Also picks the TUI unless the user chose an interface: Hermes runs a turn
+/// started by a delivered message either way, but the classic CLI shows neither
+/// the message nor the reply.
+pub fn launch_args(mut args: Vec<String>) -> Vec<String> {
     if !has_chat_subcommand(&args) {
         args.insert(0, "chat".to_string());
+    }
+    let chosen = args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--tui" || arg == "--cli");
+    if !chosen {
+        let at = args.iter().position(|arg| arg == "chat").unwrap_or(0) + 1;
+        args.insert(at, "--tui".to_string());
     }
     args
 }
@@ -112,31 +124,21 @@ mod tests {
     }
 
     #[test]
-    fn chat_is_added_once() {
-        assert_eq!(with_chat_subcommand(sv(&[])), sv(&["chat"]));
-        assert_eq!(
-            with_chat_subcommand(sv(&["-p", "work", "-m", "x"])),
-            sv(&["chat", "-p", "work", "-m", "x"])
-        );
-        assert_eq!(
-            with_chat_subcommand(sv(&["-p", "work", "chat", "--tui"])),
-            sv(&["-p", "work", "chat", "--tui"])
-        );
-        // An option value spelled `chat` is not the subcommand.
-        for args in [
-            &["-m", "chat"][..],
-            &["-q", "chat"],
-            &["-p", "chat"],
-            &["--model", "chat"],
+    fn launches_run_chat_in_the_tui_unless_told_otherwise() {
+        for (args, expected) in [
+            (&[][..], &["chat", "--tui"][..]),
+            (&["-p", "work"], &["chat", "--tui", "-p", "work"]),
+            (&["-p", "work", "chat"], &["-p", "work", "chat", "--tui"]),
+            (&["chat", "--tui"], &["chat", "--tui"]),
+            (&["--cli"], &["chat", "--cli"]),
+            (&["-c", "chat"], &["-c", "chat", "--tui"]),
+            // An option value spelled `chat` is not the subcommand.
+            (&["-m", "chat"], &["chat", "--tui", "-m", "chat"]),
+            (&["-q", "chat"], &["chat", "--tui", "-q", "chat"]),
+            (&["-p", "chat"], &["chat", "--tui", "-p", "chat"]),
         ] {
-            let mut expected = sv(&["chat"]);
-            expected.extend(sv(args));
-            assert_eq!(with_chat_subcommand(sv(args)), expected, "{args:?}");
+            assert_eq!(launch_args(sv(args)), sv(expected), "{args:?}");
         }
-        assert_eq!(
-            with_chat_subcommand(sv(&["-c", "chat", "--tui"])),
-            sv(&["-c", "chat", "--tui"])
-        );
     }
 
     #[test]
@@ -178,11 +180,11 @@ mod tests {
             sv(&["-m", "y", "--resume", "sid"])
         );
         assert_eq!(
-            with_chat_subcommand(merge_resume_args(
+            launch_args(merge_resume_args(
                 &sv(&["-c", "name"]),
                 &sv(&["--resume", "s"])
             )),
-            sv(&["chat", "--resume", "s"])
+            sv(&["chat", "--tui", "--resume", "s"])
         );
     }
 }

@@ -387,8 +387,90 @@ fn add(db: &HcomDb, argv: &[String]) -> (i32, String) {
     reply(&bridge, db)
 }
 
+/// Hermes freezes a session's environment when the session is created, so a
+/// session resumed by `hcom r` still presents the token of the launch that
+/// created it. Bind that token to the live launch holding the session, which
+/// also keeps `hcom` working in the session's own terminal commands. A dead
+/// token opens nothing else: the session may be reopened outside hcom, long
+/// after its agent stopped and its name went to another.
+pub(crate) fn adopt_frozen_token(db: &HcomDb, token: &str, session_id: &str) -> anyhow::Result<()> {
+    if db.get_process_binding(token)?.is_some() {
+        return Ok(());
+    }
+    db.with_write_scope(|| {
+        let holder = launches(db)?
+            .into_iter()
+            .find(|launch| launch.session_id.as_deref() == Some(session_id));
+        let Some(holder) = holder else {
+            anyhow::bail!("No instance bound to this process");
+        };
+        // The launch's own token holds the session too: its next one (/new)
+        // carries that token, and must be seen to leave this conversation.
+        db.set_process_binding(&holder.token, session_id, &holder.name)?;
+        db.set_process_binding(token, session_id, &holder.name)
+    })
+}
+
+/// A live `hcom hermes` launch.
+struct Launch {
+    name: String,
+    token: String,
+    session_id: Option<String>,
+    transcript_path: String,
+}
+
+fn launches(db: &HcomDb) -> anyhow::Result<Vec<Launch>> {
+    let mut stmt = db.conn().prepare_cached(
+        "SELECT i.name, p.process_id, i.session_id, COALESCE(i.transcript_path, '')
+           FROM instances i JOIN process_bindings p ON p.instance_name = i.name
+          WHERE i.tool = 'hermes' ORDER BY p.updated_at DESC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(Launch {
+            name: row.get(0)?,
+            token: row.get(1)?,
+            session_id: row
+                .get::<_, Option<String>>(2)?
+                .filter(|sid| !sid.is_empty()),
+            transcript_path: row.get(3)?,
+        })
+    })?;
+    let mut launches = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    launches.retain(|launch| bridge(db, &launch.name).is_none());
+    Ok(launches)
+}
+
+/// The launches a gateway serving `home` may have to pick up: those bound to a
+/// session there, and those no gateway has bound yet (`bound: false`), whose
+/// profile only the gateway can tell.
+fn launch_entries(db: &HcomDb, home: &str) -> anyhow::Result<Vec<Value>> {
+    let transcript = Path::new(home).join("state.db");
+    let mut seen = std::collections::HashSet::new();
+    Ok(launches(db)?
+        .into_iter()
+        .filter_map(|launch| {
+            let bound = db
+                .get_notify_endpoint_port(&launch.name, "plugin")
+                .is_some();
+            let here = Path::new(&launch.transcript_path)
+                .parent()
+                .is_some_and(|dir| super::hermes::home_key(dir) == home)
+                || Path::new(&launch.transcript_path) == transcript;
+            // A resumed launch can hold two tokens; either serves it.
+            ((here || !bound) && seen.insert(launch.name.clone())).then(|| {
+                json!({
+                    "name": launch.name,
+                    "token": launch.token,
+                    "session_id": launch.session_id,
+                    "bound": bound,
+                })
+            })
+        })
+        .collect())
+}
+
 /// `sync --home H [--notify-port P] [--ensure-grant] [--plugin-hash X]`: every bridge of the
-/// profile, made live for the gateway serving it. A row that vanished (stale
+/// profile, made live for the gateway serving it, and its launches. A row that vanished (stale
 /// cleanup while the gateway was down, a DB reset) is re-created with its
 /// cursor and session; one stopped by `hcom kill` is forgotten. Anything not
 /// in the reply has stopped: the plugin stops serving it.
@@ -440,10 +522,14 @@ fn sync(db: &HcomDb, argv: &[String]) -> (i32, String) {
             ),
         }
     }
-    // The gateway loaded an older plugin than the one now on disk.
+    let launches = match launch_entries(db, &home) {
+        Ok(launches) => launches,
+        Err(e) => return plugin_rpc::error(format!("Cannot list launches: {e:#}")),
+    };
+    // `reload_plugin`: the gateway loaded an older plugin than the one now on disk.
     (
         0,
-        json!({"bridges": entries, "reload_plugin": reload}).to_string(),
+        json!({"bridges": entries, "launches": launches, "reload_plugin": reload}).to_string(),
     )
 }
 
@@ -623,6 +709,90 @@ mod tests {
             serde_json::from_value::<Bridge>(old).unwrap().visibility,
             Visibility::Preview
         );
+    }
+
+    fn launch(db: &HcomDb, name: &str, token: &str, session_id: Option<&str>, home: Option<&Path>) {
+        let transcript = home.map(|h| h.join("state.db").to_string_lossy().into_owned());
+        assert!(
+            crate::instance_binding::initialize_instance_in_position_file(
+                db,
+                name,
+                session_id,
+                None,
+                None,
+                None,
+                transcript.as_deref(),
+                Some("hermes"),
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        );
+        db.set_process_binding(token, session_id.unwrap_or(""), name)
+            .unwrap();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_resumed_session_s_old_token_joins_only_the_launch_holding_it() {
+        let (_dir, db) = test_db();
+        // `hcom r kiri`: a new token, and the session it resumes.
+        launch(&db, "kiri", "tok-new", Some("s1"), None);
+        db.set_process_binding("tok-new", "", "kiri").unwrap(); // as a launch leaves it
+        // A live agent on another session, whose name s1's agent once had.
+        launch(&db, "luna", "tok-luna", Some("s9"), None);
+
+        adopt_frozen_token(&db, "tok-old", "s1").unwrap();
+        for token in ["tok-old", "tok-new"] {
+            let owner = db.get_process_binding(token).unwrap();
+            assert_eq!(owner.as_deref(), Some("kiri"));
+        }
+        // So /new in the resumed client, which carries the new token, leaves
+        // that conversation: a new agent, not kiri again.
+        assert_eq!(
+            crate::instance_binding::session_left_behind(&db, "s1b", Some("tok-new")).unwrap(),
+            Some("s1".to_string())
+        );
+        // Reopened outside hcom, after its agent stopped.
+        assert!(adopt_frozen_token(&db, "tok-dead", "s2").is_err());
+        assert_eq!(db.get_process_binding("tok-dead").unwrap(), None);
+        // A live token is left as it is.
+        adopt_frozen_token(&db, "tok-luna", "s1").unwrap();
+        let owner = db.get_process_binding("tok-luna").unwrap();
+        assert_eq!(owner.as_deref(), Some("luna"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn sync_lists_the_launches_a_gateway_may_have_to_pick_up() {
+        let (dir, db) = test_db();
+        let other = tempfile::tempdir().unwrap();
+        sample(&db, dir.path(), "chat");
+        launch(&db, "kiri", "tok-kiri", Some("s1"), Some(dir.path()));
+        launch(&db, "luna", "tok-luna", Some("s2"), Some(other.path()));
+        launch(&db, "vela", "tok-vela", None, None);
+        for name in ["kiri", "luna"] {
+            db.upsert_notify_endpoint(name, "plugin", 4000).unwrap();
+        }
+        db.set_process_binding("tok-kiri-old", "s1", "kiri")
+            .unwrap();
+
+        let out = json_reply(sync(&db, &sv(&["--home", dir.path().to_str().unwrap()])));
+        let mut listed: Vec<(String, bool)> = out["launches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| {
+                let name = l["name"].as_str().unwrap().to_string();
+                (name, l["bound"].as_bool().unwrap())
+            })
+            .collect();
+        listed.sort();
+        // Not luna: another profile's gateway serves it. Nor the chat bridge.
+        assert_eq!(listed, [("kiri".into(), true), ("vela".into(), false)]);
     }
 
     fn json_reply(out: (i32, String)) -> Value {

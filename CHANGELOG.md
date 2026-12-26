@@ -26,11 +26,13 @@ UTC release dates from [PyPI](https://pypi.org/project/hcom/#history).
 - Made `--terminal <preset>` open that terminal for a single launch too, instead of running in the current one.
 - Made `auto_trust_workspace` cover Grok.
 - Made Codex read unread messages along with a prompt you type, as Claude does.
+- Made `hcom hermes` open Hermes's TUI. The classic CLI (`--cli`) runs delivered messages without showing them.
 - Hid hcom's instructions from the Kimi screen and transcript. Messages still show.
 - Approved hcom's own Copilot extension at launch, so Copilot no longer asks about it once per repository.
 
 ### Fixed
 
+- Fixed every `hcom hermes` launch failing with "plugin never connected" since Hermes runs its sessions in one shared gateway. Installing the plugin now adds hcom's launch variables to `terminal.client_env_passthrough` and allows the plugin to start turns, in the profile's `config.yaml`; `hcom hooks remove hermes` takes the variables out again.
 - Fixed Kimi agents staying active for 10 seconds or more after Esc or a failed turn, which held back their messages.
 - Fixed a Kimi subagent that finished taking the main agent's messages and marking it as listening.
 - Fixed Kimi agents losing hcom's instructions after a compaction.

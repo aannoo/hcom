@@ -45,6 +45,8 @@ fn require_instance(db: &HcomDb, argv: &[String]) -> Result<String, (i32, String
 
 /// Plugin RPCs act for `--name` only while this launch is attached to it, so a
 /// stopped plugin process cannot read, ack, or stop a resumed participant.
+/// `killed` in the refusal: by `hcom kill`, which should end the agent's work
+/// even where the plugin outlives the process that was killed (Hermes).
 pub(crate) fn require_attached(
     ctx: &crate::shared::context::HcomContext,
     db: &HcomDb,
@@ -56,7 +58,9 @@ pub(crate) fn require_attached(
         .as_deref()
         .and_then(|token| db.get_process_binding(token).ok().flatten());
     if owner.as_deref() != Some(name.as_str()) {
-        return Err(error(format!("{name} is not attached to this process")));
+        let killed = db.last_life_event_is_kill(&name).unwrap_or(false);
+        let error = format!("{name} is not attached to this process");
+        return Err(ok(json!({ "error": error, "killed": killed })));
     }
     Ok(())
 }
@@ -266,6 +270,34 @@ mod tests {
         row.insert("last_event_id".into(), json!(last_event_id));
         row.insert("created_at".into(), json!(1.0));
         db.save_instance_named(name, &row).unwrap();
+    }
+
+    #[test]
+    fn a_refused_plugin_learns_whether_its_agent_was_killed() {
+        let (_dir, db) = test_db();
+        let ctx = crate::shared::context::HcomContext::from_env(
+            &std::collections::HashMap::from([("HCOM_PROCESS_ID".into(), "tok".into())]),
+            std::path::PathBuf::from("/"),
+        );
+        let refusal = |db: &HcomDb| -> Value {
+            let (_, reply) = require_attached(&ctx, db, &sv(&["--name", "luna"])).unwrap_err();
+            serde_json::from_str(&reply).unwrap()
+        };
+        let life = |action: &str, reason: &str| {
+            db.log_event("life", "luna", &json!({"action": action, "reason": reason}))
+                .unwrap();
+        };
+        for (action, reason, killed) in [
+            ("stopped", "manual", false),
+            ("stopped", "killed", true),
+            // The name belongs to another launch now.
+            ("ready", "", false),
+        ] {
+            life(action, reason);
+            let refusal = refusal(&db);
+            assert_eq!(refusal["error"], "luna is not attached to this process");
+            assert_eq!(refusal["killed"], killed, "{action} {reason}");
+        }
     }
 
     #[test]

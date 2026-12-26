@@ -680,6 +680,22 @@ impl HcomDb {
             .ok()
     }
 
+    /// The last thing that happened to this name is that it was killed.
+    pub fn last_life_event_is_kill(&self, instance_name: &str) -> Result<bool> {
+        let killed = self
+            .conn
+            .query_row(
+                "SELECT json_extract(data, '$.action') = 'stopped'
+                        AND json_extract(data, '$.reason') = 'killed'
+                   FROM events WHERE type = 'life' AND instance = ?
+                  ORDER BY id DESC LIMIT 1",
+                params![instance_name],
+                |row| row.get::<_, Option<bool>>(0),
+            )
+            .optional()?;
+        Ok(killed.flatten().unwrap_or(false))
+    }
+
     /// Delete all process bindings for an instance.
     pub fn delete_process_bindings_for_instance(&self, instance_name: &str) -> Result<()> {
         self.conn.execute(

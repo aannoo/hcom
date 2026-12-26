@@ -3140,6 +3140,9 @@ fn finalize_pty_stop(
     if let Some(snapshot) = snapshot {
         event_data["snapshot"] = snapshot;
     }
+    // Hermes's plugin outlives this process: it must learn now, not on its next
+    // poll, that the agent is gone. The stop deletes the ports.
+    let wake_ports = crate::notify::snapshot_wake_ports(db, current_name);
     match db.finalize_instance_stop(
         current_name,
         inst.created_at,
@@ -3147,7 +3150,7 @@ fn finalize_pty_stop(
         inst.agent_id.as_deref(),
         &event_data,
     ) {
-        Ok(true) => {}
+        Ok(true) => crate::notify::wake_ports(&wake_ports, crate::notify::WAKE_TARGETED_MS),
         Ok(false) => skip("another stop finalized it first"),
         Err(e) => log_warn(
             "native",
@@ -3539,6 +3542,28 @@ mod tests {
             ("closed".into(), Some(1), Some("TypeError: boom".into()))
         );
         assert_eq!(stop("kild"), ("killed".into(), None, None));
+    }
+
+    #[test]
+    fn pty_exit_wakes_a_plugin_that_outlives_the_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = crate::db::HcomDb::open_at(&dir.path().join("test.db")).unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO instances (name, tool, status, created_at)
+                 VALUES ('herm', 'hermes', 'active', 1.0)",
+                [],
+            )
+            .unwrap();
+        let plugin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        plugin.set_nonblocking(true).unwrap();
+        let port = plugin.local_addr().unwrap().port();
+        db.upsert_notify_endpoint("herm", "plugin", port).unwrap();
+
+        finalize_pty_stop(&mut db, "herm", None);
+
+        assert!(db.get_instance_full("herm").unwrap().is_none());
+        assert!(plugin.accept().is_ok(), "woken after the row was deleted");
     }
 
     #[test]

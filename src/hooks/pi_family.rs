@@ -130,6 +130,11 @@ impl PiFamily {
             Some(pid) => pid.clone(),
             None => return (0, r#"{"error":"HCOM_PROCESS_ID not set"}"#.to_string()),
         };
+        if self.tool == Tool::Hermes
+            && let Err(e) = super::hermes_bridge::adopt_frozen_token(db, &process_id, &session_id)
+        {
+            return plugin_rpc::error(format!("{e:#}"));
+        }
 
         let renamed = has_flag(argv, "--renamed");
         if renamed && let Err(reply) = plugin_rpc::require_renamed(db, &process_id, &session_id) {
@@ -159,7 +164,11 @@ impl PiFamily {
                 Default::default(),
             );
         }
-        instance_binding::capture_and_store_launch_context(db, &instance_name);
+        // Hermes plugins run in its shared gateway, whose terminal is not the
+        // agent's; the launch recorded the right one.
+        if self.tool != Tool::Hermes {
+            instance_binding::capture_and_store_launch_context(db, &instance_name);
+        }
 
         let mut updates = serde_json::Map::new();
         updates.insert("tool".into(), serde_json::json!(self.name()));
