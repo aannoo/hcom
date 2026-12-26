@@ -1,4 +1,4 @@
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::time::Instant;
 
 use serde_json::{Value, json};
@@ -485,42 +485,48 @@ pub fn dispatch_kimi_hook(hook_name: &str) -> i32 {
         HookResult::UpdateInput { .. } => 0,
     };
 
-    // Advance the delivery cursor only after stdout is written (Allow message
-    // or Block permissionDecisionReason). Without this the PTY loop never
-    // observes the advance and keeps re-injecting `<hcom>`.
-    match result {
+    let output = match result {
         HookResult::Allow {
             additional_context: Some(ctx),
             delivery_ack,
             ..
-        } => {
-            let output = json!({
+        } => Some((
+            json!({
                 "hookSpecificOutput": {
                     "message": ctx,
                 }
-            });
-            println!("{}", output);
-            if let Some(ack) = delivery_ack {
-                common::commit_delivery_ack(&db, &ack);
-            }
-        }
+            }),
+            delivery_ack,
+        )),
         HookResult::Block {
             reason,
             delivery_ack,
         } => {
-            let output = json!({
-                "hookSpecificOutput": {
-                    "permissionDecision": "deny",
-                    "permissionDecisionReason": reason,
-                }
-            });
             eprintln!("{}", reason);
-            println!("{}", output);
-            if let Some(ack) = delivery_ack {
-                common::commit_delivery_ack(&db, &ack);
-            }
+            Some((
+                json!({
+                    "hookSpecificOutput": {
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": reason,
+                    }
+                }),
+                delivery_ack,
+            ))
         }
-        _ => {}
+        _ => None,
+    };
+
+    // Mark messages read only once stdout took them: a failed write must leave
+    // them unread, and a missed ack makes the PTY loop keep re-injecting `<hcom>`.
+    if let Some((output, delivery_ack)) = output {
+        let mut stdout = std::io::stdout().lock();
+        if writeln!(stdout, "{output}")
+            .and_then(|()| stdout.flush())
+            .is_ok()
+            && let Some(ack) = delivery_ack
+        {
+            common::commit_delivery_ack(&db, &ack);
+        }
     }
 
     let total_ms = start.elapsed().as_secs_f64() * 1000.0;

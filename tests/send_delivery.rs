@@ -787,3 +787,49 @@ fn output_to_dev_null_leaves_messages_unread() {
         assert_eq!(cursor(&db, &receiver), id, "{tool}");
     }
 }
+
+/// A Kimi hook whose stdout has no reader delivered nothing, so the message
+/// stays unread for the next hook.
+#[test]
+fn kimi_hook_closed_stdout_leaves_messages_unread() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let h = Hcom::new();
+    let sender = h.start();
+    let receiver = h.start_with_process_id("kimi-process");
+    let db = Connection::open(h.hcom_dir.join("hcom.db")).unwrap();
+    db.execute("UPDATE instances SET tool='kimi' WHERE name=?", [&receiver])
+        .unwrap();
+
+    let run = |hook: &str, stdout: Stdio| {
+        let mut child = h
+            .cmd()
+            .env("HCOM_PROCESS_ID", "kimi-process")
+            .env("HCOM_LAUNCHED", "1")
+            .env("HCOM_TOOL", "kimi")
+            .arg(hook)
+            .stdin(Stdio::piped())
+            .stdout(stdout)
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(br#"{"prompt":"hi"}"#).unwrap();
+        drop(stdin);
+        String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
+    };
+
+    for hook in ["kimi-userpromptsubmit", "kimi-stop"] {
+        let id = queue(&db, &sender, &receiver, "kimi-sentinel");
+        let before = cursor(&db, &receiver);
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        run(hook, writer.into());
+        assert_eq!(cursor(&db, &receiver), before, "{hook}: marked read");
+
+        let out = run(hook, Stdio::piped());
+        assert!(out.contains("kimi-sentinel"), "{hook}: {out}");
+        assert_eq!(cursor(&db, &receiver), id, "{hook}");
+    }
+}

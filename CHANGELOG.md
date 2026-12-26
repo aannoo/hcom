@@ -51,6 +51,7 @@ UTC release dates from [PyPI](https://pypi.org/project/hcom/#history).
 - Fixed hcom running inside a Linux sandbox, such as Codex's, stopping live agents outside it.
 - Fixed config writes replacing a symlinked file, such as a settings file managed by home-manager, instead of its target.
 - Fixed hcom output sent to `/dev/null` marking messages as read.
+- Fixed commands stopping midway when their output is piped to something that exits early: `hcom kill a b | head -1` never reached `b`.
 - Fixed `hcom config` showing the relay broker password, and config errors quoting relay secrets.
 - Fixed `hcom list --stopped --json` printing text when there is nothing to report.
 - Fixed every hcom start re-applying permissions to `~/.hcom`, which woke programs watching the home folder.

@@ -2646,3 +2646,36 @@ fn config_syntax_error_never_quotes_the_line() {
     assert!(log.contains("config.old_delivery_keys_failed"), "{log}");
     assert!(!log.contains("fake"), "{log}");
 }
+
+/// `hcom ... | head -1` closes the pipe while hcom still has lines to print.
+/// Work after that point must happen, and the exit code must be the command's own.
+#[test]
+fn closed_output_does_not_stop_a_command() {
+    fn run_closed(h: &Hcom, args: &[&str]) -> Option<i32> {
+        let closed = || {
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            writer
+        };
+        h.cmd()
+            .args(args)
+            .stdout(closed())
+            .stderr(closed())
+            .status()
+            .unwrap()
+            .code()
+    }
+
+    let h = Hcom::new();
+    let agent = h.start();
+    assert_eq!(run_closed(&h, &["events"]), Some(0));
+    assert_eq!(run_closed(&h, &["nosuchcommand"]), Some(1));
+
+    // The stopped agent prints a line and succeeds; only the second target fails.
+    assert_eq!(h.run(["stop", &agent]).0, 0);
+    assert_eq!(run_closed(&h, &["kill", &agent]), Some(0));
+    assert_eq!(run_closed(&h, &["kill", &agent, "nosuchagent"]), Some(1));
+
+    let log = std::fs::read_to_string(h.hcom_dir.join(".tmp/logs/hcom.log")).unwrap_or_default();
+    assert!(!log.contains("\"event\":\"panic\""), "{log}");
+}

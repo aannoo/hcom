@@ -4,6 +4,12 @@
 //! each tool's own UI. Agents use `hcom` CLI commands (learnt through bootstrap.rs)
 //! as a side-channel for messaging and coordination with other agents.
 
+// First, so its macros replace std's in every module below. Unit tests keep
+// std's, whose output the test harness captures.
+#[cfg(not(test))]
+#[macro_use]
+mod print;
+
 mod bootstrap;
 mod claude_actor;
 mod cli_context;
