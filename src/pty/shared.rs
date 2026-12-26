@@ -221,12 +221,17 @@ pub(super) fn update_delivery_state(
         }
         state.prompt_empty = new_prompt_empty;
         state.input_text = input_text;
-        // Claude only: defer injection while a nav overlay is focused (subagent
-        // navigator or `←` session switcher) — the wake trigger would land in the
-        // overlay's shared-PTY input box, not the session's root prompt.
-        state.nav_overlay = matches!(target.known_tool(), Some(Tool::Claude))
-            && (screen.is_claude_subagent_nav_visible()
-                || screen.is_claude_session_switcher_visible());
+        // Defer injection while another view may have focus (Claude's subagent
+        // navigator or `←` session switcher, a Codex side chat) — the wake trigger
+        // would land in that view's input box, not the session's root prompt.
+        state.nav_overlay = match target.known_tool() {
+            Some(Tool::Claude) => {
+                screen.is_claude_subagent_nav_visible()
+                    || screen.is_claude_session_switcher_visible()
+            }
+            Some(Tool::Codex) => screen.is_codex_side_chat_visible(),
+            _ => false,
+        };
         // hcom's own trigger can stay in the input box: Claude puts back a bare
         // wake its hook blocked, Codex can drop an Enter pressed during startup.
         // The gate must not mistake it for a user draft.

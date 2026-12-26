@@ -54,6 +54,7 @@ UTC release dates from [PyPI](https://pypi.org/project/hcom/#history).
 - Fixed `hcom config` showing the relay broker password, and config errors quoting relay secrets.
 - Fixed `hcom list --stopped --json` printing text when there is nothing to report.
 - Fixed every hcom start re-applying permissions to `~/.hcom`, which woke programs watching the home folder.
+- Fixed messages being typed into an open Codex `/btw` side chat. They now reach the main thread, also while an unsent draft is in the way [#202](https://github.com/aannoo/hcom/issues/202).
 - Fixed messages staying unread when they were sent to a new Codex agent whose user had picked an older conversation in `/resume`: that conversation's agent gets them, and the reply watch follows [#211](https://github.com/aannoo/hcom/issues/211).
 - Fixed Claude agents losing messages after `←` moved the conversation to the background: the agent keeps its name there [#207](https://github.com/aannoo/hcom/issues/207).
 - Fixed `hcom kill` leaving a Claude agent running after `←` had moved it to the background.

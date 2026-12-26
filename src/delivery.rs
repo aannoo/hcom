@@ -2,6 +2,7 @@
 
 #[path = "delivery/antigravity.rs"]
 mod antigravity;
+pub(crate) mod codex;
 pub(crate) mod grok;
 
 use std::io::Write;
@@ -572,7 +573,7 @@ pub(crate) fn gate_block_detail(reason: &str) -> &'static str {
         "output_unstable" => "output still streaming",
         "prompt_has_text" => "uncommitted text in prompt",
         "approval" => "waiting for user approval",
-        "nav_overlay" => "waiting for subagent nav / session switcher to close",
+        "nav_overlay" => "waiting for a side chat, subagent view or session switcher to close",
         _ => "blocked",
     }
 }
@@ -890,8 +891,9 @@ pub struct ScreenState {
     /// into a subagent's box) or the `←` session switcher (input box is a
     /// new-session creator). Both share the parent's single PTY, so injecting the
     /// wake trigger would land in the wrong box; the gate defers while this is
-    /// set. Only ever true for Claude (see `ScreenTracker::is_claude_subagent_nav_visible`
-    /// / `is_claude_session_switcher_visible`).
+    /// set (see `ScreenTracker::is_claude_subagent_nav_visible` /
+    /// `is_claude_session_switcher_visible`). Also set while a Codex `/btw` side
+    /// chat shows its composer (`is_codex_side_chat_visible`).
     pub nav_overlay: bool,
     /// The input box holds only a leftover `<hcom>` wake on one row: Claude put
     /// back a bare wake its hook blocked with nothing pending, or Codex dropped
@@ -1031,11 +1033,11 @@ pub(crate) fn evaluate_gate(
             reason: "user_active",
         };
     }
-    // A Claude nav overlay (subagent navigator or `←` session switcher) is
-    // focused: the wake trigger writes to the shared stdin, which the tool routes
-    // to the focused view — not the root prompt. Defer, or the box-emptiness
-    // checks below would scrape the overlay's box and pass. Only ever set for
-    // Claude, so no config flag is needed.
+    // A Claude nav overlay (subagent navigator or `←` session switcher) or a
+    // Codex side chat may be focused: the wake trigger writes to the shared
+    // stdin, which the tool routes to the focused view — not the root prompt.
+    // Defer, or the box-emptiness checks below would scrape that view's box and
+    // pass. Only ever set for those two, so no config flag is needed.
     if screen.nav_overlay {
         return GateResult {
             safe: false,
@@ -1319,6 +1321,21 @@ pub(crate) fn inject_enter(port: u16) -> bool {
         Ok(mut stream) => stream.write_all(b"\r").is_ok(),
         Err(_) => false,
     }
+}
+
+/// How long a side chat or draft must block typing before the wake goes through
+/// Codex's own queue.
+const CODEX_QUEUE_AFTER: Duration = Duration::from_secs(2);
+
+/// Codex looks for messages queued by another process every 10 s.
+const CODEX_QUEUE_PICKUP: Duration = Duration::from_secs(15);
+
+fn bound_session(db: &HcomDb, name: &str) -> Option<String> {
+    db.get_instance_full(name)
+        .ok()
+        .flatten()?
+        .session_id
+        .filter(|id| !id.is_empty())
 }
 
 /// Fixed retry delay between gate-blocked delivery attempts.
@@ -2106,6 +2123,8 @@ pub fn run_delivery_loop(
         let mut block_since: Option<Instant> = None;
         let mut last_block_context: String = String::new();
         let mut liveness = LivenessRefresh::open();
+        // Batch last handed to Codex's own queue, and when.
+        let mut codex_queued: Option<(String, i64, Instant)> = None;
 
         // Status tracking for terminal title updates
         let mut current_status = ST_LISTENING.to_string();
@@ -2260,6 +2279,19 @@ pub fn run_delivery_loop(
 
                     let gate = evaluate_gate(config, state, is_idle);
 
+                    // Queued a moment ago: give Codex time to pick it up before
+                    // typing a second wake for the same batch.
+                    if gate.safe
+                        && codex_queued.as_ref().is_some_and(|(name, cursor, at)| {
+                            *name == current_name
+                                && *cursor == db.get_cursor(&current_name)
+                                && at.elapsed() < CODEX_QUEUE_PICKUP
+                        })
+                    {
+                        notify.wait(RETRY_DELAY);
+                        continue;
+                    }
+
                     if gate.safe {
                         log_info(
                             "native",
@@ -2369,6 +2401,38 @@ pub fn run_delivery_loop(
                         // Track when blocking started
                         if block_since.is_none() {
                             block_since = Some(Instant::now());
+                        }
+
+                        // Typing is unsafe for as long as the user keeps a side
+                        // chat or a draft open; Codex can take the wake by thread.
+                        if config.tool == "codex"
+                            && matches!(gate.reason, "nav_overlay" | "prompt_has_text")
+                            && block_since.is_some_and(|since| since.elapsed() >= CODEX_QUEUE_AFTER)
+                        {
+                            let cursor = db.get_cursor(&current_name);
+                            let tried = codex_queued.as_ref().is_some_and(|(name, at, _)| {
+                                *name == current_name && *at == cursor
+                            });
+                            // Checked after the cursor is read: the batch may have just
+                            // been delivered.
+                            if !tried
+                                && db.has_pending(&current_name)
+                                && let Some(thread) = bound_session(db, &current_name)
+                            {
+                                match codex::queue_wake(&thread) {
+                                    Ok(()) => log_info(
+                                        "native",
+                                        "delivery.codex_queued",
+                                        &format!("{current_name}: {}, queued a wake", gate.reason),
+                                    ),
+                                    Err(e) => log_warn(
+                                        "native",
+                                        "delivery.codex_queue_failed",
+                                        &format!("{current_name}: {e:#}"),
+                                    ),
+                                }
+                                codex_queued = Some((current_name.clone(), cursor, Instant::now()));
+                            }
                         }
 
                         let approval_showing = {
@@ -4057,7 +4121,7 @@ mod tests {
         );
         assert_eq!(
             gate_block_detail("nav_overlay"),
-            "waiting for subagent nav / session switcher to close"
+            "waiting for a side chat, subagent view or session switcher to close"
         );
         assert_eq!(gate_block_detail("unknown"), "blocked");
     }

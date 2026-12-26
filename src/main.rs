@@ -213,6 +213,9 @@ pub fn run_pty(args: &[String]) -> Result<()> {
     } else {
         None
     };
+    if target.known_tool() == Some(tool::Tool::Codex) {
+        delivery::codex::set_command(&command, &extra_args, &tool_args);
+    }
     let leader_args = grok_acp.as_ref().map(|l| l.tui_args()).unwrap_or_default();
     let grok_leader = grok_acp.clone();
     let full_args: Vec<&str> = extra_args

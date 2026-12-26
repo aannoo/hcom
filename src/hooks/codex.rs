@@ -762,9 +762,22 @@ fn prepare_codex_delivery(db: &HcomDb, instance_name: &str) -> Option<HookResult
     })
 }
 
+/// Whether a thread is a `/btw` side chat. Hook payloads don't say, but Codex
+/// writes the rollout's first line, which does, before it runs any hook.
+fn is_side_chat(transcript_path: &str) -> bool {
+    use std::io::BufRead;
+    let Ok(file) = std::fs::File::open(transcript_path) else {
+        return false;
+    };
+    let mut first = String::new();
+    std::io::BufReader::new(file).read_line(&mut first).is_ok()
+        && serde_json::from_str::<Value>(&first)
+            .is_ok_and(|meta| meta["payload"]["thread_source"] == "tui_side_chat")
+}
+
 /// Codex runs hooks for its internal threads inside the agent's process:
-/// spawned subagents (payload carries `agent_id`) and memory consolidation
-/// (ephemeral, so no transcript, under its own thread id). They must not
+/// spawned subagents (payload carries `agent_id`), `/btw` side chats, and memory
+/// consolidation (ephemeral, so no transcript, under its own thread id). They must not
 /// rebind the session or drive status: memory consolidation fires
 /// SessionStart, UserPromptSubmit and tool hooks, but Codex filters
 /// session-flag Stop hooks for it, so nothing would return the agent to
@@ -778,8 +791,12 @@ fn is_internal_thread(instance: &InstanceRow, payload: &HookPayload) -> bool {
     {
         return true;
     }
-    if payload.transcript_path.is_some() {
-        return false;
+    let bound = instance.session_id.as_deref().unwrap_or("");
+    let session_id = payload.session_id.as_deref().unwrap_or("");
+    let other_thread = !bound.is_empty() && !session_id.is_empty() && session_id != bound;
+    if let Some(transcript) = payload.transcript_path.as_deref() {
+        // An unbound agent was started on this thread, side chat or not.
+        return other_thread && is_side_chat(transcript);
     }
     // Memory work starts alongside the first turn, so it can reach
     // SessionStart before the main thread binds: recognize its workspace.
@@ -789,9 +806,7 @@ fn is_internal_thread(instance: &InstanceRow, payload: &HookPayload) -> bool {
         .and_then(|v| v.as_str())
         .and_then(|cwd| Path::new(cwd).file_name())
         .is_some_and(|name| name == "memories" || name == "memories_v2");
-    let bound = instance.session_id.as_deref().unwrap_or("");
-    let session_id = payload.session_id.as_deref().unwrap_or("");
-    in_memory_root || (!bound.is_empty() && !session_id.is_empty() && session_id != bound)
+    in_memory_root || other_thread
 }
 
 fn resolve_and_update_codex_instance(
@@ -891,12 +906,12 @@ fn handle_userpromptsubmit(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload
         return hook_noop();
     }
 
-    if let Some(result) = prepare_codex_delivery(db, &instance.name) {
-        result
-    } else {
-        set_prompt_active(db, &instance.name);
-        hook_noop()
-    }
+    // Another wake or a tool hook can deliver the batch while this one waits in
+    // Codex's queue. Blocking it saves a turn on an empty prompt.
+    prepare_codex_delivery(db, &instance.name).unwrap_or_else(|| HookResult::Block {
+        reason: "No unread hcom messages.".to_string(),
+        delivery_ack: None,
+    })
 }
 
 fn handle_pretooluse(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) -> HookResult {
@@ -2344,5 +2359,63 @@ mod tests {
             let content = std::fs::read_to_string(local_dir.join("hooks.json")).unwrap();
             assert!(!content.contains("codex-"));
         }
+    }
+
+    #[test]
+    fn side_chat_leaves_main_thread_alone() {
+        // Codex saves a `/btw` side chat like any other thread, so only its
+        // rollout tells it apart from `/new`.
+        let (dir, db, ctx) = db_with_listening_codex();
+        let rollout = |name: &str, source: &str| {
+            let path = dir.path().join(name);
+            let meta = serde_json::json!({
+                "type": "session_meta", "payload": {"thread_source": source},
+            });
+            std::fs::write(&path, format!("{meta}\n{{}}\n")).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let hook = |event: &str, transcript: &str| {
+            HookPayload::from_codex_native(
+                event,
+                serde_json::json!({
+                    "session_id": "mem-sid", "transcript_path": transcript,
+                    "cwd": "/elsewhere", "source": "fork", "prompt": "<hcom>",
+                    "tool_name": "Bash", "tool_input": {"command": "ls"},
+                }),
+            )
+        };
+        let side = rollout("side.jsonl", "tui_side_chat");
+        handle_sessionstart(&db, &ctx, &hook("SessionStart", &side));
+        assert_main_thread_untouched(&db, "SessionStart");
+        handle_userpromptsubmit(&db, &ctx, &hook("UserPromptSubmit", &side));
+        assert_main_thread_untouched(&db, "UserPromptSubmit");
+        handle_pretooluse(&db, &ctx, &hook("PreToolUse", &side));
+        assert_main_thread_untouched(&db, "PreToolUse");
+        assert_eq!(
+            db.get_process_binding("proc-1").unwrap().as_deref(),
+            Some("luna")
+        );
+
+        let user = rollout("user.jsonl", "user");
+        assert!(!is_side_chat(&user));
+        assert!(!is_side_chat("/missing.jsonl"));
+    }
+
+    #[test]
+    fn wake_with_nothing_unread_is_blocked() {
+        let (_dir, db, ctx) = db_with_listening_codex();
+        let payload = HookPayload::from_codex_native(
+            "UserPromptSubmit",
+            serde_json::json!({
+                "session_id": "main-sid", "transcript_path": "/rollout-main.jsonl",
+                "cwd": "/work", "prompt": "<hcom>",
+            }),
+        );
+        assert!(matches!(
+            handle_userpromptsubmit(&db, &ctx, &payload),
+            HookResult::Block { .. }
+        ));
+        let row = db.get_instance_full("luna").unwrap().unwrap();
+        assert_eq!(row.status, ST_LISTENING);
     }
 }

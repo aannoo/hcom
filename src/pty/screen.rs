@@ -1010,6 +1010,28 @@ impl ScreenTracker {
         })
     }
 
+    /// True while a Codex `/btw` side chat has focus or shows its empty composer,
+    /// whose placeholder the main composer never uses (the `Side from main`
+    /// footer is not always drawn). A wide terminal puts the side chat right of a
+    /// `│` divider with the main composer still on screen; typing replaces the
+    /// placeholder there, but the cursor stays right of the divider.
+    pub fn is_codex_side_chat_visible(&self) -> bool {
+        const PLACEHOLDER: &str = "Ask a follow-up question";
+        if self
+            .text_before_cursor()
+            .is_some_and(|text| text.contains('│'))
+        {
+            return true;
+        }
+        self.get_screen_lines().iter().any(|line| {
+            ["› ", "» "].iter().any(|prompt| {
+                line.split(prompt)
+                    .skip(1)
+                    .any(|text| text.starts_with(PLACEHOLDER))
+            })
+        })
+    }
+
     /// True when Codex's composer holds nothing but hcom's `<hcom>` wake, on one
     /// row. Codex holds an Enter pressed during startup and can drop it while
     /// keeping the text, for example when a fork's first prompt runs meanwhile.
@@ -3183,5 +3205,37 @@ mod tests {
     fn output_stable_zero_always_true() {
         let t = make_tracker(24, 80, "");
         assert!(t.is_output_stable(0));
+    }
+
+    #[test]
+    fn codex_side_chat_is_known_by_its_placeholder() {
+        let side = |rows: &[&str]| {
+            let mut t = make_tool_tracker(24, 120, crate::tool::Tool::Codex);
+            render_rows(&mut t, rows);
+            t.is_codex_side_chat_visible()
+        };
+        assert!(side(&["• 4", "", "› Ask a follow-up question"]));
+        // Wide terminals show both composers on one row.
+        assert!(side(&[
+            "› Ask Codex to do anything          │› Ask a follow-up question"
+        ]));
+        assert!(!side(&["› Ask Codex to do anything"]));
+        // Typing removes the placeholder. Observed: the cursor is in the side
+        // pane, and the main composer reads as empty.
+        let pane = |cursor: &str| {
+            let mut t = make_tool_tracker(24, 120, crate::tool::Tool::Codex);
+            render_rows(
+                &mut t,
+                &[
+                    "•                    │• 6",
+                    "›                    │› side draft",
+                ],
+            );
+            t.process(cursor.as_bytes());
+            t.is_codex_side_chat_visible()
+        };
+        assert!(pane("\x1b[2;34H"));
+        assert!(!pane("\x1b[2;3H"), "the main composer has focus");
+        assert!(!side(&["• Ask a follow-up question", "", "› "]));
     }
 }
