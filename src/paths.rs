@@ -427,6 +427,31 @@ mod tests {
         assert_eq!(mode, 0o700);
     }
 
+    /// A change of the inode's ctime is what a file watcher would report.
+    #[cfg(unix)]
+    #[test]
+    fn private_directory_is_left_alone_when_already_private() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().join(".hcom");
+        let changed = || {
+            let meta = fs::metadata(&base).unwrap();
+            (meta.ctime(), meta.ctime_nsec())
+        };
+        ensure_private_directory(&base).unwrap();
+        let before = changed();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        ensure_private_directory(&base).unwrap();
+        assert_eq!(changed(), before);
+
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o1700)).unwrap();
+        ensure_private_directory(&base).unwrap();
+        let mode = fs::metadata(&base).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o700);
+    }
+
     #[test]
     fn test_atomic_write() {
         let tmp = TempDir::new().unwrap();

@@ -114,7 +114,16 @@ pub fn set_private(path: &Path) -> io::Result<()> {
 pub fn set_private_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // This runs on every start. Setting the same mode again would still
+        // notify every program that watches the parent folder. Only skip when
+        // the current user owns the directory (or is root), so a 0700 directory
+        // owned by someone else still fails with EPERM.
+        let meta = std::fs::metadata(path)?;
+        let euid = unsafe { libc::geteuid() };
+        if meta.permissions().mode() & 0o7777 == 0o700 && (meta.uid() == euid || euid == 0) {
+            return Ok(());
+        }
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
     }
     #[cfg(not(unix))]
