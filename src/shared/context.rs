@@ -41,8 +41,6 @@ pub struct HcomContext {
     // === Tool detection ===
     /// Detected tool type.
     pub tool: Tool,
-    /// CLAUDE_ENV_FILE path (for session ID extraction).
-    pub claude_env_file: Option<String>,
     /// HCOM_IS_FORK=1 (--fork-session launch).
     pub is_fork: bool,
     /// Codex thread ID (session equivalent).
@@ -97,7 +95,6 @@ impl HcomContext {
             hcom_dir_override,
             cwd,
             tool,
-            claude_env_file: get_nonempty("CLAUDE_ENV_FILE"),
             is_fork: is_eq("HCOM_IS_FORK", "1"),
             // Current Codex hooks report the shared root session ID; older
             // builds expose only the thread ID. Keep this legacy field name.
@@ -259,7 +256,6 @@ mod tests {
         let ctx = HcomContext::from_env(&env, PathBuf::from("/tmp"));
 
         assert_eq!(ctx.tool, Tool::Claude);
-        assert_eq!(ctx.claude_env_file.as_deref(), Some("/tmp/.claude_env"));
     }
 
     #[test]

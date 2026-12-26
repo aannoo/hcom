@@ -218,7 +218,6 @@ fn block_unroutable_bare_hcom_wake() -> (i32, String, Option<DeliveryAck>) {
 #[derive(Default)]
 struct DispatchTiming {
     init_ms: Option<f64>,
-    session_ms: Option<f64>,
     resolve_ms: Option<f64>,
     bind_ms: Option<f64>,
     handler_ms: Option<f64>,
@@ -242,9 +241,6 @@ impl DispatchTiming {
         }
         if let Some(v) = self.init_ms {
             parts.push(format!("init_ms={:.2}", v));
-        }
-        if let Some(v) = self.session_ms {
-            parts.push(format!("session_ms={:.2}", v));
         }
         if let Some(v) = self.resolve_ms {
             parts.push(format!("resolve_ms={:.2}", v));
@@ -292,21 +288,13 @@ fn route_claude_hook(
 
     timing.init_ms = Some(dispatch_start.elapsed().as_secs_f64() * 1000.0);
 
-    // Correct session_id (fork bug workaround)
-    let session_start = Instant::now();
-    let use_fork_env_session = should_use_fork_env_session_id(db, ctx, &payload.raw);
-    let session_id = get_real_session_id(
-        &payload.raw,
-        ctx.claude_env_file.as_deref(),
-        use_fork_env_session,
-    );
+    let session_id = hook_payload_session_id(&payload.raw).to_string();
 
     // Update payload in place so downstream handlers don't need another raw clone.
     payload.session_id = Some(session_id.clone());
     if let Some(obj) = payload.raw.as_object_mut() {
         obj.insert("session_id".into(), Value::String(session_id.clone()));
     }
-    timing.session_ms = Some(session_start.elapsed().as_secs_f64() * 1000.0);
 
     // SessionStart — no instance resolution needed
     if hook_type == HOOK_SESSIONSTART {
@@ -734,23 +722,6 @@ fn hook_payload_session_id(raw: &Value) -> &str {
         .unwrap_or("")
 }
 
-fn session_id_from_claude_env_file(env_file: Option<&str>) -> Option<String> {
-    let path = Path::new(env_file?);
-    let parts: Vec<&str> = path
-        .components()
-        .filter_map(|component| component.as_os_str().to_str())
-        .collect();
-    let index = parts.iter().position(|part| *part == "session-env")?;
-    let candidate = *parts.get(index + 1)?;
-    (candidate.len() == 36
-        && candidate
-            .chars()
-            .filter(|character| *character == '-')
-            .count()
-            == 4)
-        .then(|| candidate.to_string())
-}
-
 fn is_fresh_claude_process_placeholder(
     db: &HcomDb,
     process_session_id: Option<&str>,
@@ -781,62 +752,6 @@ fn is_fresh_claude_process_placeholder(
                                 ) || instance.status_context.starts_with("tui:"))))
                 })
         })
-}
-
-/// `HCOM_IS_FORK` is persistent session environment, so it cannot by itself
-/// authorize replacing the hook payload's session id. The env-file workaround
-/// is allowed for the original fresh hcom-fork placeholder, or on later
-/// non-SessionStart hooks only when this exact worker is already bound to the
-/// env-file generation.
-fn should_use_fork_env_session_id(db: &HcomDb, ctx: &HcomContext, raw: &Value) -> bool {
-    if !ctx.is_fork {
-        return false;
-    }
-    let Some(env_session_id) = session_id_from_claude_env_file(ctx.claude_env_file.as_deref())
-    else {
-        return false;
-    };
-    let Some(process_id) = ctx.process_id.as_deref() else {
-        return false;
-    };
-    let Ok(Some((process_session_id, process_owner))) = db.get_process_binding_full(process_id)
-    else {
-        return false;
-    };
-    let fresh_placeholder = is_fresh_claude_process_placeholder(
-        db,
-        process_session_id.as_deref(),
-        Some(process_owner.as_str()),
-        None,
-    );
-    let source = raw.get("source").and_then(Value::as_str).unwrap_or("");
-    if matches!(source, "fork" | "startup" | "resume") {
-        return fresh_placeholder;
-    }
-    process_session_id.as_deref() == Some(env_session_id.as_str())
-}
-
-/// Get the effective session id, applying Claude Code's `--fork-session`
-/// workaround only after the worker binding proves the env file belongs to
-/// this launch/generation.
-fn get_real_session_id(
-    raw: &Value,
-    env_file: Option<&str>,
-    allow_fork_env_override: bool,
-) -> String {
-    let hook_session_id = hook_payload_session_id(raw);
-    if allow_fork_env_override && let Some(candidate) = session_id_from_claude_env_file(env_file) {
-        log::log_info(
-            "hooks",
-            "get_real_session_id.from_env_file",
-            &format!(
-                "candidate={} hook_session_id={}",
-                candidate, hook_session_id
-            ),
-        );
-        return candidate;
-    }
-    hook_session_id.to_string()
 }
 
 /// Handle SessionStart: bind session, inject bootstrap.
@@ -4344,107 +4259,13 @@ mod tests {
     }
 
     #[test]
-    fn inherited_fork_flag_cannot_override_native_switch_session_id() {
-        let (dir, db) = make_test_db();
-        db.conn()
-            .execute(
-                "INSERT INTO instances
-                 (name, session_id, tool, status, status_context, status_time, created_at)
-                 VALUES ('lava', 'sess-lava', 'claude', 'listening', 'start', 0, 0)",
-                [],
-            )
-            .unwrap();
-        db.set_session_binding("sess-lava", "lava").unwrap();
-        db.set_process_binding("process-restored", "sess-lava", "lava")
-            .unwrap();
-        let env_file = dir
-            .path()
-            .join(".claude/session-env/12345678-1234-1234-1234-123456789012/hook-1.sh");
-        let mut env = std::collections::HashMap::new();
-        env.insert("HCOM_IS_FORK".to_string(), "1".to_string());
-        env.insert(
-            "HCOM_PROCESS_ID".to_string(),
-            "process-restored".to_string(),
-        );
-        env.insert(
-            "CLAUDE_ENV_FILE".to_string(),
-            env_file.to_string_lossy().to_string(),
-        );
-        let ctx = HcomContext::from_env(&env, PathBuf::from("/tmp"));
-        let raw = serde_json::json!({
-            "source": "startup",
-            "session_id": "87654321-4321-4321-4321-210987654321"
-        });
-
-        assert!(!should_use_fork_env_session_id(&db, &ctx, &raw));
-        assert_eq!(
-            get_real_session_id(&raw, ctx.claude_env_file.as_deref(), false),
-            "87654321-4321-4321-4321-210987654321"
-        );
-    }
-
-    #[test]
-    fn fresh_fork_placeholder_may_use_env_file_session_id() {
-        let (dir, db) = make_test_db();
-        db.conn()
-            .execute(
-                "INSERT INTO instances
-                 (name, tool, status, status_context, status_time, created_at)
-                 VALUES ('kolo', 'claude', 'inactive', 'new', 0, 0)",
-                [],
-            )
-            .unwrap();
-        db.set_process_binding("process-fork", "", "kolo").unwrap();
-        let env_file = dir
-            .path()
-            .join(".claude/session-env/12345678-1234-1234-1234-123456789012/hook-1.sh");
-        let mut env = std::collections::HashMap::new();
-        env.insert("HCOM_IS_FORK".to_string(), "1".to_string());
-        env.insert("HCOM_PROCESS_ID".to_string(), "process-fork".to_string());
-        env.insert(
-            "CLAUDE_ENV_FILE".to_string(),
-            env_file.to_string_lossy().to_string(),
-        );
-        let ctx = HcomContext::from_env(&env, PathBuf::from("/tmp"));
-        let raw = serde_json::json!({
-            "source": "startup",
-            "session_id": "parent-session"
-        });
-
-        assert!(should_use_fork_env_session_id(&db, &ctx, &raw));
-        assert_eq!(
-            get_real_session_id(&raw, ctx.claude_env_file.as_deref(), true),
-            "12345678-1234-1234-1234-123456789012"
-        );
-    }
-
-    #[test]
-    fn test_get_real_session_id_normal() {
-        let raw = serde_json::json!({"session": {"session_id": "abc-123"}});
-        assert_eq!(get_real_session_id(&raw, None, false), "abc-123");
-    }
-
-    #[test]
-    fn test_get_real_session_id_fork() {
-        crate::config::Config::init(); // log_info needs Config
-        let raw = serde_json::json!({"session": {"session_id": "old-parent-id"}});
-        let env_file =
-            "/home/user/.claude/session-env/12345678-1234-1234-1234-123456789012/hook-1.sh";
-        assert_eq!(
-            get_real_session_id(&raw, Some(env_file), true),
-            "12345678-1234-1234-1234-123456789012"
-        );
-    }
-
-    #[test]
-    fn test_get_real_session_id_non_fork_ignores_env() {
-        let raw = serde_json::json!({"session": {"session_id": "correct-id"}});
-        let env_file = "/home/user/.claude/session-env/wrong-id-from-env-file-path/hook-1.sh";
-        // is_fork=false, so env_file should be ignored
-        assert_eq!(
-            get_real_session_id(&raw, Some(env_file), false),
-            "correct-id"
-        );
+    fn the_session_id_is_read_from_either_payload_shape() {
+        for raw in [
+            serde_json::json!({"session_id": "abc-123"}),
+            serde_json::json!({"session": {"session_id": "abc-123"}}),
+        ] {
+            assert_eq!(hook_payload_session_id(&raw), "abc-123");
+        }
     }
 
     #[test]
