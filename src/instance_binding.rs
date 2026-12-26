@@ -323,7 +323,15 @@ fn migrate_placeholder_notify(db: &HcomDb, placeholder_name: &str, canonical_nam
 /// Delete a true launch placeholder row. Notify endpoints remain on the canonical instance.
 fn delete_true_placeholder_instance(db: &HcomDb, placeholder_name: &str) {
     match db.delete_instance(placeholder_name) {
-        Ok(true) => {}
+        Ok(true) => {
+            if let Err(e) = db.cleanup_subscriptions(placeholder_name) {
+                crate::log::log_error(
+                    "binding",
+                    "placeholder.cleanup_subscriptions",
+                    &format!("{e}"),
+                );
+            }
+        }
         Ok(false) => {
             crate::log::log_info(
                 "binding",
@@ -1725,6 +1733,11 @@ mod tests {
         ph_data.insert("status_context".into(), serde_json::json!("new"));
         db.save_instance_named("temp", &ph_data).unwrap();
 
+        for name in ["temp", "miso"] {
+            let sub = serde_json::json!({"caller": name, "filters": {"collision": ["1"]}});
+            db.kv_set(&format!("events_sub:{name}"), Some(&sub.to_string()))
+                .unwrap();
+        }
         db.set_process_binding("pid-123", "", "temp").unwrap();
 
         let result = bind_session_to_process(&db, "sid-789", Some("pid-123"));
@@ -1732,6 +1745,8 @@ mod tests {
 
         assert!(db.get_instance_full("temp").unwrap().is_none());
 
+        assert!(db.kv_get("events_sub:temp").unwrap().is_none());
+        assert!(db.kv_get("events_sub:miso").unwrap().is_some());
         let inst = db.get_instance_full("miso").unwrap().unwrap();
         assert_eq!(inst.tag.as_deref(), Some("team"));
 
