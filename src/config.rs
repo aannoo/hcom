@@ -1456,6 +1456,7 @@ fn parse_env_value(value: &str) -> String {
             .replace("\\\\", "\x00")
             .replace("\\n", "\n")
             .replace("\\t", "\t")
+            .replace("\\r", "\r")
             .replace("\\\"", "\"")
             .replace('\x00', "\\");
     }
@@ -2316,6 +2317,12 @@ auto_approve = false
     fn test_format_env_value_needs_quoting() {
         assert_eq!(format_env_value("hello world"), "\"hello world\"");
         assert_eq!(format_env_value("line1\nline2"), "\"line1\\nline2\"");
+    }
+
+    #[test]
+    fn test_env_value_round_trips_carriage_return() {
+        let value = "line1\r\nline2";
+        assert_eq!(parse_env_value(&format_env_value(value)), value);
     }
 
     #[test]
