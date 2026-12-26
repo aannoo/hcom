@@ -825,15 +825,15 @@ fn build_tab_strip(app: &App, width: usize) -> Line<'static> {
 
         // Background: cursor takes SELECTION; selected gets strong blue bg; indicator gets tint.
         let bg = if tab.is_cursor && tab.is_selected {
-            ratatui::style::Color::Rgb(55, 70, 135) // cursor + selected
+            palette::TAB_CURSOR_SELECTED
         } else if tab.is_cursor {
             palette::SELECTION
         } else if tab.is_selected {
-            ratatui::style::Color::Rgb(45, 60, 120)
+            palette::TAB_SELECTED
         } else {
             match tab.indicator {
-                Some(c) if c == palette::ORANGE => ratatui::style::Color::Rgb(48, 28, 8),
-                Some(_) => ratatui::style::Color::Rgb(46, 42, 14), // yellow tint for unread
+                Some(palette::ORANGE) => palette::TAB_MENTION,
+                Some(_) => palette::TAB_UNREAD,
                 None => ratatui::style::Color::Reset,
             }
         };

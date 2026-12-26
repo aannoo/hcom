@@ -14,10 +14,12 @@ use crate::tui::model::*;
 use crate::tui::render;
 use crate::tui::rpc_async::{RpcClient, RpcOp};
 pub use crate::tui::state::{Confirm, ConfirmAction, DataState, UiState};
+use crate::tui::theme::Theme;
 
 pub struct App {
     pub data: DataState,
     pub ui: UiState,
+    pub theme: Theme,
     pub ejector: Ejector,
     pub(crate) source: Box<dyn DataSource>,
     pub(crate) rpc_client: Option<RpcClient>,
@@ -48,6 +50,7 @@ impl App {
             source,
             rpc_client,
             usage: Default::default(),
+            theme: Theme::default(),
             ejector: Ejector::new(),
             ui: UiState {
                 cursor: 0,
@@ -265,8 +268,12 @@ impl App {
                     if self.ui.pending_eject_cmd {
                         self.ui.pending_eject_cmd = false;
                         if let Some(ref cr) = self.ui.command_result {
-                            self.ejector
-                                .eject_command_output(&cr.label, &cr.output, terminal)?;
+                            self.ejector.eject_command_output(
+                                &cr.label,
+                                &cr.output,
+                                terminal,
+                                &self.theme,
+                            )?;
                         }
                         self.ui.command_result = None;
                     }
@@ -275,6 +282,7 @@ impl App {
                         &self.ui.eject_filter,
                         &self.ui.search_filter,
                         terminal,
+                        &self.theme,
                     )?;
                 }
 
@@ -488,6 +496,7 @@ mod tests {
                 term_width: 80,
             },
             ejector: Ejector::new(),
+            theme: Theme::default(),
             source: Box::new(NullSource),
             rpc_client: None,
             usage: Default::default(),

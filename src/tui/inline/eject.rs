@@ -143,10 +143,11 @@ impl Ejector {
         filter: &Option<BTreeSet<String>>,
         text_filter: &Option<String>,
         terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+        theme: &Theme,
     ) -> io::Result<()> {
         self.refresh_name_map(data);
         if self.is_replaying() {
-            let replay_done = self.eject_replay_chunk(text_filter, terminal)?;
+            let replay_done = self.eject_replay_chunk(text_filter, terminal, theme)?;
             if replay_done && self.was_replaying {
                 self.was_replaying = false;
             }
@@ -176,13 +177,14 @@ impl Ejector {
         }
 
         items.sort_by(|a, b| a.time().total_cmp(&b.time()));
-        self.eject_lines(&items, text_filter, terminal)
+        self.eject_lines(&items, text_filter, terminal, theme)
     }
 
     fn eject_replay_chunk(
         &mut self,
         text_filter: &Option<String>,
         terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+        theme: &Theme,
     ) -> io::Result<bool> {
         let width = terminal.size()?.width;
         let mut out_lines: Vec<Line<'static>> = Vec::new();
@@ -229,7 +231,7 @@ impl Ejector {
         if out_lines.is_empty() {
             return Ok(replay_done);
         }
-        emit_lines(&out_lines, terminal)?;
+        emit_lines(&out_lines, terminal, theme)?;
         Ok(replay_done)
     }
 
@@ -266,6 +268,7 @@ impl Ejector {
         label: &str,
         output: &[String],
         terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+        theme: &Theme,
     ) -> io::Result<()> {
         let width = terminal.size()?.width;
         let mut lines: Vec<Line> = Vec::new();
@@ -281,7 +284,7 @@ impl Ejector {
         }
         lines.push(Line::raw(""));
 
-        emit_lines(&lines, terminal)
+        emit_lines(&lines, terminal, theme)
     }
 
     fn eject_lines(
@@ -289,6 +292,7 @@ impl Ejector {
         items: &[EjectItem],
         text_filter: &Option<String>,
         terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+        theme: &Theme,
     ) -> io::Result<()> {
         if items.is_empty() {
             return Ok(());
@@ -317,12 +321,16 @@ impl Ejector {
         }
         lines.extend(item_lines);
 
-        emit_lines(&lines, terminal)
+        emit_lines(&lines, terminal, theme)
     }
 }
 
 /// Insert lines into scrollback via insert_before.
-fn emit_lines(lines: &[Line], terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Result<()> {
+fn emit_lines(
+    lines: &[Line],
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    theme: &Theme,
+) -> io::Result<()> {
     if lines.is_empty() {
         return Ok(());
     }
@@ -334,6 +342,7 @@ fn emit_lines(lines: &[Line], terminal: &mut Terminal<CrosstermBackend<Stdout>>)
                 line.render(row, buf);
             }
         }
+        theme.apply(buf);
     })?;
     Ok(())
 }

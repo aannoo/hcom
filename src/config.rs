@@ -212,6 +212,9 @@ pub(crate) static FIELDS: LazyLock<Vec<ConfigField>> = LazyLock::new(|| {
     let mut fields = vec![
     f("terminal", "HCOM_TERMINAL", "terminal.active", Str, "Terminal preset for spawning agent panes"),
     f("title_mode", "HCOM_TITLE_MODE", "terminal.title_mode", Str, "Terminal title mode (combined | label | off)"),
+    f("theme", "HCOM_THEME", "tui.theme", Str, "TUI theme (dark | light)"),
+    f("tui_fg", "HCOM_TUI_FG", "tui.fg", Str, "TUI foreground color (#RRGGBB)"),
+    f("tui_bg", "HCOM_TUI_BG", "tui.bg", Str, "TUI background color (#RRGGBB)"),
     f("tag", "HCOM_TAG", "launch.tag", Str, "Group tag for launched instances"),
     f("hints", "HCOM_HINTS", "launch.hints", Str, "Text injected with all messages"),
     f("notes", "HCOM_NOTES", "launch.notes", Str, "One-time notes appended at bootstrap"),
@@ -277,6 +280,16 @@ use crate::shared::terminal_presets::TERMINAL_PRESETS;
 pub const DELIVERY_MODES: &[&str] = &["native", "inject"];
 pub const DEFAULT_DELIVERY: &str = "native";
 
+/// Parse a TUI color override in #RRGGBB format.
+pub(crate) fn parse_tui_color(value: &str) -> Option<(u8, u8, u8)> {
+    let hex = value.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let [_, r, g, b] = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
+    Some((r, g, b))
+}
+
 /// TOML file header comment.
 const TOML_HEADER: &str = "\
 # hcom configuration
@@ -329,6 +342,10 @@ pub struct HcomConfig {
     /// `{icon} name [tool]` only, `"off"` leaves the tool's own title untouched.
     /// See [`crate::shared::TitleMode`].
     pub title_mode: String,
+    /// Empty follows a custom background, or keeps the original terminal defaults.
+    pub theme: String,
+    pub tui_fg: String,
+    pub tui_bg: String,
 }
 
 impl Default for HcomConfig {
@@ -356,6 +373,9 @@ impl Default for HcomConfig {
             auto_trust_workspace: true,
             copilot_delivery: DEFAULT_DELIVERY.to_string(),
             title_mode: "combined".to_string(),
+            theme: String::new(),
+            tui_fg: String::new(),
+            tui_bg: String::new(),
         }
     }
 }
@@ -466,6 +486,15 @@ impl HcomConfig {
             );
         }
 
+        if !matches!(self.theme.as_str(), "" | "dark" | "light") {
+            errors.insert("theme".into(), "theme must be dark or light".into());
+        }
+        for (field, color) in [("tui_fg", &self.tui_fg), ("tui_bg", &self.tui_bg)] {
+            if !color.is_empty() && parse_tui_color(color).is_none() {
+                errors.insert(field.into(), format!("{field} must be a #RRGGBB color"));
+            }
+        }
+
         // Validate shell-quoted args fields
         for spec in crate::integration_spec::ALL
             .iter()
@@ -538,6 +567,9 @@ impl HcomConfig {
             }
             "copilot_delivery" => Some(self.copilot_delivery.clone()),
             "title_mode" => Some(self.title_mode.clone()),
+            "theme" => Some(self.theme.clone()),
+            "tui_fg" => Some(self.tui_fg.clone()),
+            "tui_bg" => Some(self.tui_bg.clone()),
             _ => None,
         }
     }
@@ -583,6 +615,9 @@ impl HcomConfig {
             "copilot_delivery" => self.copilot_delivery = value.to_string(),
             // Validated in `collect_errors`, like the other enum-like fields.
             "title_mode" => self.title_mode = value.to_string(),
+            "theme" => self.theme = value.to_string(),
+            "tui_fg" => self.tui_fg = value.to_string(),
+            "tui_bg" => self.tui_bg = value.to_string(),
             _ => return Err(format!("unknown field: {field}")),
         }
         Ok(())
@@ -1332,10 +1367,10 @@ pub fn load_config_snapshot() -> ConfigSnapshot {
 /// ignored (unknown keys are) and an `inject` set from now on sticks.
 const UNPINNED_FIELDS: &[&str] = &["claude_delivery", "copilot_delivery"];
 
-/// Write default config.toml + env file.
+/// Initialize config.toml without replacing a separately managed env file.
 pub fn write_default_config() -> std::io::Result<()> {
     save_toml_fields(&HcomConfig::default(), UNPINNED_FIELDS)?;
-    save_env_file(&HashMap::new())
+    create_env_file(&HashMap::new())
 }
 
 const ENV_HEADER: &str = "# Env vars passed through to agents (e.g. ANTHROPIC_MODEL=...)\n";
@@ -1368,13 +1403,9 @@ pub fn load_env_extras(path: &std::path::Path) -> HashMap<String, String> {
     result
 }
 
-/// Write env passthrough file (non-HCOM vars only).
-pub fn save_env_file(extras: &HashMap<String, String>) -> std::io::Result<()> {
-    let env_path = Config::get().hcom_dir.join("env");
-
-    if let Some(parent) = env_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+/// Publish the template only if no env file (or symlink) already exists.
+fn create_env_file(extras: &HashMap<String, String>) -> std::io::Result<()> {
+    use std::io::Write;
 
     let mut lines = vec![ENV_HEADER.to_string()];
 
@@ -1400,7 +1431,15 @@ pub fn save_env_file(extras: &HashMap<String, String>) -> std::io::Result<()> {
     }
 
     let content = lines.join("\n") + "\n";
-    atomic_write(&env_path, &content)
+    let dir = paths::hcom_dir();
+    let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+    tmp.write_all(content.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    match tmp.persist_noclobber(dir.join("env")) {
+        Ok(_) => Ok(()),
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e.error),
+    }
 }
 
 /// Parse ENV file value with proper quote and escape handling.
@@ -2017,6 +2056,28 @@ mod tests {
     }
 
     #[test]
+    fn tui_colors_require_six_hex_digits() {
+        assert_eq!(parse_tui_color("#01aBfF"), Some((1, 171, 255)));
+        for invalid in ["", "123456", "#fff", "#abcdef00", "#+12345", "#aé123"] {
+            assert_eq!(parse_tui_color(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn invalid_tui_settings_fall_back_independently() {
+        let (values, errors) =
+            toml_values_from_str("[tui]\ntheme = 'light'\nfg = '#zzzzzz'\nbg = '#ffffff'\n");
+        assert!(errors.is_empty());
+        let env = HashMap::from([("HCOM_THEME".to_string(), "unknown".to_string())]);
+        let (config, errors) = HcomConfig::load_from_sources(&values, Some(&env));
+        assert!(errors["theme"].contains("HCOM_THEME"));
+        assert!(errors["tui_fg"].contains("tui.fg"));
+        assert!(config.theme.is_empty());
+        assert!(config.tui_fg.is_empty());
+        assert_eq!(config.tui_bg, "#ffffff");
+    }
+
+    #[test]
     fn test_load_from_sources_copilot_delivery() {
         let none = HashMap::new();
         let config = HcomConfig::load_from_sources(&none, Some(&HashMap::new())).0;
@@ -2307,6 +2368,8 @@ auto_approve = false
             (FieldKind::Bool, _) => "0",
             (_, "terminal") => "print",
             (_, "title_mode") => "label",
+            (_, "theme") => "light",
+            (_, "tui_fg" | "tui_bg") => "#12aBcD",
             (_, name) if name.ends_with("_delivery") => "inject",
             (_, "auto_subscribe") => "sample",
             (_, "bootstrap_exclude") => "rules",
@@ -2673,9 +2736,39 @@ active = "default"
 
     #[test]
     #[serial]
+    fn first_config_load_preserves_existing_agent_env() {
+        let (_dir, hcom_dir, _home, _guard) = isolated_test_env();
+        let env = hcom_dir.join("env");
+        let original = b"# Keep comments and formatting\r\nANTHROPIC_MODEL='my model'\r\n";
+        std::fs::write(&env, original).unwrap();
+
+        HcomConfig::load(None);
+        assert!(hcom_dir.join("config.toml").is_file());
+        assert_eq!(std::fs::read(&env).unwrap(), original);
+        assert_eq!(load_env_extras(&env)["ANTHROPIC_MODEL"], "my model");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn first_config_load_leaves_dangling_env_link_alone() {
+        let (_dir, hcom_dir, _home, _guard) = isolated_test_env();
+        let env = hcom_dir.join("env");
+        let target = hcom_dir.join("managed-env");
+        std::os::unix::fs::symlink(&target, &env).unwrap();
+
+        HcomConfig::load(None);
+        assert_eq!(std::fs::read_link(env).unwrap(), target);
+        assert!(!target.exists());
+    }
+
+    #[test]
+    #[serial]
     fn default_config_file_does_not_pin_delivery() {
-        let (_dir, _hcom_dir, _home, _guard) = isolated_test_env();
+        let (_dir, hcom_dir, _home, _guard) = isolated_test_env();
         write_default_config().unwrap();
+        let env = std::fs::read_to_string(hcom_dir.join("env")).unwrap();
+        assert!(env.lines().any(|line| line == "ANTHROPIC_MODEL="));
         let content = std::fs::read_to_string(paths::config_toml_path()).unwrap();
         assert!(!content.contains("delivery"), "{content}");
         assert!(content.contains("[launch.claude]"), "{content}");

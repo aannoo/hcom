@@ -379,6 +379,36 @@ mod tests {
     // ── highlight_spans ───────────────────────────────────────────
 
     #[test]
+    fn search_highlight_keeps_theme_colors_when_text_matches_its_background() {
+        for (theme, fg, expected_fg, expected_bg) in [
+            ("dark", "#3c371e", palette::FG, palette::SEARCH_BG),
+            (
+                "light",
+                "#ffe68e",
+                Color::Rgb(38, 48, 76),
+                Color::Rgb(255, 230, 142),
+            ),
+        ] {
+            let theme = Theme::from_config(&crate::config::HcomConfig {
+                theme: theme.into(),
+                tui_fg: fg.into(),
+                ..Default::default()
+            });
+            let spans = highlight_spans(
+                vec![Span::styled("ab", Style::default().fg(palette::FG))],
+                Some("b"),
+            );
+            let mut buffer = Buffer::with_lines([Line::from(spans)]);
+            theme.apply(&mut buffer);
+
+            assert_eq!(buffer[(0, 0)].fg, expected_bg);
+            assert_eq!(buffer[(1, 0)].fg, expected_fg);
+            assert_eq!(buffer[(1, 0)].bg, expected_bg);
+            assert!(buffer[(1, 0)].modifier.contains(Modifier::BOLD));
+        }
+    }
+
+    #[test]
     fn highlight_spans_none_query_passthrough() {
         let spans = vec![Span::raw("hello")];
         let result = highlight_spans(spans.clone(), None);

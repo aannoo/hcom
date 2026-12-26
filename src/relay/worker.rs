@@ -533,11 +533,16 @@ pub fn ensure_worker() -> bool {
 /// Fire-and-forget, no readiness wait: called from hooks, `send`, the TUI and
 /// trigger_push(), so any hcom activity revives a missing worker.
 pub fn try_spawn_worker() {
+    try_spawn_worker_with_config(|| HcomConfig::load(None));
+}
+
+/// Reuse the dashboard's read-only snapshot while keeping config loading lazy
+/// for hooks that usually find an existing worker.
+pub(crate) fn try_spawn_worker_with_config(load: impl FnOnce() -> HcomConfig) {
     if is_relay_worker_running() {
         return;
     }
-    let config = HcomConfig::load(None);
-    if super::is_relay_enabled(&config) {
+    if super::is_relay_enabled(&load()) {
         do_spawn();
     }
 }

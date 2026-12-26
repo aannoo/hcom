@@ -173,6 +173,17 @@ fn run_app(app: &mut App, viewport_height: u16, in_alt_screen: &mut bool) -> Res
     Ok(())
 }
 
+fn start_dashboard() -> App {
+    let mut app = App::new();
+    // Neither theme loading nor the relay check should initialize missing
+    // config files. Doing so can overwrite an existing agent env file.
+    let (values, _) = crate::config::read_toml_values(&crate::paths::config_toml_path());
+    let (config, _) = crate::config::HcomConfig::load_from_sources(&values, None);
+    app.theme = theme::Theme::from_config(&config);
+    crate::relay::worker::try_spawn_worker_with_config(|| config);
+    app
+}
+
 /// Inner TUI lifecycle — everything after raw mode is enabled.
 fn run_inner(viewport_height: u16) -> Result<()> {
     execute!(stdout(), EnableBracketedPaste)?;
@@ -184,10 +195,7 @@ fn run_inner(viewport_height: u16) -> Result<()> {
         let _ = out.flush();
     }
 
-    let mut app = App::new();
-
-    // Auto-spawn relay-worker if relay is configured
-    crate::relay::worker::try_spawn_worker();
+    let mut app = start_dashboard();
 
     // HCOM_TUI_FULLSCREEN=1 starts directly in alternate screen (fullscreen) mode,
     // bypassing inline viewport which requires cursor position queries.
@@ -223,6 +231,8 @@ mod tests {
     use crate::tui::state::DataState;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+    use ratatui::style::Color;
     use std::cell::Cell;
     use std::rc::Rc;
 
@@ -267,10 +277,85 @@ mod tests {
         app
     }
 
-    fn render_once(app: &mut App) {
+    fn render_once(app: &mut App) -> Buffer {
         let backend = TestBackend::new(80, 24);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|frame| render::render(frame, app)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn tui_startup_leaves_existing_env_untouched() {
+        use crate::hooks::test_helpers::{EnvVarGuard, isolated_test_env};
+
+        let (_dir, hcom_dir, _home, _guard) = isolated_test_env();
+        let env = hcom_dir.join("env");
+        let original = "# Keep this comment\nDEMO_SETTING=keep-me\n";
+        std::fs::write(&env, original).unwrap();
+        let _fg = EnvVarGuard::set("HCOM_TUI_FG", "#123456");
+
+        let mut app = start_dashboard();
+        assert_eq!(std::fs::read_to_string(&env).unwrap(), original);
+        assert!(!hcom_dir.join("config.toml").exists());
+        let frame = render_once(&mut app);
+        assert_eq!(frame[(0, 0)].fg, Color::Rgb(18, 52, 86));
+    }
+
+    #[test]
+    fn tui_theme_keeps_terminal_defaults_until_selected() {
+        let mut app = make_test_app(Rc::new(Cell::new(0)));
+        let mut config = crate::config::HcomConfig::default();
+        app.theme = theme::Theme::from_config(&config);
+        let original = render_once(&mut app);
+        assert_eq!(original[(0, 0)].bg, Color::Reset);
+        assert_eq!(original[(2, 0)].fg, theme::palette::BLUE);
+
+        config.theme = "dark".into();
+        app.theme = theme::Theme::from_config(&config);
+        let dark = render_once(&mut app);
+        assert_eq!(dark[(0, 0)].bg, theme::palette::BG);
+        assert_eq!(dark[(2, 0)].fg, theme::palette::BLUE);
+
+        config.theme = "light".into();
+        app.theme = theme::Theme::from_config(&config);
+        let light = render_once(&mut app);
+        assert_eq!(light[(0, 0)].bg, Color::Rgb(247, 248, 252));
+        assert_ne!(light[(2, 0)].fg, dark[(2, 0)].fg);
+    }
+
+    #[test]
+    fn tui_overrides_cover_both_views_and_popups_but_keep_status_and_selection() {
+        let mut app = make_test_app(Rc::new(Cell::new(0)));
+        app.data
+            .agents
+            .push(test_helpers::make_test_agent("luna", 10.0));
+        app.theme = theme::Theme::from_config(&crate::config::HcomConfig {
+            theme: "light".into(),
+            tui_fg: "#123456".into(),
+            tui_bg: "#ffffff".into(),
+            ..Default::default()
+        });
+        let fg = Color::Rgb(18, 52, 86);
+        let bg = Color::Rgb(255, 255, 255);
+        for mode in [ViewMode::Inline, ViewMode::Vertical] {
+            app.ui.view_mode = mode;
+            app.ui.help_open = false;
+            let frame = render_once(&mut app);
+            let active = model::AgentStatus::Active.icon();
+            // The status bar also shows the icon, without a selection background.
+            assert!(frame.content.iter().any(|c| {
+                c.symbol() == active
+                    && c.fg == Color::Rgb(47, 103, 34)
+                    && c.bg == Color::Rgb(222, 230, 248)
+            }));
+            assert_eq!(frame[(79, 23)].bg, bg);
+
+            app.ui.help_open = true;
+            let help = render_once(&mut app);
+            assert!(help.content.iter().any(|c| c.symbol() == "a" && c.fg == fg));
+            assert_eq!(help[(40, 12)].bg, bg);
+        }
     }
 
     #[test]
