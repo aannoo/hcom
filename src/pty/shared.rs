@@ -319,6 +319,20 @@ pub(super) fn note_user_keystroke(
     approval_cleared
 }
 
+/// Count text typed by `hcom term inject` as user activity. The gate reads the
+/// composer off the screen, so without this a wake sent before the text is drawn
+/// is appended to it. hcom's own wakes use the same port and must not hold up
+/// their own Enter.
+pub(super) fn note_injected_text(screen_state: &Arc<RwLock<ScreenState>>, text: &str) {
+    let typed = text.chars().any(|c| !c.is_control());
+    if typed
+        && !text.starts_with(crate::delivery::WAKE_TRIGGER)
+        && let Ok(mut state) = screen_state.write()
+    {
+        state.last_user_input = Instant::now();
+    }
+}
+
 /// Publish PTY approval edges independently of the delivery queue.
 ///
 /// Approval is agent state: `hcom list` must report it even when no message
@@ -2303,5 +2317,22 @@ No session found matching 'never-saved'"
         clear_launch_context_env();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert!(parsed.get("pane_id").is_none());
+    }
+
+    #[test]
+    fn injected_text_counts_as_typing_but_a_wake_does_not() {
+        let old = Instant::now() - Duration::from_secs(30);
+        let marks = |text: &str| {
+            let state = Arc::new(RwLock::new(ScreenState {
+                last_user_input: old,
+                ..Default::default()
+            }));
+            note_injected_text(&state, text);
+            state.read().unwrap().last_user_input != old
+        };
+        assert!(marks("a draft"));
+        for own in ["<hcom>", "<hcom>luna → nova: hi</hcom>", "\r", "\x1b"] {
+            assert!(!marks(own), "{own:?}");
+        }
     }
 }

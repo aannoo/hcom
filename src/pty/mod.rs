@@ -1416,6 +1416,7 @@ impl Proxy {
                     {
                         inject::InjectResult::Inject(text) => {
                             if !child_exited {
+                                shared::note_injected_text(&self.delivery_state, &text);
                                 child_input.push(text.as_bytes(), Some(InputOrigin::Injected));
                             }
                         }

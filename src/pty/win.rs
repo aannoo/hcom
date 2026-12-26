@@ -966,6 +966,7 @@ impl Proxy {
                     let completed = match inject_server.read_client(index) {
                         Ok(InjectResult::Inject(text)) => {
                             trace::bytes(Hop::Inject, text.as_bytes());
+                            shared::note_injected_text(&screen_state, &text);
                             if let Ok(mut w) = writer.lock() {
                                 let _ = w.write_all(text.as_bytes());
                                 let _ = w.flush();
