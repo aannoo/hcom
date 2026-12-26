@@ -4380,8 +4380,10 @@ binary = "wezterm"
 
     /// Reaches the usage error without contacting Ghostty, so this also proves
     /// the embedded script parses.
+    // Serial: other tests empty PATH, and this one needs osascript on it.
     #[cfg(target_os = "macos")]
     #[test]
+    #[serial]
     fn test_ghostty_script_rejects_unknown_command() {
         let (open, _) = ghostty_script_argv("ghostty");
         let output = Command::new("osascript")
