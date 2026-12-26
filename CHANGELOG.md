@@ -32,13 +32,14 @@ UTC release dates from [PyPI](https://pypi.org/project/hcom/#history).
 - Fixed kitty launches failing on a stale `KITTY_LISTEN_ON`, splitting into another kitty instance's window, and erroring inside kitty without remote control instead of opening a tab or window. `hcom config terminal kitty --setup` now finds kitty's real socket (kitty appends `-PID` to `listen_on`), reads `allow_remote_control` the way kitty does, creates kitty.conf if missing, and exits non-zero on failure.
 - Fixed a slow-booting Claude agent being reported as "never connected" by the mod health check and then rejecting every hook.
 - Fixed Antigravity delivery blocking on an idle agent because its mode hint (`Auto mode: … to cycle)`) read as a typed draft.
-- Fixed `hcom f` failing with Codex 0.180, which refuses sandbox settings on a fork.
+- Fixed `hcom f` failing with Codex 0.180, which refuses sandbox settings on a fork, and forks into another directory. A Codex fork now runs in its parent's directory, and `--dir` with another one is an error.
+- Fixed `hcom term inject <name> <text> --enter` leaving the text unsent in Codex. It now checks that the text was submitted, and fails if it wasn't.
 - Fixed Codex agents never reading a message when Codex dropped the Enter hcom pressed during startup.
 - Fixed "database is locked" errors by making idle agents write to the database about 14 times less often.
 - Fixed idle Claude agents starting a new helper process every 10 seconds; they now start about two a minute.
 - Fixed Claude losing message delivery after `/resume` or `/branch` inside a running agent, and its tag after `/clear`.
 - Fixed an agent that still uses the name of its previous conversation being told to take that name over with `hcom start --as`; it now gets its current name.
-- Fixed OpenCode launches blocking when the footer shortcut hints are hidden, and losing the first message on a slow start.
+- Fixed OpenCode launches blocking when the footer shortcut hints are hidden, `--session` and `--continue` launches and forks getting no messages before their first prompt, and losing the first message on a slow start.
 - Fixed OpenCode agents that work in a subdirectory no longer receiving messages after about an hour, and subagents taking over the agent's name.
 - Fixed OpenCode, Kilo, Pi and OMP agents becoming unreachable after `hcom start --as`.
 - Fixed Copilot being sent the same dropped prompt again and again; retries now back off.

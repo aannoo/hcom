@@ -2100,7 +2100,7 @@ pub fn launch(db: &HcomDb, mut params: LaunchParams) -> Result<LaunchResult> {
         // not inherit it.
         if matches!(tool_type, "opencode" | "kilo") {
             instance_env.insert(
-                "HCOM_RESUME_SESSION_ID".to_string(),
+                opencode_preprocessing::RESUME_SESSION_ENV.to_string(),
                 params.prior_session_id.clone().unwrap_or_default(),
             );
         }
