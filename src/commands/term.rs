@@ -73,6 +73,9 @@ fn no_terminal_error(db: &HcomDb, name: &str) -> String {
         Ok(Some(inst)) if inst.background != 0 => {
             format!("'{name}' is headless, so it has no terminal screen")
         }
+        Ok(Some(inst)) if inst.status_context == "exit:session_switch" => format!(
+            "'{name}' is an earlier conversation: its terminal now runs another one, under its own name (see hcom list)"
+        ),
         // The row can exist before the PTY registers its port, in any status,
         // so this can't distinguish "still starting" from "not hcom-launched".
         Ok(Some(_)) => format!(
@@ -570,6 +573,21 @@ mod tests {
 
         let flags_only = vec!["--json".to_string()];
         assert_eq!(first_positional(&flags_only), None);
+    }
+
+    #[test]
+    fn test_no_terminal_error_tells_an_earlier_conversation_from_a_starting_one() {
+        let db = test_db();
+        for (name, context) in [("zori", "exit:session_switch"), ("luna", "")] {
+            db.conn()
+                .execute(
+                    "INSERT INTO instances (name, created_at, status_context) VALUES (?1, 0, ?2)",
+                    rusqlite::params![name, context],
+                )
+                .unwrap();
+        }
+        assert!(no_terminal_error(&db, "zori").contains("is an earlier conversation"));
+        assert!(no_terminal_error(&db, "luna").contains("still starting"));
     }
 
     #[test]
