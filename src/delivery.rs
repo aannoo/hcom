@@ -934,17 +934,11 @@ impl Default for ScreenState {
 /// about 1s; round up for headroom.
 pub(crate) const SUBMIT_SETTLE_COOLDOWN_MS: u64 = 1500;
 
-/// Pause between seeing the injected text in the composer and pressing Enter
-/// (`PtySpec::pre_enter_settle_ms`).
-pub(crate) fn pre_enter_settle(tool: &str) -> Option<Duration> {
-    let ms = tool
-        .parse::<crate::tool::Tool>()
-        .ok()?
-        .spec()
-        .pty
-        .pre_enter_settle_ms;
-    (ms > 0).then(|| Duration::from_millis(ms))
-}
+/// Pause between seeing injected text in the composer and pressing Enter. A TUI
+/// can take text and an Enter that arrive together for a paste: Codex drops the
+/// Enter for 120 ms, Qoder submits the text twice. One pause for every tool,
+/// because hcom can't know which others do this, or start to.
+pub(crate) const PRE_ENTER_SETTLE: Duration = Duration::from_millis(250);
 
 /// How long a negative approval scrape must hold before it clears the latched
 /// signal. Redraw bursts (cursor's approval prompt animating its selection /
@@ -2514,9 +2508,7 @@ pub fn run_delivery_loop(
                                 "Injected text exclusively owns the input box",
                             );
 
-                            if let Some(settle) = pre_enter_settle(&config.tool) {
-                                std::thread::sleep(settle);
-                            }
+                            std::thread::sleep(PRE_ENTER_SETTLE);
 
                             // Re-check all submit hazards from one fresh snapshot.
                             // The prompt can change between render detection and Enter.
@@ -3633,14 +3625,6 @@ mod tests {
         let result = evaluate_gate(&config, &state, true);
         assert!(!result.safe);
         assert_eq!(result.reason, "nav_overlay");
-    }
-
-    #[test]
-    fn only_qoder_waits_before_enter() {
-        assert_eq!(pre_enter_settle("qoder"), Some(Duration::from_millis(250)));
-        for tool in ["claude", "codex", "copilot", "kimi", "adhoc"] {
-            assert_eq!(pre_enter_settle(tool), None, "{tool}");
-        }
     }
 
     #[test]

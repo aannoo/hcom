@@ -104,9 +104,19 @@ pub fn inject_text_remote_result(
     }
     if enter {
         if !text.is_empty() {
-            wait_for_text_rendered(port, text);
+            let rendered = wait_for_text_rendered(port, text);
+            std::thread::sleep(crate::delivery::PRE_ENTER_SETTLE);
+            inject_raw(port, b"\r")?;
+            if rendered && !submit(port, text) {
+                return Err(format!(
+                    "Typed {} chars into {name}, but Enter did not submit them. \
+                     Check `hcom term {name}`, then retry with: hcom term inject {name} --enter",
+                    text.len()
+                ));
+            }
+        } else {
+            inject_raw(port, b"\r")?;
         }
-        inject_raw(port, b"\r")?;
     }
 
     let label = match (text.is_empty(), enter) {
@@ -125,16 +135,46 @@ pub fn inject_text_remote_result(
 /// through once the deadline passes — same best-effort behavior as before.
 const TEXT_RENDER_TIMEOUT: Duration = Duration::from_secs(2);
 
-fn wait_for_text_rendered(port: i32, text: &str) {
+fn wait_for_text_rendered(port: i32, text: &str) -> bool {
     let deadline = Instant::now() + TEXT_RENDER_TIMEOUT;
     while Instant::now() < deadline {
-        if let Some(screen) = query_screen(port)
-            && screen.get("input_text").and_then(|v| v.as_str()) == Some(text)
-        {
-            return;
+        if input_box_holds(port, text) {
+            return true;
         }
         std::thread::sleep(Duration::from_millis(30));
     }
+    false
+}
+
+/// Whether the input box holds exactly `text`.
+fn input_box_holds(port: i32, text: &str) -> bool {
+    query_screen(port)
+        .is_some_and(|screen| screen.get("input_text").and_then(|v| v.as_str()) == Some(text))
+}
+
+/// Total wait for a submit, short enough for the relay's RPC timeout.
+const SUBMIT_TIMEOUT: Duration = Duration::from_secs(6);
+const SUBMIT_RETRY: Duration = Duration::from_secs(1);
+
+/// Wait until the text left the input box after Enter, pressing Enter again
+/// while it is still there: a TUI that is starting up can accept text before it
+/// accepts Enter. Presses only when the box still holds exactly our text.
+fn submit(port: i32, text: &str) -> bool {
+    let start = Instant::now();
+    let mut pressed = start;
+    while input_box_holds(port, text) {
+        if start.elapsed() >= SUBMIT_TIMEOUT {
+            return false;
+        }
+        if pressed.elapsed() >= SUBMIT_RETRY {
+            if inject_raw(port, b"\r").is_err() {
+                return false;
+            }
+            pressed = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    true
 }
 
 /// Inject text into PTY via inject port (CLI wrapper).
