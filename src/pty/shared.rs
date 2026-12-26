@@ -232,6 +232,9 @@ pub(super) fn update_delivery_state(
             Some(Tool::Codex) => screen.is_codex_side_chat_visible(),
             _ => false,
         };
+        state.menu_since = (matches!(target.known_tool(), Some(Tool::Claude))
+            && screen.is_claude_menu_visible())
+        .then(|| state.menu_since.unwrap_or(now));
         // hcom's own trigger can stay in the input box: Claude puts back a bare
         // wake its hook blocked, Codex can drop an Enter pressed during startup.
         // The gate must not mistake it for a user draft.

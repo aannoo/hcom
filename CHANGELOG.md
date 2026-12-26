@@ -60,6 +60,7 @@ UTC release dates from [PyPI](https://pypi.org/project/hcom/#history).
 - Fixed `hcom kill` leaving a Claude agent running after `←` had moved it to the background.
 - Fixed Claude background sessions without an hcom name starting an hcom process every few seconds.
 - Fixed a Claude `/fork` copy taking the name of the conversation it was copied from.
+- Showed a Claude agent as blocked while a menu such as `/rate-limit-options` covers its prompt; it showed as listening while messages waited [#176](https://github.com/aannoo/hcom/issues/176).
 - Fixed a message wake being typed into text that `hcom term inject` had just entered [#214](https://github.com/aannoo/hcom/issues/214).
 - Fixed Grok leader processes left running when hcom itself was killed or crashed; the next Grok launch stops them [#186](https://github.com/aannoo/hcom/issues/186).
 

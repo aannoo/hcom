@@ -895,6 +895,9 @@ pub struct ScreenState {
     /// `is_claude_session_switcher_visible`). Also set while a Codex `/btw` side
     /// chat shows its composer (`is_codex_side_chat_visible`).
     pub nav_overlay: bool,
+    /// Since when a Claude menu has covered the prompt (see
+    /// `ScreenTracker::is_claude_menu_visible`).
+    pub menu_since: Option<Instant>,
     /// The input box holds only a leftover `<hcom>` wake on one row: Claude put
     /// back a bare wake its hook blocked with nothing pending, or Codex dropped
     /// an Enter pressed during startup but kept the text (see
@@ -924,6 +927,7 @@ impl Default for ScreenState {
             approval_scrape_latched: false,
             approval_scrape_negative_since: None,
             nav_overlay: false,
+            menu_since: None,
             leftover_wake: false,
             startup_loading: false,
         }
@@ -1336,6 +1340,53 @@ fn bound_session(db: &HcomDb, name: &str) -> Option<String> {
         .flatten()?
         .session_id
         .filter(|id| !id.is_empty())
+}
+
+/// How long a menu must stay open before the agent counts as blocked: a user
+/// passing through `/model` is not worth an event.
+const MENU_BLOCKED_AFTER: Duration = Duration::from_secs(5);
+const MENU_CONTEXT: &str = "tui:menu-open";
+
+/// Report an idle Claude whose prompt is covered by a menu as blocked. Claude
+/// runs no hook for a menu it opens itself (`/rate-limit-options`) and holds
+/// every submission until it is answered, so `listening` would be wrong.
+fn publish_menu_status(db: &HcomDb, state: &DeliveryState, name: &str) {
+    // The trust dialog at startup looks the same. Until a session is bound the
+    // status marks the row as a launch, which SessionStart needs to bind it.
+    if bound_session(db, name).is_none() {
+        return;
+    }
+    let since = state.screen.read().ok().and_then(|s| s.menu_since);
+    let Ok(Some((status, context))) = db.get_status(name) else {
+        return;
+    };
+    let (status, context, detail) = match since {
+        Some(at) if status == ST_LISTENING && at.elapsed() >= MENU_BLOCKED_AFTER => {
+            (ST_BLOCKED, MENU_CONTEXT, "a menu is open in Claude")
+        }
+        None if status == ST_BLOCKED && context == MENU_CONTEXT => {
+            // Not a `tui:` context: the TUI draws those as blocked.
+            (ST_LISTENING, "", "")
+        }
+        _ => return,
+    };
+    let position = db.get_cursor(name);
+    let mut data = serde_json::json!({
+        "status": status, "context": context, "position": position,
+    });
+    if !detail.is_empty() {
+        data["detail"] = serde_json::json!(detail);
+    }
+    if let Err(e) = db
+        .set_status(name, status, context)
+        .and_then(|()| db.log_event("status", name, &data).map(|_| ()))
+    {
+        log_warn(
+            "native",
+            "delivery.menu_status_fail",
+            &format!("{name}: {e}"),
+        );
+    }
 }
 
 /// Fixed retry delay between gate-blocked delivery attempts.
@@ -2013,6 +2064,9 @@ pub fn run_delivery_loop(
                 config,
                 &mut launch_outcome,
             );
+            if config.tool == "claude" {
+                publish_menu_status(db, state, &current_name);
+            }
 
             // report_health waits for SessionStart and the mod's connect grace.
             if claude_mod
@@ -2158,6 +2212,9 @@ pub fn run_delivery_loop(
                 config,
                 &mut launch_outcome,
             );
+            if config.tool == "claude" {
+                publish_menu_status(db, state, &current_name);
+            }
 
             match delivery_state {
                 State::Idle => {
@@ -3149,6 +3206,7 @@ mod tests {
             approval_scrape_latched: false,
             approval_scrape_negative_since: None,
             nav_overlay: false,
+            menu_since: None,
             leftover_wake: false,
             startup_loading: false,
         }
@@ -4249,5 +4307,57 @@ mod tests {
             .unwrap();
 
         assert_eq!(build_wake_inject_text(&db, "keno", 24), "<hcom>");
+    }
+
+    #[test]
+    fn an_open_menu_blocks_an_idle_claude_until_it_closes() {
+        let (_dir, db) = {
+            let dir = tempfile::tempdir().unwrap();
+            let db = HcomDb::open_raw(&dir.path().join("test.db")).unwrap();
+            db.init_db().unwrap();
+            (dir, db)
+        };
+        db.conn()
+            .execute(
+                "INSERT INTO instances (name, tool, status, status_context, created_at)
+                 VALUES ('nova', 'claude', 'listening', '', 0)",
+                [],
+            )
+            .unwrap();
+        let state = make_state(safe_screen(), 0);
+        let status = || db.get_status("nova").unwrap().unwrap();
+        let menu = |since: Option<Instant>| {
+            state.screen.write().unwrap().menu_since = since;
+            publish_menu_status(&db, &state, "nova");
+        };
+        let open = Instant::now() - MENU_BLOCKED_AFTER;
+
+        // The trust dialog, before SessionStart: the launch status must stay.
+        db.set_status("nova", ST_LISTENING, "start").unwrap();
+        menu(Some(open));
+        menu(None);
+        assert_eq!(status(), (ST_LISTENING.into(), "start".into()));
+        db.conn()
+            .execute("UPDATE instances SET session_id = 'sess-1'", [])
+            .unwrap();
+
+        menu(Some(Instant::now()));
+        assert_eq!(status().0, ST_LISTENING, "a menu just opened");
+        menu(Some(open));
+        assert_eq!(status(), (ST_BLOCKED.into(), MENU_CONTEXT.into()));
+        menu(None);
+        assert_eq!(status(), (ST_LISTENING.into(), String::new()));
+
+        // Hooks own every other status.
+        for (owned, context) in [
+            (ST_ACTIVE, "prompt"),
+            (ST_INACTIVE, "failure:rate_limit"),
+            (ST_BLOCKED, "pty:approval"),
+        ] {
+            db.set_status("nova", owned, context).unwrap();
+            menu(Some(open));
+            menu(None);
+            assert_eq!(status(), (owned.into(), context.into()));
+        }
     }
 }

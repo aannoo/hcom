@@ -1010,6 +1010,23 @@ impl ScreenTracker {
         })
     }
 
+    /// True while a Claude menu covers the prompt: no input box, and the screen
+    /// ends in a dialog footer (`enter to confirm · esc to cancel`). Two lines,
+    /// because a narrow pane wraps it.
+    pub fn is_claude_menu_visible(&self) -> bool {
+        let lines = self.get_screen_lines();
+        let mut last: Vec<&str> = lines
+            .iter()
+            .rev()
+            .map(|line| line.trim())
+            .filter(|line| !line.is_empty())
+            .take(2)
+            .collect();
+        last.reverse();
+        last.join(" ").to_lowercase().ends_with("esc to cancel")
+            && self.get_claude_input_box().is_none()
+    }
+
     /// True while a Codex `/btw` side chat has focus or shows its empty composer,
     /// whose placeholder the main composer never uses (the `Side from main`
     /// footer is not always drawn). A wide terminal puts the side chat right of a
@@ -3205,6 +3222,31 @@ mod tests {
     fn output_stable_zero_always_true() {
         let t = make_tracker(24, 80, "");
         assert!(t.is_output_stable(0));
+    }
+
+    #[test]
+    fn claude_menu_is_a_dialog_footer_without_an_input_box() {
+        let menu = |rows: &[&str]| {
+            let mut t = make_tool_tracker(24, 80, crate::tool::Tool::Claude);
+            render_rows(&mut t, rows);
+            t.is_claude_menu_visible()
+        };
+        // Observed in Claude Code 2.1.358.
+        assert!(menu(&[
+            "  What do you want to do?",
+            "  ❯ Adjust monthly spend limit: A$2.00",
+            "    Wait for limit to reset",
+            "",
+            "  enter to confirm · esc to cancel",
+        ]));
+        assert!(menu(&[
+            "  ❯ 1. Stop",
+            "  Enter to confirm · Esc to",
+            "  cancel"
+        ]));
+        // The same words in a reply, above the prompt or in it.
+        assert!(!menu(&["⏺ Press esc to cancel", "", "done"]));
+        assert!(!claude_box(&["❯ esc to cancel"]).is_claude_menu_visible());
     }
 
     #[test]
