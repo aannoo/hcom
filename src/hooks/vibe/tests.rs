@@ -1,115 +1,22 @@
-//! Vibe hook tests: `hooks.toml` install and the handlers.
+//! Vibe hook tests: the plugin install, the launch env and the handlers.
 
 use serde_json::{Value, json};
 use serial_test::serial;
-use toml_edit::DocumentMut;
 
-use super::config::{
-    VIBE_HOOK_COMMANDS, build_vibe_hook_command, merge_hcom_hooks, remove_hcom_hooks,
-    verify_hooks_at,
-};
+use super::config::{VIBE_HOOK_COMMANDS, install_at, launch_env, remove_at, render_hooks};
 use super::{
-    handle_notification, handle_posttool, handle_preagent, handle_sessionend, is_hcom_main_agent,
+    handle_notification, handle_posttool, handle_preagent, handle_pretool, handle_sessionend,
+    handle_sessionstart, launched_by_hcom,
 };
 use crate::db::HcomDb;
 use crate::hooks::HookPayload;
 use crate::hooks::common::commit_delivery_ack;
+use crate::hooks::runtime::LaunchCtx;
 use crate::shared::context::HcomContext;
 use crate::shared::{ST_ACTIVE, ST_BLOCKED, ST_LISTENING};
 
-const USER_ROWS: &str = r#"
-[[hooks]]
-name = "my-lint"
-type = "post_tool"
-command = "ruff check ."
-
-[[hooks]]
-name = "hcom-pre-tool"
-type = "pre_tool"
-command = "/opt/dev/hcom/target/debug/hcom vibe-pretool"
-"#;
-
-fn hook_names(doc: &DocumentMut) -> Vec<String> {
-    doc.get("hooks")
-        .and_then(|item| item.as_array_of_tables())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|t| t.get("name").and_then(|v| v.as_str()).map(String::from))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-#[test]
-#[serial]
-fn merge_keeps_user_rows_replaces_hcom_rows_and_is_idempotent() {
-    let mut doc: DocumentMut = USER_ROWS.parse().unwrap();
-    merge_hcom_hooks(&mut doc);
-    let once = doc.to_string();
-    merge_hcom_hooks(&mut doc);
-    assert_eq!(doc.to_string(), once, "merge must be idempotent");
-
-    let names = hook_names(&doc);
-    // The stale dev-build row is replaced, the user row stays first.
-    assert_eq!(names[0], "my-lint");
-    assert_eq!(names.len(), 1 + VIBE_HOOK_COMMANDS.len());
-    for (name, _, _) in VIBE_HOOK_COMMANDS {
-        assert_eq!(names.iter().filter(|n| n == name).count(), 1, "{name}");
-    }
-
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("hooks.toml");
-    std::fs::write(&path, doc.to_string()).unwrap();
-    assert!(verify_hooks_at(&path));
-
-    remove_hcom_hooks(&mut doc);
-    assert_eq!(hook_names(&doc), vec!["my-lint".to_string()]);
-    std::fs::write(&path, doc.to_string()).unwrap();
-    assert!(!verify_hooks_at(&path));
-}
-
-#[test]
-#[serial]
-fn inline_hook_arrays_are_merged_verified_and_removed() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("hooks.toml");
-    for (source, user_rows) in [
-        ("hooks = []\n", vec![]),
-        (
-            "hooks = [{ name = \"my-lint\", type = \"post_tool\", command = \"ruff check .\" }]\n",
-            vec!["my-lint".to_string()],
-        ),
-    ] {
-        let mut doc: DocumentMut = source.parse().unwrap();
-        merge_hcom_hooks(&mut doc);
-        assert!(doc.to_string().contains("[[hooks]]\n"), "{doc}");
-        let names = hook_names(&doc);
-        assert_eq!(names[..user_rows.len()], user_rows[..], "{source}");
-        assert_eq!(names.len(), user_rows.len() + VIBE_HOOK_COMMANDS.len());
-        std::fs::write(&path, doc.to_string()).unwrap();
-        assert!(verify_hooks_at(&path), "{source}");
-
-        remove_hcom_hooks(&mut doc);
-        assert_eq!(hook_names(&doc), user_rows, "{source}");
-    }
-
-    // An inline list that already holds hcom's rows verifies as installed.
-    let mut doc = DocumentMut::new();
-    merge_hcom_hooks(&mut doc);
-    let inline: Vec<String> = doc["hooks"]
-        .as_array_of_tables()
-        .unwrap()
-        .iter()
-        .map(|t| t.clone().into_inline_table().to_string())
-        .collect();
-    std::fs::write(&path, format!("hooks = [{}]\n", inline.join(", "))).unwrap();
-    assert!(verify_hooks_at(&path));
-}
-
-#[test]
-fn launch_hooks_path_follows_the_launch_env() {
-    use crate::hooks::runtime::LaunchCtx;
-    let launch = |env: &[(&str, &str)]| LaunchCtx {
+fn launch_ctx(env: &[(&str, &str)], auto_approve: bool) -> LaunchCtx {
+    LaunchCtx {
         tool: crate::tool::Tool::Vibe,
         env: env
             .iter()
@@ -117,22 +24,142 @@ fn launch_hooks_path_follows_the_launch_env() {
             .collect(),
         cwd: std::path::PathBuf::from("/work/proj"),
         args: Vec::new(),
-        auto_approve: false,
+        auto_approve,
+    }
+}
+
+#[test]
+fn plugin_is_off_by_default_and_its_hooks_route_to_vibe() {
+    let dir = tempfile::tempdir().unwrap();
+    install_at(dir.path()).unwrap();
+    let plugin = dir.path().join("plugins").join("hcom");
+    let manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(plugin.join("plugin.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest["name"], "hcom");
+    assert_eq!(
+        manifest["extensions"]["ai.mistral.vibe"]["defaultEnabled"],
+        false
+    );
+
+    let hooks: toml_edit::DocumentMut = render_hooks().parse().unwrap();
+    let rows = hooks["hooks"].as_array_of_tables().unwrap();
+    assert_eq!(rows.len(), VIBE_HOOK_COMMANDS.len());
+    for ((hook_type, command, matcher), row) in VIBE_HOOK_COMMANDS.iter().zip(rows.iter()) {
+        assert_eq!(row["type"].as_str(), Some(*hook_type));
+        assert!(row["command"].as_str().unwrap().ends_with(command));
+        assert_eq!(row.get("match").and_then(|v| v.as_str()), *matcher);
+        assert_eq!(
+            crate::tool::Tool::from_hook_name(command),
+            Some(crate::tool::Tool::Vibe)
+        );
+    }
+}
+
+#[test]
+fn install_refreshes_an_old_copy_and_remove_leaves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let user_hooks = dir.path().join("hooks.toml");
+    std::fs::write(&user_hooks, "hooks = []\n").unwrap();
+    install_at(dir.path()).unwrap();
+    let plugin = dir.path().join("plugins").join("hcom");
+    let hooks = plugin.join("ai.mistral.vibe").join("hooks.toml");
+    let current = std::fs::read_to_string(&hooks).unwrap();
+
+    let old = current.replace("timeout = 30", "timeout = 5");
+    assert_ne!(old, current);
+    std::fs::write(&hooks, old).unwrap();
+    install_at(dir.path()).unwrap();
+    assert_eq!(std::fs::read_to_string(&hooks).unwrap(), current);
+
+    assert!(remove_at(dir.path()).unwrap());
+    assert!(!plugin.exists());
+    assert!(!remove_at(dir.path()).unwrap());
+    assert_eq!(
+        std::fs::read_to_string(&user_hooks).unwrap(),
+        "hooks = []\n"
+    );
+}
+
+#[test]
+fn another_plugin_named_hcom_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = dir.path().join("plugins").join("hcom");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(plugin.join("plugin.json"), "{\"name\":\"hcom\"}").unwrap();
+    let error = install_at(dir.path()).unwrap_err();
+    assert!(error.to_string().contains("another plugin"), "{error}");
+    assert!(!remove_at(dir.path()).unwrap());
+    assert_eq!(
+        std::fs::read_to_string(plugin.join("plugin.json")).unwrap(),
+        "{\"name\":\"hcom\"}"
+    );
+}
+
+#[test]
+fn ensure_installed_follows_the_launch_env() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let installed = |vibe_home: &std::path::Path| {
+        vibe_home
+            .join("plugins")
+            .join("hcom")
+            .join("plugin.json")
+            .is_file()
     };
-    let path = |env: &[(&str, &str)]| super::config::launch_hooks_path(&launch(env));
-    assert_eq!(
-        path(&[("HOME", "/home/u")]),
-        std::path::Path::new("/home/u/.vibe/hooks.toml")
-    );
-    assert_eq!(
-        path(&[("HOME", "/home/u"), ("VIBE_HOME", "/opt/vibe")]),
-        std::path::Path::new("/opt/vibe/hooks.toml")
-    );
+    let mut ctx = launch_ctx(&[("HOME", home.to_str().unwrap())], true);
+    ctx.cwd = dir.path().join("proj");
+    super::ensure_installed(&ctx).unwrap();
+    assert!(installed(&home.join(".vibe")));
+
     // Relative to the launch dir, where Vibe resolves it.
-    assert_eq!(
-        path(&[("HOME", "/home/u"), ("VIBE_HOME", "vh")]),
-        std::path::Path::new("/work/proj/vh/hooks.toml")
+    ctx.env.insert("VIBE_HOME".into(), "vh".into());
+    super::ensure_installed(&ctx).unwrap();
+    assert!(installed(&ctx.cwd.join("vh")));
+}
+
+#[test]
+fn launch_env_enables_the_plugin_and_follows_auto_approve() {
+    let allow_key = if cfg!(windows) {
+        "VIBE_TOOLS__POWERSHELL__ALLOWLIST_EXTRA"
+    } else {
+        "VIBE_TOOLS__BASH__ALLOWLIST_EXTRA"
+    };
+    let list = |ctx: &LaunchCtx, key: &str| -> Option<Vec<String>> {
+        launch_env(ctx)
+            .into_iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, value)| serde_json::from_str(&value).unwrap())
+    };
+    let send = format!("{} send", crate::runtime_env::build_hcom_command());
+
+    let on = launch_ctx(
+        &[
+            ("VIBE_ENABLED_PLUGINS", r#"["mine"]"#),
+            (allow_key, r#"["npm test"]"#),
+        ],
+        true,
     );
+    assert_eq!(list(&on, "VIBE_ENABLED_PLUGINS").unwrap(), ["mine", "hcom"]);
+    let allowed = list(&on, allow_key).unwrap();
+    assert_eq!(allowed[0], "npm test");
+    assert!(allowed.contains(&send));
+    // Anything that can start, kill or drive agents still asks.
+    assert!(!allowed.iter().any(|entry| entry.ends_with(" kill")));
+
+    // A launch from inside another Vibe agent inherits its values.
+    let inherited: Vec<(String, String)> = launch_env(&on);
+    let inherited: Vec<(&str, &str)> = inherited
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    assert_eq!(launch_env(&launch_ctx(&inherited, true)), launch_env(&on));
+    let off = launch_ctx(&inherited, false);
+    assert_eq!(list(&off, allow_key).unwrap(), ["npm test"]);
+
+    let off = launch_ctx(&[], false);
+    assert_eq!(list(&off, "VIBE_ENABLED_PLUGINS").unwrap(), ["hcom"]);
+    assert_eq!(list(&off, allow_key), None);
 }
 
 #[test]
@@ -177,7 +204,7 @@ fn vibe_home_follows_the_launch_precedence_and_is_absolute() {
 #[test]
 #[serial]
 fn hooks_add_and_remove_use_the_home_from_the_hcom_env_file() {
-    use super::{remove_vibe_hooks, try_setup_vibe_hooks};
+    use super::{remove_vibe_plugin, try_setup_vibe_plugin, verify_vibe_plugin_installed};
     use crate::hooks::test_helpers::{EnvVarGuard, isolated_test_env};
     let (_dir, hcom_dir, home, _guard) = isolated_test_env();
     let _vibe_home = EnvVarGuard::unset("VIBE_HOME");
@@ -187,45 +214,14 @@ fn hooks_add_and_remove_use_the_home_from_the_hcom_env_file() {
         format!("VIBE_HOME={}\n", env_file_home.display()),
     )
     .unwrap();
-    let hooks = env_file_home.join("hooks.toml");
 
-    try_setup_vibe_hooks(false).unwrap();
-    assert!(verify_hooks_at(&hooks));
-    assert!(!home.join(".vibe").join("hooks.toml").exists());
-    assert!(remove_vibe_hooks());
-    assert!(!verify_hooks_at(&hooks));
-}
-
-#[test]
-fn remove_drops_empty_hooks_array() {
-    let mut doc = DocumentMut::new();
-    merge_hcom_hooks(&mut doc);
-    remove_hcom_hooks(&mut doc);
-    assert!(doc.get("hooks").is_none());
-}
-
-#[test]
-fn hook_rows_use_hcom_prefix_and_vibe_types() {
-    let mut doc = DocumentMut::new();
-    merge_hcom_hooks(&mut doc);
-    let arr = doc["hooks"].as_array_of_tables().unwrap();
-    for ((name, hook_type, command), row) in VIBE_HOOK_COMMANDS.iter().zip(arr.iter()) {
-        assert_eq!(row["name"].as_str(), Some(*name));
-        assert_eq!(row["type"].as_str(), Some(*hook_type));
-        assert_eq!(
-            row["command"].as_str(),
-            Some(build_vibe_hook_command(command).as_str())
-        );
-        // Vibe rejects `strict` on several hook types; hcom never sets it.
-        assert!(row.get("strict").is_none());
-    }
-    // Every hook name routes back to Vibe.
-    for (_, _, command) in VIBE_HOOK_COMMANDS {
-        assert_eq!(
-            crate::tool::Tool::from_hook_name(command),
-            Some(crate::tool::Tool::Vibe)
-        );
-    }
+    try_setup_vibe_plugin().unwrap();
+    assert!(verify_vibe_plugin_installed());
+    assert!(env_file_home.join("plugins").join("hcom").is_dir());
+    assert!(!home.join(".vibe").exists());
+    assert!(remove_vibe_plugin().unwrap());
+    assert!(!verify_vibe_plugin_installed());
+    assert!(!remove_vibe_plugin().unwrap());
 }
 
 // ── Handlers ────────────────────────────────────────────────────────────
@@ -408,7 +404,7 @@ fn post_tool_failure_leaves_approval_block_but_holds_messages() {
     let row = db.get_instance_full("vela").unwrap().unwrap();
     assert_eq!(
         (row.status.as_str(), row.status_context.as_str()),
-        (ST_ACTIVE, "approved:file_system.bash")
+        (ST_ACTIVE, "denied:file_system.bash")
     );
     assert_eq!(last_event_id(&db, "vela"), before);
 
@@ -445,48 +441,138 @@ fn turn_completed_notification_sets_listening() {
 }
 
 #[test]
-fn only_hcom_launched_vibe_main_agents_pass_the_gate() {
-    let main = json!({"session_id": "ses-1", "parent_session_id": null});
-    let sub = json!({"session_id": "ses-2", "parent_session_id": "ses-1"});
-    assert!(is_hcom_main_agent(&ctx("pid-1", "vibe"), &main));
-    assert!(!is_hcom_main_agent(&ctx("pid-1", "vibe"), &sub));
-    assert!(!is_hcom_main_agent(&ctx("pid-1", "kimi"), &main));
-    assert!(!is_hcom_main_agent(&ctx("", "vibe"), &main));
+fn only_hcom_launched_vibe_passes_the_gate() {
+    assert!(launched_by_hcom(&ctx("pid-1", "vibe")));
+    assert!(!launched_by_hcom(&ctx("pid-1", "kimi")));
+    assert!(!launched_by_hcom(&ctx("", "vibe")));
 }
 
 #[test]
 #[serial]
-fn session_end_stops_only_on_own_session_and_not_on_clear() {
+fn subagent_tool_calls_do_not_act_as_the_agent() {
     let (_dir, db) = make_test_db();
     seed_instance(&db, "vela", "ses-1", "pid-1", ST_LISTENING);
+    insert_message(&db, "luna", "for vela");
     let context = ctx("pid-1", "vibe");
+    let call = json!({
+        "session_id": "ses-sub",
+        "parent_session_id": "ses-1",
+        "tool_name": "file_system.bash",
+        "tool_input": {"command": "ls"},
+        "tool_status": "success",
+    });
+    handle_pretool(&db, &context, &payload("pre_tool", call.clone()));
+    let (output, ack) = handle_posttool(&db, &context, &payload("post_tool", call));
+    assert_eq!(output, json!({}));
+    assert!(ack.is_none());
+    let row = db.get_instance_full("vela").unwrap().unwrap();
+    assert_eq!(row.status, ST_LISTENING);
+    assert_eq!(row.session_id.as_deref(), Some("ses-1"));
+}
 
-    handle_sessionend(
+/// A session forked by a rewind or `/branch` names its source as parent, like a
+/// subagent does. `hcom r` on one binds and delivers all the same.
+#[test]
+#[serial]
+fn forked_session_binds_and_gets_messages() {
+    let (_dir, db) = make_test_db();
+    seed_instance(&db, "vela", "", "pid-1", ST_LISTENING);
+    let context = ctx("pid-1", "vibe");
+    let raw = |extra: Value| {
+        let mut raw = json!({"session_id": "ses-fork", "parent_session_id": "ses-1"});
+        raw.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        raw
+    };
+    handle_sessionstart(
+        &db,
+        &context,
+        &payload("session_start", raw(json!({"source": "resume"}))),
+    );
+    assert_eq!(
+        db.get_session_binding("ses-fork").unwrap().as_deref(),
+        Some("vela")
+    );
+
+    insert_message(&db, "luna", "at the prompt");
+    let (output, ack) = handle_preagent(
+        &db,
+        &context,
+        &payload("pre_agent", raw(json!({"prompt": "<hcom>"}))),
+    );
+    assert!(
+        additional_context(&output)
+            .unwrap()
+            .contains("at the prompt")
+    );
+    commit_delivery_ack(&db, &ack.unwrap());
+
+    insert_message(&db, "luna", "mid-turn");
+    let (output, _) = handle_posttool(
         &db,
         &context,
         &payload(
+            "post_tool",
+            raw(json!({"tool_name": "file_system.bash", "tool_status": "success"})),
+        ),
+    );
+    assert!(additional_context(&output).unwrap().contains("mid-turn"));
+}
+
+/// `/clear`, `/new` and a rewind into a new session: the name stays with the old
+/// conversation and the new one gets its own.
+#[test]
+#[serial]
+fn a_new_conversation_is_a_new_agent() {
+    for (end, start, parent) in [
+        ("clear", "clear", Value::Null),
+        ("other", "fork", json!("ses-1")),
+    ] {
+        let (_dir, db) = make_test_db();
+        seed_instance(&db, "vela", "ses-1", "pid-1", ST_LISTENING);
+        let context = ctx("pid-1", "vibe");
+        handle_sessionend(
+            &db,
+            &context,
+            &payload("session_end", json!({"session_id": "ses-1", "reason": end})),
+        );
+        assert!(db.get_instance_full("vela").unwrap().is_none(), "{end}");
+
+        handle_sessionstart(
+            &db,
+            &context,
+            &payload(
+                "session_start",
+                json!({"session_id": "ses-2", "parent_session_id": parent, "source": start}),
+            ),
+        );
+        let name = db.get_process_binding("pid-1").unwrap().expect(start);
+        assert_ne!(name, "vela", "{start}");
+        let row = db.get_instance_full(&name).unwrap().unwrap();
+        assert_eq!(row.session_id.as_deref(), Some("ses-2"));
+        assert_eq!(row.status, ST_LISTENING);
+        // The new agent has not seen the bootstrap.
+        assert_eq!(row.name_announced, 0);
+    }
+}
+
+#[test]
+#[serial]
+fn session_end_of_another_session_does_not_stop_the_agent() {
+    let (_dir, db) = make_test_db();
+    seed_instance(&db, "vela", "ses-2", "pid-1", ST_LISTENING);
+    handle_sessionend(
+        &db,
+        &ctx("pid-1", "vibe"),
+        &payload(
             "session_end",
-            json!({"session_id": "ses-1", "reason": "clear"}),
+            json!({"session_id": "ses-1", "reason": "other"}),
         ),
     );
     assert_eq!(
         db.get_instance_full("vela").unwrap().unwrap().status,
         ST_LISTENING
-    );
-
-    handle_sessionend(
-        &db,
-        &context,
-        &payload(
-            "session_end",
-            json!({"session_id": "ses-1", "reason": "exit"}),
-        ),
-    );
-    assert!(
-        db.get_instance_full("vela")
-            .unwrap()
-            .is_none_or(|row| row.status != ST_LISTENING),
-        "exit must stop the instance"
     );
 }
 
@@ -540,7 +626,7 @@ fn stopped_process_does_not_attach_to_the_replacement_of_its_session() {
             );
             let (output, ack) = match hook_type {
                 "pre_agent" => handle_preagent(&db, &old_process, &p),
-                "pre_tool" => (super::handle_pretool(&db, &old_process, &p), None),
+                "pre_tool" => (handle_pretool(&db, &old_process, &p), None),
                 _ => handle_posttool(&db, &old_process, &p),
             };
             assert_eq!(output, json!({}), "{new_session} {hook_type}");

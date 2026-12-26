@@ -137,7 +137,7 @@ impl Tool {
             ),
             Tool::Cursor => persistent(installed(), crate::hooks::cursor::remove_cursor_hooks),
             Tool::Kimi => persistent(installed(), crate::hooks::kimi::remove_kimi_hooks),
-            Tool::Vibe => persistent(installed(), crate::hooks::vibe::remove_vibe_hooks),
+            Tool::Vibe => crate::hooks::vibe::remove_vibe_plugin().map_err(|e| format!("{e:#}")),
             Tool::Adhoc => Err(String::new()),
         }
     }
@@ -178,11 +178,11 @@ impl Tool {
                 setup: |p| kimi::try_setup_kimi_hooks(p).map_err(|e| e.to_string()),
                 settings_path: kimi::get_kimi_settings_path,
             },
-            // Vibe has no permission rules hcom could add.
+            // hcom commands are approved per launch (`vibe::launch_env`).
             Tool::Vibe => HookInstaller {
-                verify: vibe::verify_vibe_hooks_installed,
-                setup: |p| vibe::try_setup_vibe_hooks(p).map_err(|e| e.to_string()),
-                settings_path: vibe::get_vibe_hooks_path,
+                verify: |_| vibe::verify_vibe_plugin_installed(),
+                setup: |_| vibe::try_setup_vibe_plugin().map_err(|e| format!("{e:#}")),
+                settings_path: vibe::get_vibe_plugin_path,
             },
             // Hermes has its own approval system; hcom grants no permissions.
             Tool::Hermes => HookInstaller {

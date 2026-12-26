@@ -1,6 +1,6 @@
-//! Mistral Vibe hook handlers and `hooks.toml` management.
+//! Mistral Vibe hook handlers and plugin install.
 //!
-//! Vibe runs command hooks from `$VIBE_HOME/hooks.toml` (see `config`). Output
+//! Vibe runs the command hooks of hcom's plugin (see `config`). Output
 //! `{"hook_specific_output":{"additional_context": …}}` reaches the model from
 //! `pre_agent` (appended to the user message) and `post_tool` (appended to the
 //! tool result); those are the delivery channels. The PTY wake path types a
@@ -10,17 +10,21 @@
 //!
 //! `post_agent` is not used: its deny makes Vibe discard the reply and ask
 //! again, so messages arriving at turn end wait for the idle wake instead.
+//!
+//! An hcom name belongs to one conversation. `/clear`, `/new`, `/resume` and a
+//! rewind into a new session end the old session and start another: the old
+//! agent stops and `session_start` binds the process to the next one.
 
 mod config;
 
 #[cfg(test)]
 mod tests;
 
+pub(crate) use config::{configured_vibe_home, launch_env, vibe_config_dir};
 pub use config::{
-    SetupError, ensure_installed, get_vibe_hooks_path, remove_vibe_hooks, try_setup_vibe_hooks,
-    verify_vibe_hooks_installed,
+    ensure_installed, get_vibe_plugin_path, remove_vibe_plugin, try_setup_vibe_plugin,
+    verify_vibe_plugin_installed,
 };
-pub(crate) use config::{configured_vibe_home, vibe_config_dir};
 
 use std::io::Write;
 
@@ -38,6 +42,8 @@ use crate::shared::{ST_ACTIVE, ST_BLOCKED, ST_LISTENING};
 use config::VIBE_HOOK_COMMANDS;
 
 const HCOM_TRIGGER: &str = "<hcom>";
+/// In `tool_error` when the user refused the call at the approval prompt.
+const DENIED_ERROR: &str = "Tool execution denied";
 
 fn resolve_instance(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) -> Option<InstanceRow> {
     instance_binding::resolve_instance_from_binding(
@@ -99,8 +105,7 @@ fn bind_session(
         instance_binding::ToolCheckedBind::Rejected
         | instance_binding::ToolCheckedBind::Unbound => return None,
     };
-    // `/clear`, `/resume` and `/branch` switch sessions in a live process;
-    // keep exactly one session bound to the instance.
+    // Keep exactly one session bound to the instance.
     let _ = db.rebind_instance_session(&instance_name, session_id);
     instance_binding::capture_and_store_launch_context(db, &instance_name);
     update_position(db, ctx, payload, &instance_name);
@@ -114,6 +119,10 @@ fn bind_session(
 /// and only binds a process that is still attached: `hcom stop` drops the
 /// process binding, and binding again would hand the stopped process to
 /// whoever owns its session now (e.g. a replacement started by `hcom r`).
+///
+/// Tool hooks also fire for subagents, which share the launcher's env. A
+/// subagent names its parent session, but so does a fork, so `None` is returned
+/// only when such a tool call comes from a session other than the bound one.
 fn resolved_instance(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) -> Option<InstanceRow> {
     let incoming = payload.session_id.as_deref().filter(|sid| !sid.is_empty());
     let mut instance = resolve_instance(db, ctx, payload);
@@ -123,6 +132,9 @@ fn resolved_instance(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) -> O
         _ => false,
     };
     if stale {
+        if maybe_subagent_tool_call(payload) {
+            return None;
+        }
         let name = bind_session(db, ctx, payload, false)?;
         lifecycle::set_status(db, &name, ST_LISTENING, "start", Default::default());
         instance = db.get_instance_full(&name).ok().flatten();
@@ -132,17 +144,24 @@ fn resolved_instance(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) -> O
     Some(instance)
 }
 
+fn maybe_subagent_tool_call(payload: &HookPayload) -> bool {
+    matches!(payload.hook_name.as_str(), "pre_tool" | "post_tool")
+        && payload
+            .raw
+            .get("parent_session_id")
+            .and_then(Value::as_str)
+            .is_some_and(|sid| !sid.is_empty())
+}
+
 fn context_output(text: &str) -> Value {
     json!({ "hook_specific_output": { "additional_context": text } })
 }
 
-/// Bind and go idle. Vibe adds `session_start` context to the next user
-/// message after `pre_agent`'s, so the bootstrap normally goes out from
-/// `pre_agent` (ahead of the messages). Only `/clear`, which drops the
-/// conversation, re-sends it here.
-fn handle_sessionstart(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) -> Value {
+/// Bind and go idle. The bootstrap goes out from `pre_agent`, ahead of the
+/// messages: Vibe would add context from here after them.
+fn handle_sessionstart(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) {
     let Some(instance_name) = bind_session(db, ctx, payload, true) else {
-        return json!({});
+        return;
     };
     lifecycle::set_status(
         db,
@@ -152,17 +171,6 @@ fn handle_sessionstart(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) ->
         Default::default(),
     );
     common::notify_hook_instance_with_db(db, &instance_name);
-    let source = payload.raw.get("source").and_then(Value::as_str);
-    let announced = db
-        .get_instance_full(&instance_name)
-        .ok()
-        .flatten()
-        .is_some_and(|instance| instance.name_announced != 0);
-    if source == Some("clear") && announced {
-        let bootstrap = crate::bootstrap::get_bootstrap(db, ctx, &instance_name, "vibe");
-        return context_output(&bootstrap);
-    }
-    json!({})
 }
 
 /// Every user turn (typed, positional, queued, or the PTY wake): mark active
@@ -237,11 +245,17 @@ fn handle_posttool(
         return (json!({}), None);
     };
     if instance.status == ST_BLOCKED && instance.status_context == "approval" {
+        let denied = payload
+            .raw
+            .get("tool_error")
+            .and_then(Value::as_str)
+            .is_some_and(|error| error.contains(DENIED_ERROR));
+        let answer = if denied { "denied" } else { "approved" };
         lifecycle::set_status(
             db,
             &instance.name,
             ST_ACTIVE,
-            &format!("approved:{}", payload.tool_name),
+            &format!("{answer}:{}", payload.tool_name),
             Default::default(),
         );
     }
@@ -288,8 +302,10 @@ fn handle_notification(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) ->
     json!({})
 }
 
-/// Only the instance's own session ends it: `/clear` ends the old session
-/// while the process lives on with a new one.
+/// Stop the agent whose session ended, also when the process lives on with a new
+/// session (`/clear`, a rewind): that one starts its own agent, and Vibe runs its
+/// `session_start` only after this hook. A session that is no longer the
+/// instance's own must not stop it.
 fn handle_sessionend(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) -> Value {
     let Some(instance) = resolve_instance(db, ctx, payload) else {
         return json!({});
@@ -299,9 +315,6 @@ fn handle_sessionend(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) -> V
         .get("reason")
         .and_then(Value::as_str)
         .unwrap_or("unknown");
-    if reason == "clear" {
-        return json!({});
-    }
     let incoming = payload.session_id.as_deref().filter(|sid| !sid.is_empty());
     if incoming.is_some() && incoming != instance.session_id.as_deref() {
         log::log_warn(
@@ -323,8 +336,8 @@ fn handle_sessionend(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) -> V
 fn hook_type_for_command(hook_name: &str) -> &'static str {
     VIBE_HOOK_COMMANDS
         .iter()
-        .find(|(_, _, command)| *command == hook_name)
-        .map(|(_, hook_type, _)| *hook_type)
+        .find(|(_, command, _)| *command == hook_name)
+        .map(|(hook_type, _, _)| *hook_type)
         .unwrap_or("unknown")
 }
 
@@ -335,7 +348,10 @@ fn route(
     payload: &HookPayload,
 ) -> (Value, Option<DeliveryAck>) {
     match hook_name {
-        "vibe-sessionstart" => (handle_sessionstart(db, ctx, payload), None),
+        "vibe-sessionstart" => {
+            handle_sessionstart(db, ctx, payload);
+            (json!({}), None)
+        }
         "vibe-preagent" => handle_preagent(db, ctx, payload),
         "vibe-pretool" => (handle_pretool(db, ctx, payload), None),
         "vibe-posttool" => handle_posttool(db, ctx, payload),
@@ -345,22 +361,14 @@ fn route(
     }
 }
 
-/// Whether this hook run belongs to an hcom-launched Vibe main agent. The
-/// hooks are installed globally, so plain `vibe` runs reach here too.
-fn is_hcom_main_agent(ctx: &HcomContext, raw: &Value) -> bool {
-    // Subagents share the launcher's env; their sessions must not take over
-    // the binding.
-    let subagent = raw
-        .get("parent_session_id")
-        .and_then(Value::as_str)
-        .is_some_and(|sid| !sid.is_empty());
-    common::hook_gate_check(ctx)
-        && ctx.raw_env.get("HCOM_TOOL").map(String::as_str) == Some("vibe")
-        && !subagent
+/// Whether hcom launched this Vibe. The plugin is off elsewhere, but a user can
+/// turn it on in their own config.
+fn launched_by_hcom(ctx: &HcomContext) -> bool {
+    common::hook_gate_check(ctx) && ctx.raw_env.get("HCOM_TOOL").map(String::as_str) == Some("vibe")
 }
 
 pub fn dispatch_vibe_hook(hook_name: &str) -> i32 {
-    let ctx = HcomContext::from_os();
+    let mut ctx = HcomContext::from_os();
     let raw: Value = match serde_json::from_reader(std::io::stdin().lock()) {
         Ok(value) => value,
         Err(err) => {
@@ -372,9 +380,13 @@ pub fn dispatch_vibe_hook(hook_name: &str) -> i32 {
             return 0;
         }
     };
-    // Checked before opening the DB, so plain `vibe` runs stay cheap.
-    if !is_hcom_main_agent(&ctx, &raw) {
+    if !launched_by_hcom(&ctx) {
         return 0;
+    }
+    // Vibe runs a plugin's hooks in the plugin's directory; the payload has the
+    // session's.
+    if let Some(cwd) = raw.get("cwd").and_then(Value::as_str) {
+        ctx.cwd = cwd.into();
     }
     let db = match HcomDb::open() {
         Ok(db) => db,

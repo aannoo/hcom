@@ -1908,6 +1908,9 @@ pub fn launch(db: &HcomDb, mut params: LaunchParams) -> Result<LaunchResult> {
                 crate::hooks::hermes::ensure_installed(&ctx)?;
             } else {
                 crate::hooks::vibe::ensure_installed(&ctx)?;
+                for (key, value) in crate::hooks::vibe::launch_env(&ctx) {
+                    insert_effective_env(&mut base_env, key, value, cfg!(windows));
+                }
             }
             None
         }
