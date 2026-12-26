@@ -206,7 +206,16 @@ fn is_dash_rule(line: &str) -> bool {
 /// `⠋  Generating… (4s Esc/Ctrl+C to interrupt)`,
 /// `⠶  Generating… (5s Esc to interrupt · Enter to steer)`. Matching the
 /// timer keeps a reply that merely mentions "to interrupt" from reading busy.
+///
+/// Startup and slash commands have no timer, only the braille spinner and a
+/// label: `⢠⢢ Initializing…`. A prompt typed then is queued, so it is busy too.
 fn is_vibe_activity_line(line: &str) -> bool {
+    let spinning = line
+        .trim_start()
+        .starts_with(|c| ('\u{2800}'..='\u{28FF}').contains(&c));
+    if spinning && line.contains('…') {
+        return true;
+    }
     line.rsplit_once('(').is_some_and(|(_, hint)| {
         let after_digits = hint.trim_start_matches(|c: char| c.is_ascii_digit());
         after_digits.len() < hint.len()
@@ -1290,16 +1299,20 @@ impl ScreenTracker {
     ///
     /// The composer stays drawn (and empty) while a turn runs, with the
     /// activity line (`⠋ Generating… (4s Esc/Ctrl+C to interrupt)`) directly
-    /// above it from the prompt until the reply. That line reads as busy
-    /// (`None`): Vibe fires no hook when a turn is interrupted, and its idle
-    /// cursor blink defeats output-stability recovery, so the screen is the
-    /// idle signal. An approval dialog replaces the composer (also `None`).
+    /// above it from the prompt until the reply; a narrow window wraps its key
+    /// hints onto up to two more rows. That line reads as busy (`None`): Vibe
+    /// fires no hook when a turn is interrupted, and its idle cursor blink defeats
+    /// output-stability recovery, so the screen is the idle signal. An approval
+    /// dialog replaces the composer (also `None`).
     fn get_vibe_input_text(&self) -> Option<String> {
         let (top, text) = self.get_ruled_composer(is_labeled_dash_rule)?;
         let lines = self.get_screen_lines();
-        let busy = top
-            .checked_sub(1)
-            .is_some_and(|row| is_vibe_activity_line(&lines[row]));
+        let busy = lines[..top]
+            .iter()
+            .rev()
+            .take(3)
+            .take_while(|line| !line.trim().is_empty())
+            .any(|line| is_vibe_activity_line(line));
         (!busy).then_some(text)
     }
 
@@ -2561,6 +2574,8 @@ mod tests {
             "⠋  Generating… (4s Esc/Ctrl+C to interrupt)",
             "⠙  Running command… (12s Esc/Ctrl+C to interrupt)",
             "⠶  Generating… (5s Esc to interrupt · Enter to steer)",
+            "⢠⢢ Initializing…                                                      ⌕ search",
+            " ⢲ Loading…",
         ] {
             let t = vibe_screen(&[
                 "> SLOW please",
@@ -2574,6 +2589,23 @@ mod tests {
             assert_eq!(t.get_vibe_input_text(), None, "{activity}");
             assert!(!t.is_prompt_empty("vibe"));
         }
+    }
+
+    #[test]
+    fn vibe_wrapped_activity_line_is_busy() {
+        let t = vibe_screen(&[
+            "> SLOW please",
+            QODER_RULE,
+            "",
+            "⠶  Generating…",
+            "(5s Esc to interrupt",
+            "Enter to steer)",
+            VIBE_TOP_RULE,
+            ">",
+            QODER_RULE,
+            VIBE_STATUS,
+        ]);
+        assert_eq!(t.get_vibe_input_text(), None);
     }
 
     #[test]
