@@ -2654,6 +2654,17 @@ pub fn run_delivery_loop(
                                     "delivery.enter_retry_blocked",
                                     &format!("Enter retry blocked (user_active={})", user_active),
                                 );
+                                // An approval can stay up for long: check again
+                                // after another timeout, and keep the heartbeat fresh.
+                                phase_started_at = Instant::now();
+                                liveness.refresh(
+                                    db,
+                                    &current_name,
+                                    notify.port(),
+                                    state.inject_port,
+                                    INJECT_PHASES_MAX,
+                                    now_epoch_f64(),
+                                );
                             }
                             continue;
                         }
