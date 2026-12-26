@@ -85,6 +85,7 @@ UTC release dates from [PyPI](https://pypi.org/project/hcom/#history).
 - Showed a Claude agent as blocked while a menu such as `/rate-limit-options` covers its prompt; it showed as listening while messages waited [#176](https://github.com/aannoo/hcom/issues/176).
 - Fixed a message wake being typed into text that `hcom term inject` had just entered [#214](https://github.com/aannoo/hcom/issues/214).
 - Fixed Grok leader processes left running when hcom itself was killed or crashed; the next Grok launch stops them [#186](https://github.com/aannoo/hcom/issues/186).
+- Reported a Grok Build 2.0 launch as blocked, with the reason and the way back to 1.x. hcom showed the agent as listening, but no message could reach it.
 
 ## 0.7.31 — 2026-10-21
 

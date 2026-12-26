@@ -74,6 +74,14 @@ const ROSTER_SLOW_POLL: Duration = Duration::from_secs(15);
 const REQUEUE_DELAY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// Wait before retrying a failed live-event subscription.
 const SUBSCRIBE_RETRY_DELAY: Duration = Duration::from_secs(2);
+/// Grok Build 2.0 (the `unified` channel) runs sessions in a background service
+/// and drops `--leader` from the stdio bridge, printing this. The bridge then
+/// answers for an empty agent of its own, so without this check hcom would
+/// report a listening agent that no message can reach.
+const LEADER_IGNORED: &str = "ignoring --leader";
+const LEADER_UNSUPPORTED: &str = "this Grok runs sessions in its background service (Grok Build 2.0), \
+     which hcom cannot reach yet, so messages will not arrive. \
+     To go back to 1.x, run `grok update --legacy-stable` or see https://docs.grok.com/build/whats-new";
 /// Private leader sockets: `hcom-grok-<hcom PID>-<random>.sock`.
 const SOCKET_PREFIX: &str = "hcom-grok-";
 /// Prompts hcom queues carry this `promptId` prefix.
@@ -94,6 +102,10 @@ pub(crate) static PER_RUN: crate::hooks::runtime::PerRunAdapter =
         managed_value_flags: &[],
         strip_legacy_args: None,
     };
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}: timed out")]
+struct TimedOut(String);
 
 #[derive(Clone, Debug)]
 pub(crate) struct Launch {
@@ -284,9 +296,14 @@ impl Client {
         let input = child.stdin.take().context("ACP stdin unavailable")?;
         let output = child.stdout.take().context("ACP stdout unavailable")?;
         let stderr = child.stderr.take().context("ACP stderr unavailable")?;
+        let (sender, events) = mpsc::channel();
+        let closer = sender.clone();
         // The bridge is invisible to the user; its errors only surface here.
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if line.contains(LEADER_IGNORED) {
+                    let _ = closer.send(Event::Closed(LEADER_UNSUPPORTED.into()));
+                }
                 if !line.trim().is_empty() {
                     log_warn(
                         "native",
@@ -296,7 +313,6 @@ impl Client {
                 }
             }
         });
-        let (sender, events) = mpsc::channel();
         std::thread::spawn(move || {
             for line in BufReader::new(output).lines() {
                 let event = match line {
@@ -367,7 +383,7 @@ impl Client {
             let result = match self.request("_x.ai/sessions/list", json!({}), running, until) {
                 Ok(result) => result,
                 // No answer in time: connect without the TUI rather than not at all.
-                Err(_) if Instant::now() >= until => break,
+                Err(error) if error.is::<TimedOut>() => break,
                 Err(error) => return Err(error),
             };
             if roster_sessions(&result)
@@ -427,7 +443,7 @@ impl Client {
                 Err(mpsc::RecvTimeoutError::Disconnected) => bail!("ACP reader stopped"),
             }
         }
-        bail!("{method}: timed out")
+        Err(TimedOut(method.into()).into())
     }
 }
 
@@ -1237,7 +1253,9 @@ pub(super) fn run(
                             ("status_detail".into(), serde_json::json!(detail)),
                         ]),
                     );
-                    if launched_at.elapsed() >= SETUP_TIMEOUT {
+                    // Retrying cannot help an unsupported Grok: say so at once.
+                    let unsupported = detail.contains(LEADER_UNSUPPORTED);
+                    if unsupported || launched_at.elapsed() >= SETUP_TIMEOUT {
                         block_launch(
                             db,
                             state,
@@ -2359,6 +2377,31 @@ done
         Client::connect(&launch, &cwd, &running, Instant::now() + SETUP_TIMEOUT).unwrap();
         let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
         assert_eq!(log, "list\nlist\nlist\ninitialize\n");
+    }
+
+    /// Grok Build 2.0's bridge drops `--leader` and answers for an agent of its
+    /// own, where the TUI's session never appears.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial] // the script needs PATH
+    fn a_bridge_that_ignores_the_leader_is_reported_as_unsupported() {
+        const BRIDGE: &str = r#"#!/bin/sh
+echo "warning: ignoring --leader: with Grok's background service it only works when opening the interactive TUI" >&2
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"result\":{\"sessions\":[]}}}"
+done
+"#;
+        let (dir, launch) = fake_bridge(BRIDGE);
+        let error = Client::connect(
+            &launch,
+            &dir.path().to_string_lossy(),
+            &AtomicBool::new(true),
+            Instant::now() + SETUP_TIMEOUT,
+        )
+        .err()
+        .expect("must not connect");
+        assert_eq!(error.to_string(), LEADER_UNSUPPORTED);
     }
 
     #[cfg(unix)]
