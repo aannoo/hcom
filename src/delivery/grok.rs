@@ -70,6 +70,8 @@ const ROSTER_SLOW_POLL: Duration = Duration::from_secs(15);
 const REQUEUE_DELAY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// Wait before retrying a failed live-event subscription.
 const SUBSCRIBE_RETRY_DELAY: Duration = Duration::from_secs(2);
+/// Private leader sockets: `hcom-grok-<hcom PID>-<random>.sock`.
+const SOCKET_PREFIX: &str = "hcom-grok-";
 /// Prompts hcom queues carry this `promptId` prefix.
 const HCOM_PROMPT_ID_PREFIX: &str = "hcom-";
 /// Grok gets nothing injected per run: everything hcom needs arrives over the
@@ -113,11 +115,18 @@ impl Launch {
 
     pub(crate) fn new(command: &str, prefix: &[String], args: &[&str]) -> Result<Self> {
         Self::validate_args(args)?;
+        // The PID lets `sweep_leaders` tell whose leader this was. Half a UUID
+        // keeps the path within macOS's 104 bytes for a socket address.
+        let id = uuid::Uuid::new_v4().simple().to_string();
         Ok(Self {
             command: command.to_string(),
             prefix: prefix.to_vec(),
             socket: std::env::temp_dir()
-                .join(format!("hcom-grok-{}.sock", uuid::Uuid::new_v4()))
+                .join(format!(
+                    "{SOCKET_PREFIX}{}-{}.sock",
+                    std::process::id(),
+                    &id[..16]
+                ))
                 .to_string_lossy()
                 .into_owned(),
             no_subagents: flags(args).any(|arg| arg == "--no-subagents"),
@@ -138,24 +147,7 @@ impl Launch {
     /// shared), so this one would outlive the agent. The leader writes its
     /// PID to the socket's sibling `.lock` (`x.sock` -> `x.lock`).
     pub(crate) fn stop_leader(&self) {
-        let socket = std::path::Path::new(&self.socket);
-        let lock = socket.with_extension("lock");
-        let pid = std::fs::read_to_string(&lock)
-            .ok()
-            .and_then(|content| content.trim().parse::<u32>().ok());
-        if let Some(pid) = pid.filter(|pid| crate::sys::process::is_alive(*pid)) {
-            crate::sys::process::terminate(pid);
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while crate::sys::process::is_alive(pid) && Instant::now() < deadline {
-                std::thread::sleep(POLL);
-            }
-            if crate::sys::process::is_alive(pid) {
-                crate::sys::process::kill(pid);
-            }
-            log_info("native", "grok.leader.stopped", &format!("pid={pid}"));
-        }
-        let _ = std::fs::remove_file(socket);
-        let _ = std::fs::remove_file(lock);
+        stop_leader_at(std::path::Path::new(&self.socket));
     }
 
     /// Env for the TUI and the ACP client. The leader is spawned by whichever
@@ -168,6 +160,71 @@ impl Launch {
             Vec::new()
         }
     }
+}
+
+/// Stop leaders whose hcom process died without doing it (SIGKILL, a crash).
+/// Runs at each Grok launch.
+pub(crate) fn sweep_leaders() {
+    sweep_leaders_in(&std::env::temp_dir());
+}
+
+fn sweep_leaders_in(dir: &std::path::Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "lock") {
+            continue;
+        }
+        // Older hcom versions put a whole UUID here, which names no owner.
+        let owner = entry.file_name().to_str().and_then(|name| {
+            let (pid, id) = name.strip_prefix(SOCKET_PREFIX)?.split_once('-')?;
+            (!id.contains('-')).then(|| pid.parse::<u32>().ok())?
+        });
+        if owner.is_none_or(crate::sys::process::is_alive) {
+            continue;
+        }
+        // Leave a held lock alone unless its PID is a leader here: a container
+        // sharing this directory has PIDs of its own, and Windows lets nobody
+        // read a locked file.
+        if leader_holds(&path) && !lock_pid(&path).is_some_and(is_leader) {
+            continue;
+        }
+        stop_leader_at(&path.with_extension("sock"));
+    }
+}
+
+/// Whether a running leader holds its lock file. One that exited leaves its PID
+/// behind, and that PID may belong to another process by now.
+fn leader_holds(lock: &std::path::Path) -> bool {
+    std::fs::File::open(lock)
+        .is_ok_and(|file| matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+}
+
+fn lock_pid(lock: &std::path::Path) -> Option<u32> {
+    std::fs::read_to_string(lock).ok()?.trim().parse().ok()
+}
+
+fn is_leader(pid: u32) -> bool {
+    Command::new("ps")
+        .args(["-o", "command=", "-p", &pid.to_string()])
+        .output()
+        .is_ok_and(|ps| String::from_utf8_lossy(&ps.stdout).contains("agent leader"))
+}
+
+fn stop_leader_at(socket: &std::path::Path) {
+    let lock = socket.with_extension("lock");
+    if let Some(pid) = lock_pid(&lock).filter(|_| leader_holds(&lock)) {
+        crate::sys::process::terminate(pid);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while crate::sys::process::is_alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(POLL);
+        }
+        if crate::sys::process::is_alive(pid) {
+            crate::sys::process::kill(pid);
+        }
+        log_info("native", "grok.leader.stopped", &format!("pid={pid}"));
+    }
+    let _ = std::fs::remove_file(socket);
+    let _ = std::fs::remove_file(lock);
 }
 
 #[derive(Debug)]
@@ -2301,5 +2358,58 @@ done
         assert!(acked, "the batch was never acked");
         assert_eq!(runs, "2", "hcom should reconnect exactly once");
         assert!(requeued.is_empty(), "the queued batch was sent again");
+    }
+
+    /// A process that looks like a leader and holds `lock`, as Grok's does.
+    #[cfg(unix)]
+    fn fake_leader(lock: &std::path::Path) -> Child {
+        let file = std::fs::File::create(lock).unwrap();
+        file.try_lock().unwrap();
+        let child = Command::new("/bin/sh")
+            .args(["-c", "sleep 30; :", "agent leader"])
+            .stdin(file)
+            .spawn()
+            .unwrap();
+        std::fs::write(lock, child.id().to_string()).unwrap();
+        child
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sweep_stops_only_leaders_of_dead_hcom_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut gone = Command::new("/usr/bin/env").spawn().unwrap();
+        gone.wait().unwrap();
+        let path = |name: String| dir.path().join(name);
+        let orphan_lock = path(format!("hcom-grok-{}-0123456789abcdef.lock", gone.id()));
+        let live_lock = path(format!(
+            "hcom-grok-{}-0123456789abcdef.lock",
+            std::process::id()
+        ));
+        // A whole UUID whose first group happens to be all digits.
+        let old_lock = path("hcom-grok-99999999-03d2-44c0-aeaa-5bd3bad24d33.lock".into());
+        let mut orphan = fake_leader(&orphan_lock);
+        let mut live = fake_leader(&live_lock);
+        let mut old = fake_leader(&old_lock);
+
+        // Reap in the background: a zombie still counts as alive.
+        let reaper = std::thread::spawn(move || orphan.wait().unwrap());
+        sweep_leaders_in(dir.path());
+
+        assert!(!reaper.join().unwrap().success());
+        assert!(!orphan_lock.exists());
+        for (leader, lock) in [(&mut live, &live_lock), (&mut old, &old_lock)] {
+            assert!(leader.try_wait().unwrap().is_none(), "{lock:?}");
+            assert!(lock.exists());
+            leader.kill().unwrap();
+            leader.wait().unwrap();
+        }
+    }
+
+    #[test]
+    fn socket_path_fits_a_macos_socket_address() {
+        let name = format!("{SOCKET_PREFIX}{}-0123456789abcdef.sock", u32::MAX);
+        // `$TMPDIR` on macOS is 49 bytes, and `sun_path` holds 104 with its NUL.
+        assert!(49 + name.len() < 104, "{name}");
     }
 }

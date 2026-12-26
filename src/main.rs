@@ -206,6 +206,7 @@ pub fn run_pty(args: &[String]) -> Result<()> {
     }
     let mut child_env = pty_child_env();
     let grok_acp = if target.known_tool() == Some(tool::Tool::Grok) && instance_name.is_some() {
+        delivery::grok::sweep_leaders();
         let launch = delivery::grok::Launch::new(&command, &extra_args, &tool_args)?;
         child_env.extend(launch.child_env());
         Some(launch)
