@@ -728,3 +728,62 @@ fn message_arriving_mid_listen_is_noticed() {
     assert!(rest.contains("new message(s) arrived"), "{rest}");
     assert!(cursor(&db, &receiver) < late);
 }
+
+/// A quiet listen exits 0 like `sleep`; `--json` says it timed out.
+#[test]
+fn quiet_listen_exits_zero_and_json_reports_timeout() {
+    let (h, _db, _sender, receiver) = setup("adhoc");
+    for filter in [&[][..], &["--sql", "type='status' AND 0"][..]] {
+        let mut args = vec!["listen", "--name", &receiver, "--timeout", "1"];
+        args.extend(filter);
+        let (code, out, err) = h.run(&args);
+        assert_eq!(code, 0, "{filter:?}: {err}");
+        assert_eq!(out, "", "{filter:?}");
+        assert!(err.contains("[Timeout: "), "{filter:?}: {err}");
+
+        args.push("--json");
+        let (code, out, err) = h.run(&args);
+        assert_eq!(code, 0, "{filter:?}: {err}");
+        assert_eq!(out, "{\"timed_out\":true}\n", "{filter:?}");
+    }
+}
+
+/// Output sent to /dev/null was not read, so the messages stay unread for the
+/// agent's hook or its next listen.
+#[cfg(unix)]
+#[test]
+fn output_to_dev_null_leaves_messages_unread() {
+    use std::process::Stdio;
+    for tool in ["claude", "adhoc"] {
+        let (h, db, sender, receiver) = setup(tool);
+        let id = queue(&db, &sender, &receiver, "discarded-sentinel");
+        let before = cursor(&db, &receiver);
+        for args in [
+            &["listen", "--timeout", "20"][..],
+            &["listen", "--timeout", "20", "--json"],
+            &["listen", "--timeout", "20", "--sql", "type='status' AND 0"],
+            &["list"],
+        ] {
+            let started = std::time::Instant::now();
+            let status = h
+                .cmd()
+                .args(args)
+                .args(["--name", &receiver])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "{tool}: {args:?}");
+            assert!(started.elapsed().as_secs() < 15, "{tool}: {args:?} waited");
+            // Polling with it must not spin on the message it leaves unread.
+            assert!(
+                args[0] != "listen" || started.elapsed().as_millis() >= 1000,
+                "{tool}: {args:?} returned at once"
+            );
+            assert_eq!(cursor(&db, &receiver), before, "{tool}: {args:?}");
+        }
+        let (_, out, err) = h.run(["listen", "--name", &receiver, "--timeout", "1"]);
+        assert!(out.contains("discarded-sentinel"), "{tool}: {out}\n{err}");
+        assert_eq!(cursor(&db, &receiver), id, "{tool}");
+    }
+}

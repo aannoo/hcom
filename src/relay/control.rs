@@ -2097,6 +2097,8 @@ mod tests {
     }
 
     #[test]
+    // The byte cap depends on HCOM_DIR, which serial tests change.
+    #[serial_test::serial]
     fn test_handle_remote_events_truncates_when_envelope_exceeds_cap() {
         let db = test_db();
         with_legacy_peer(&db);
@@ -2128,6 +2130,8 @@ mod tests {
     }
 
     #[test]
+    // The byte cap depends on HCOM_DIR, which serial tests change.
+    #[serial_test::serial]
     fn test_handle_remote_events_honours_a_smaller_byte_budget() {
         let db = test_db();
         with_legacy_peer(&db);
@@ -2167,6 +2171,8 @@ mod tests {
     }
 
     #[test]
+    // The byte cap depends on HCOM_DIR, which serial tests change.
+    #[serial_test::serial]
     fn test_handle_remote_events_sends_a_cut_copy_of_one_event_larger_than_the_budget() {
         // ~150 KB: over the widest answer a 112 KiB publish leaves room for.
         let db = test_db();
@@ -2193,6 +2199,8 @@ mod tests {
     }
 
     #[test]
+    // The byte cap depends on HCOM_DIR, which serial tests change.
+    #[serial_test::serial]
     fn test_handle_remote_events_below_the_widest_budget_never_cuts_an_event() {
         // 50 KB: over the 32 KiB normal backfill budget, well under the widest one. A cut
         // copy here would be imported and the intact event never fetched; the empty,

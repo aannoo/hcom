@@ -133,6 +133,19 @@ impl HcomDb {
         }
     }
 
+    /// Session a root hook bound to this process, and when the binding last changed.
+    pub fn get_process_session_since(&self, process_id: &str) -> Result<Option<(String, f64)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT session_id, updated_at FROM process_bindings
+             WHERE process_id = ? AND session_id IS NOT NULL AND session_id != ''",
+        )?;
+        match stmt.query_row(params![process_id], |row| Ok((row.get(0)?, row.get(1)?))) {
+            Ok(pair) => Ok(Some(pair)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Return all instance names whose current transcript path exactly matches.
     ///
     /// Duplicate matches are returned deliberately so identity resolution can

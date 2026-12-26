@@ -423,6 +423,7 @@ const QODER_HOOKS: &[&str] = &[
     "qoder-permissionrequest",
     "qoder-notification",
     "qoder-stop",
+    "qoder-stopfailure",
     "qoder-sessionend",
 ];
 
@@ -1535,7 +1536,11 @@ pub static OPENCODE: IntegrationSpec = IntegrationSpec {
     tui_prefix: "opc ",
     adhoc_icon: None,
     released: true,
-    ready_patterns: &["ctrl+p commands"],
+    // The empty composer of the home screen. Unlike the shortcut hints, it does
+    // not depend on settings, keybinds or width, and it is gone while a draft or
+    // shell mode would swallow a typed wake. Sessions show no placeholder; there
+    // the plugin's bind proves readiness.
+    ready_patterns: &["Ask anything"],
     pty: PtySpec {
         delivery_start_timeout_secs: 5,
         console_input: ConsoleInput::Vt,

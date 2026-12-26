@@ -61,6 +61,26 @@ pub(crate) fn require_attached(
     Ok(())
 }
 
+/// `<tool>-start --renamed`: a plugin whose name was refused asks which name its
+/// session has now. A plain start can claim an identity: it would attach a
+/// stopped process to the agent resumed elsewhere, or switch the process back to
+/// a conversation it left. This one succeeds only when the process already holds
+/// the agent that owns the session.
+pub(crate) fn require_renamed(
+    db: &HcomDb,
+    process_id: &str,
+    session_id: &str,
+) -> Result<(), (i32, String)> {
+    let owner = db.get_session_binding(session_id).ok().flatten();
+    let attached = db.get_process_binding(process_id).ok().flatten();
+    if owner.is_none() || owner != attached {
+        return Err(error(format!(
+            "session {session_id} belongs to no agent of this process"
+        )));
+    }
+    Ok(())
+}
+
 /// New instances start reading from their launch event (or the current tail),
 /// never from 0, which would replay the whole broadcast backlog.
 pub(crate) fn initialize_last_event_id(db: &HcomDb, instance_name: &str) {

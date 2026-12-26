@@ -1104,15 +1104,16 @@ fn launch_ready_observed(
     if config.tool == "copilot" && db.has_session(name) {
         return true;
     }
+    // A plugin that bound its session (a kind='plugin' notify endpoint) proves
+    // both that the tool is up and that hcom can deliver, whatever the screen shows.
+    if db.has_notify_endpoint_kind(name, "plugin") {
+        return true;
+    }
     if config.launch_ready_on_plugin_bind {
-        // Authoritative readiness for plugin-driven tools (Pi, OMP, native
-        // Claude): the extension's bind (a kind='plugin' notify endpoint)
-        // proves both TUI construction and extension load. It deliberately REPLACES on-screen scraping rather
-        // than OR-ing with it — their visible chrome is configurable (Pi's
-        // header, OMP's status-line presets), and a syntactically broken /
-        // non-running extension could still render default chrome and be falsely
-        // declared ready. Requiring the bind makes a dead extension block.
-        return db.has_notify_endpoint_kind(name, "plugin");
+        // For Pi, OMP, Hermes and native Claude nothing else counts: their chrome
+        // is configurable, and a broken extension can still render it, so
+        // requiring the bind makes a dead extension block.
+        return false;
     }
     if config.launch_requires_ready && !screen.ready {
         return false;
@@ -1423,8 +1424,8 @@ const VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
 /// plugin creates the session and shows it in the TUI when woken on its
 /// `session_start` port. OpenCode 2's plugin cannot show one, so it registers no
 /// port, and a body-free wake typed into the TUI starts the session instead.
-/// Returns whether this thread is done: a typed wake was sent. A plugin wake is
-/// repeated each pass until the session binds, so a failed start is retried.
+/// Returns whether a wake was typed, which the caller follows up with Enter until
+/// the session exists. A plugin wake is repeated each pass until it binds.
 fn start_plugin_session(db: &HcomDb, state: &DeliveryState, name: &str) -> bool {
     use crate::notify::WakeKind;
     if db.has_notify_endpoint_kind(name, WakeKind::SessionStart.as_str()) {
@@ -1457,6 +1458,39 @@ fn start_plugin_session(db: &HcomDb, state: &DeliveryState, name: &str) -> bool 
         ),
     );
     true
+}
+
+/// OpenCode draws its composer seconds before its agents have loaded on a slow
+/// start, and ignores Enter until then, leaving the typed wake in the composer.
+/// Press Enter again this often until the session exists. Long enough for an
+/// accepted wake to bind first: Enter would then land in the new session.
+const TYPED_WAKE_ENTER_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Stop pressing Enter on a typed wake after this long.
+const TYPED_WAKE_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, PartialEq, Eq)]
+enum TypedWakeStep {
+    Wait,
+    PressEnter,
+    GiveUp,
+}
+
+/// What to do about a wake typed at `typed_at` whose session does not exist yet.
+/// Once the user types, the composer is theirs and Enter could submit a draft.
+fn typed_wake_step(
+    typed_at: Instant,
+    last_enter: Instant,
+    last_user_input: Instant,
+    now: Instant,
+) -> TypedWakeStep {
+    if last_user_input > typed_at || now.duration_since(typed_at) > TYPED_WAKE_TIMEOUT {
+        TypedWakeStep::GiveUp
+    } else if now.duration_since(last_enter) >= TYPED_WAKE_ENTER_INTERVAL {
+        TypedWakeStep::PressEnter
+    } else {
+        TypedWakeStep::Wait
+    }
 }
 
 /// How long to wait in idle state before checking again.
@@ -1843,7 +1877,8 @@ pub fn run_delivery_loop(
         let mut first_pass = true;
         // Mail is waiting for the TUI to come up; poll its screen.
         let mut awaiting_ready = false;
-        let loop_started = Instant::now();
+        // When the wake was typed, and when Enter was last pressed on it.
+        let mut typed_wake: Option<(Instant, Instant)> = None;
         let mut was_idle = true;
         let mut stall_since: Option<Instant> = None;
         let mut stall_warned = false;
@@ -1880,10 +1915,8 @@ pub fn run_delivery_loop(
                 &mut launch_outcome,
             );
 
-            // Claude needs a few seconds to start and load the mod; reporting
-            // before then flashes a false "unavailable" on every launch.
+            // report_health waits for SessionStart and the mod's connect grace.
             if claude_mod
-                && loop_started.elapsed() >= crate::hooks::claude_mod::CONNECT_GRACE
                 && let Err(error) =
                     crate::hooks::claude_mod::report_health(db, &process_id, &current_name)
             {
@@ -1891,8 +1924,12 @@ pub fn run_delivery_loop(
             }
             // Wait for notify or timeout. Native Claude monitoring also
             // notices a missing/failed mod, so it checks every second.
+            let launching = matches!(
+                launch_outcome,
+                LaunchOutcome::Pending | LaunchOutcome::Blocked
+            );
             if !std::mem::take(&mut first_pass) {
-                notify.wait(plugin_wait(awaiting_ready, claude_mod));
+                notify.wait(plugin_wait(awaiting_ready || launching, claude_mod));
             }
             if !running.load(Ordering::Acquire) {
                 break;
@@ -1916,10 +1953,43 @@ pub fn run_delivery_loop(
             }
             awaiting_ready = false;
             if !session_started && db.has_pending(&current_name) {
-                let ready = state.screen.read().map(|s| s.ready).unwrap_or(false);
-                awaiting_ready = !ready;
-                if ready {
-                    session_started = start_plugin_session(db, state, &current_name);
+                if let Some((typed_at, last_enter)) = typed_wake {
+                    awaiting_ready = true;
+                    let now = Instant::now();
+                    let last_user_input = state
+                        .screen
+                        .read()
+                        .map(|s| s.last_user_input)
+                        .unwrap_or(typed_at);
+                    match typed_wake_step(typed_at, last_enter, last_user_input, now) {
+                        TypedWakeStep::Wait => {}
+                        TypedWakeStep::PressEnter => {
+                            inject_enter(state.inject_port);
+                            typed_wake = Some((typed_at, now));
+                            log_info(
+                                "native",
+                                "delivery.bootstrap_enter_retry",
+                                &format!("{current_name}: no session yet, pressed Enter again"),
+                            );
+                        }
+                        TypedWakeStep::GiveUp => {
+                            session_started = true;
+                            log_warn(
+                                "native",
+                                "delivery.bootstrap_unconfirmed",
+                                &format!("{current_name}: typed wake never started a session"),
+                            );
+                        }
+                    }
+                } else {
+                    let ready = state.screen.read().map(|s| s.ready).unwrap_or(false);
+                    awaiting_ready = !ready;
+                    // Taken first: the user may type before the wake's own Enter.
+                    let typed_at = Instant::now();
+                    if ready && start_plugin_session(db, state, &current_name) {
+                        typed_wake = Some((typed_at, Instant::now()));
+                        awaiting_ready = true;
+                    }
                 }
             }
 
@@ -1964,7 +2034,7 @@ pub fn run_delivery_loop(
                 &current_name,
                 notify.port(),
                 state.inject_port,
-                plugin_wait(awaiting_ready, claude_mod),
+                plugin_wait(awaiting_ready || launching, claude_mod),
                 now_epoch_f64(),
             );
         }
@@ -3791,6 +3861,40 @@ mod tests {
         // The extension bind is the authoritative signal.
         db.upsert_notify_endpoint("vupo", "plugin", 4002).unwrap();
         assert!(launch_ready_observed(&db, "vupo", &config, &state));
+    }
+
+    #[test]
+    fn opencode_launch_is_ready_from_the_home_screen_or_the_plugin_bind() {
+        let (_dir, db) = open_ready_test_db();
+        let config = ToolConfig::opencode();
+        let mut screen = safe_screen();
+
+        // No session yet, so no plugin bind: the home screen is the only signal.
+        screen.ready = true;
+        let state = make_state(screen.clone(), 500);
+        assert!(launch_ready_observed(&db, "vupo", &config, &state));
+
+        // A launch that opens in a session (--prompt, resume) shows no placeholder.
+        screen.ready = false;
+        let state = make_state(screen, 500);
+        assert!(!launch_ready_observed(&db, "vupo", &config, &state));
+        db.upsert_notify_endpoint("vupo", "plugin", 4002).unwrap();
+        assert!(launch_ready_observed(&db, "vupo", &config, &state));
+    }
+
+    #[test]
+    fn typed_wake_presses_enter_again_until_the_user_types() {
+        let typed = Instant::now();
+        let before = typed - Duration::from_secs(1);
+        let at = |secs| typed + Duration::from_secs(secs);
+        let step = |enter, user, now| typed_wake_step(typed, enter, user, now);
+
+        assert_eq!(step(typed, before, at(1)), TypedWakeStep::Wait);
+        assert_eq!(step(typed, before, at(5)), TypedWakeStep::PressEnter);
+        assert_eq!(step(at(5), before, at(6)), TypedWakeStep::Wait);
+        assert_eq!(step(at(5), before, at(10)), TypedWakeStep::PressEnter);
+        assert_eq!(step(typed, at(2), at(5)), TypedWakeStep::GiveUp);
+        assert_eq!(step(at(60), before, at(61)), TypedWakeStep::GiveUp);
     }
 
     #[test]

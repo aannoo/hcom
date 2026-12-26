@@ -149,7 +149,7 @@ pub fn do_resume(
             && should_preview_resume_rpc(extra_args)
             && let Ok(plan) = prepare_resume_plan(&db, &name, fork, extra_args, flags)
         {
-            print_resume_preview(&plan, &hcom_config, &name, fork);
+            print_resume_preview(&plan, &hcom_config, &name, fork, true);
             return Ok(0);
         }
 
@@ -205,7 +205,7 @@ pub fn do_resume(
     let (resolved, plan) = resolve_name_to_plan(&db, &name, fork, extra_args, flags)?;
     let is_adoption = plan.launch.name.is_none();
     if ctx.is_inside_ai_tool() && !flags.go && should_preview_resume_rpc(extra_args) {
-        print_resume_preview(&plan, &hcom_config, &resolved, fork);
+        print_resume_preview(&plan, &hcom_config, &resolved, fork, false);
         return Ok(0);
     }
 
@@ -760,6 +760,7 @@ fn print_resume_preview(
     hcom_config: &crate::config::HcomConfig,
     name: &str,
     fork: bool,
+    remote: bool,
 ) {
     let is_adoption = plan.launch.name.is_none();
     let identity_note = if fork {
@@ -781,6 +782,8 @@ fn print_resume_preview(
         tag: plan.output.tag.as_deref(),
         cwd: Some(cwd_str),
         terminal: plan.output.terminal.as_deref(),
+        run_here: plan.output.run_here == Some(true),
+        remote,
         config: hcom_config,
         show_config_args: false,
         notes: &notes,

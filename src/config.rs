@@ -216,7 +216,7 @@ pub(crate) static FIELDS: LazyLock<Vec<ConfigField>> = LazyLock::new(|| {
     f("hints", "HCOM_HINTS", "launch.hints", Str, "Text injected with all messages"),
     f("notes", "HCOM_NOTES", "launch.notes", Str, "One-time notes appended at bootstrap"),
     f("bootstrap_exclude", "HCOM_BOOTSTRAP_EXCLUDE", "launch.bootstrap_exclude", Str, "Bootstrap parts to exclude (comma-separated, none, or all)"),
-    f("subagent_timeout", "HCOM_SUBAGENT_TIMEOUT", "launch.subagent_timeout", Int, "Timeout for Claude subagents in seconds (default: 30)"),
+    f("subagent_timeout", "HCOM_SUBAGENT_TIMEOUT", "launch.subagent_timeout", Int, "Seconds a finished Claude subagent waits for messages (default: 30)"),
     f("auto_subscribe", "HCOM_AUTO_SUBSCRIBE", "launch.auto_subscribe", Str, "Auto-subscribe event presets (comma-separated)"),
     f("auto_trust_workspace", "HCOM_AUTO_TRUST_WORKSPACE", "launch.auto_trust_workspace", Bool, "Auto-approve workspace trust at launch; may persist in tool config"),
     ];
@@ -787,6 +787,20 @@ pub(crate) fn read_toml_values(
     }
 }
 
+/// A TOML error with its line number. The error's own text quotes the bad line,
+/// which may hold the relay key or password.
+pub(crate) fn toml_error_text(
+    content: &str,
+    message: &str,
+    span: Option<std::ops::Range<usize>>,
+) -> String {
+    let message = message.trim_end().replace('\n', ", ");
+    match span.and_then(|s| content.get(..s.start)) {
+        Some(before) => format!("line {}: {message}", before.matches('\n').count() + 1),
+        None => message,
+    }
+}
+
 pub(crate) fn toml_values_from_str(
     content: &str,
 ) -> (HashMap<String, TomlFieldValue>, ConfigErrors) {
@@ -798,7 +812,10 @@ pub(crate) fn toml_values_from_str(
         Err(e) => {
             errors.insert(
                 "config.toml".into(),
-                format!("config.toml is not valid TOML, using defaults: {e}"),
+                format!(
+                    "config.toml is not valid TOML, using defaults: {}",
+                    toml_error_text(content, e.message(), e.span())
+                ),
             );
             return (values, errors);
         }
@@ -1839,6 +1856,7 @@ mod tests {
             "tmux",
             "alacritty",
             "ptyxis",
+            "rex",
             "terminal.app",
             "iterm",
         ] {

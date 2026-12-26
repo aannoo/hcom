@@ -17,7 +17,7 @@ use crate::shared::ST_LISTENING;
 use crate::shared::context::HcomContext;
 
 use super::common;
-use super::plugin_rpc::{self, parse_flag};
+use super::plugin_rpc::{self, has_flag, parse_flag};
 use super::runtime::{self, LaunchCtx, PerRunAdapter, RuntimeInjection};
 
 /// Extract `--flag value` or `--flag=value` from argv.
@@ -140,6 +140,11 @@ fn handle_start(ctx: &HcomContext, db: &HcomDb, argv: &[String]) -> (i32, String
         None => return (0, r#"{"error":"HCOM_PROCESS_ID not set"}"#.to_string()),
     };
 
+    let renamed = has_flag(argv, "--renamed");
+    if renamed && let Err(reply) = plugin_rpc::require_renamed(db, &process_id, &session_id) {
+        return reply;
+    }
+
     // Re-binding detection: session already bound (compaction or reconnect)
     if let Ok(Some(existing_name)) = db.get_session_binding(&session_id) {
         // Only the launch attached to the instance rebinds it: after `hcom stop`
@@ -159,13 +164,17 @@ fn handle_start(ctx: &HcomContext, db: &HcomDb, argv: &[String]) -> (i32, String
         }
 
         instances::update_instance_position(db, &existing_name, &rebind_updates);
-        lifecycle::set_status(
-            db,
-            &existing_name,
-            ST_LISTENING,
-            "start",
-            Default::default(),
-        );
+        // A renamed agent may be mid-turn, where a passing listening would end
+        // every wait for it. Its plugin reports the real status next.
+        if !renamed {
+            lifecycle::set_status(
+                db,
+                &existing_name,
+                ST_LISTENING,
+                "start",
+                Default::default(),
+            );
+        }
 
         let bootstrap_text = bootstrap::get_bootstrap(db, ctx, &existing_name, &tool);
 
@@ -1625,6 +1634,47 @@ mod tests {
         assert_eq!(db.get_notify_endpoint_port("luna", "plugin"), Some(4001));
         let inst = db.get_instance_full("luna").unwrap().unwrap();
         assert_eq!(inst.status_context, "idle");
+    }
+
+    /// A leftover plugin copy asking for its old session's name must not pull the
+    /// process back from the conversation it switched to.
+    #[test]
+    #[serial]
+    fn test_handle_start_renamed_never_claims_an_identity() {
+        crate::config::Config::init();
+        let (_env_dir, hcom_dir, test_home, _guard) =
+            crate::hooks::test_helpers::isolated_test_env();
+        let (_db_dir, db) = test_db();
+        insert_instance(&db, "luna", "opencode");
+        db.set_session_binding("sess-1", "luna").unwrap();
+        db.set_process_binding("pid-1", "sess-1", "luna").unwrap();
+        let env = std::collections::HashMap::from([
+            (
+                "HCOM_DIR".to_string(),
+                hcom_dir.to_string_lossy().to_string(),
+            ),
+            ("HOME".to_string(), test_home.to_string_lossy().to_string()),
+            ("HCOM_PROCESS_ID".to_string(), "pid-1".to_string()),
+        ]);
+        let ctx = HcomContext::from_env(&env, std::path::PathBuf::from("/tmp"));
+        let renamed = |sid: &str| {
+            reply(handle_start(
+                &ctx,
+                &db,
+                &sv(&["--session-id", sid, "--renamed"]),
+            ))
+        };
+
+        lifecycle::set_status(&db, "luna", "active", "", Default::default());
+        assert_eq!(renamed("sess-1")["name"], "luna");
+        let luna = db.get_instance_full("luna").unwrap().unwrap();
+        assert_eq!(luna.status, "active", "a rename is not an idle edge");
+        assert!(renamed("sess-0").get("error").is_some());
+        assert_eq!(db.get_session_binding("sess-0").unwrap(), None);
+        assert_eq!(
+            db.get_process_binding("pid-1").unwrap().as_deref(),
+            Some("luna")
+        );
     }
 
     fn insert_instance(db: &HcomDb, name: &str, tool: &str) {

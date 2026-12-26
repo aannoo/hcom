@@ -75,6 +75,12 @@ fn format_close_command(argv: &[String]) -> String {
 
 /// `format_close_command`, with the env vars the command needs set first, in
 /// the shell syntax the retry hint is printed for.
+/// The command to offer after a failed close. A preset with an inline script
+/// has none: it would print the whole script at the user or agent.
+fn close_retry_command(env: &[(&str, &str)], argv: &[String]) -> Option<String> {
+    (!argv.iter().any(|arg| arg.contains('\n'))).then(|| format_command_with_env(env, argv))
+}
+
 fn format_command_with_env(env: &[(&str, &str)], argv: &[String]) -> String {
     let command = format_close_command(argv);
     if env.is_empty() {
@@ -93,20 +99,20 @@ fn format_command_with_env(env: &[(&str, &str)], argv: &[String]) -> String {
     format!("{assignments}{command}")
 }
 
-/// True if `argv` runs the herdr CLI (`herdr`, `herdr.exe` or a full path).
-fn is_herdr_argv(argv: &[String]) -> bool {
+/// True if `argv` runs the `name` CLI (`name`, `name.exe` or a full path).
+fn argv_runs(argv: &[String], name: &str) -> bool {
     argv.first()
         .and_then(|bin| std::path::Path::new(bin).file_stem())
         .and_then(|stem| stem.to_str())
-        .is_some_and(|stem| stem.eq_ignore_ascii_case("herdr"))
+        .is_some_and(|stem| stem.eq_ignore_ascii_case(name))
 }
 
-/// True if `argv` runs the wezterm CLI (`wezterm`, `wezterm.exe` or a full path).
+fn is_herdr_argv(argv: &[String]) -> bool {
+    argv_runs(argv, "herdr")
+}
+
 fn is_wezterm_argv(argv: &[String]) -> bool {
-    argv.first()
-        .and_then(|bin| std::path::Path::new(bin).file_stem())
-        .and_then(|stem| stem.to_str())
-        .is_some_and(|stem| stem.eq_ignore_ascii_case("wezterm"))
+    argv_runs(argv, "wezterm")
 }
 
 /// True if `argv` runs the tmux CLI (`tmux` or a full path).
@@ -255,6 +261,10 @@ pub(crate) const TERMINAL_CONTEXT_VARS: &[&str] = &[
     "KITTY_LISTEN_ON",
     "WEZTERM_PANE",
     "WAVETERM_BLOCKID",
+    // `rex` gets its pane back in `spawn_terminal_process`. The resume token
+    // belongs to this pane's pty and must not reach another terminal.
+    "REX_BLOCK",
+    "OSC7577_TOKEN",
     // Bare terminal emulators
     "GHOSTTY_RESOURCES_DIR",
     "ITERM_SESSION_ID",
@@ -440,102 +450,194 @@ fn find_kitten_binary() -> Option<String> {
     None
 }
 
-/// Find a reachable kitty remote control socket.
-pub fn find_kitty_socket() -> String {
-    let kitten = match find_kitten_binary() {
-        Some(k) => k,
-        None => return String::new(),
-    };
-
-    // Find candidate sockets
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(entries) = fs::read_dir("/tmp") {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            // `hcom-kitty-*`: kitty-window instances' own sockets.
-            if name.starts_with("kitty") || name.starts_with("hcom-kitty-") {
-                candidates.push(entry.path());
-            }
-        }
-    }
-    // The user's own kitty first, kitty-window agents' instances only as a
-    // last resort; newest first within each (names carry PIDs, not age).
-    candidates.sort_by_key(|path| {
-        let agent_owned = path
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().starts_with("hcom-kitty-"));
-        let modified = fs::metadata(path).and_then(|m| m.modified()).ok();
-        (agent_owned, std::cmp::Reverse(modified))
-    });
-
-    for sock_path in &candidates {
-        // Skip anything that isn't a Unix-domain socket
-        if !crate::sys::fs::is_socket(sock_path) {
-            continue;
-        }
-
-        let socket_uri = format!("unix:{}", sock_path.display());
-        if let Ok(output) = Command::new(&kitten)
-            .args(["@", "--to", &socket_uri, "ls"])
-            .output()
-            && output.status.success()
-        {
-            return socket_uri;
-        }
-    }
-    String::new()
+/// A kitty that answered remote control, and where `kitten @ launch` may aim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KittyRemote {
+    /// Address passed as `kitten @ --to`.
+    pub socket: String,
+    /// The launcher's `KITTY_WINDOW_ID`, kept only when `socket` belongs to
+    /// the kitty that window lives in. Window IDs restart at 1 in every kitty,
+    /// so pinning one against another kitty would target an unrelated window.
+    pub window_id: Option<String>,
 }
 
-fn resolve_kitty_remote_socket(kitty_socket: &str) -> String {
-    if !kitty_socket.is_empty() {
-        return kitty_socket.to_string();
+/// Socket name prefix of the kitty instances `kitty-window` starts.
+const HCOM_KITTY_SOCKET_PREFIX: &str = "hcom-kitty-";
+
+/// Find a kitty that accepts remote control over a socket.
+///
+/// Inside kitty, the window ID is kept only with a socket of that same kitty:
+/// `KITTY_LISTEN_ON`, or one named `...-{KITTY_PID}` (kitty appends its PID to
+/// a kitty.conf `listen_on`). Any other reachable kitty is returned without a
+/// window, the user's own ahead of `kitty-window` agents' instances.
+pub fn find_kitty_remote() -> Option<KittyRemote> {
+    find_kitty_remote_where(|_| true)
+}
+
+/// [`find_kitty_remote`] limited to the user's own kitty, leaving out the
+/// instances `kitty-window` starts for agents: those answer remote control
+/// whatever the user's kitty.conf says.
+pub fn find_user_kitty_remote() -> Option<KittyRemote> {
+    find_kitty_remote_where(|socket| !is_hcom_kitty_socket(socket))
+}
+
+fn find_kitty_remote_where(allowed: impl Fn(&str) -> bool) -> Option<KittyRemote> {
+    let kitten = find_kitten_binary()?;
+    let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    resolve_kitty_remote(
+        env("KITTY_WINDOW_ID").as_deref(),
+        env("KITTY_LISTEN_ON").as_deref(),
+        env("KITTY_PID").as_deref(),
+        kitty_socket_candidates,
+        |socket| {
+            allowed(socket)
+                && kitty_window_listing(&[kitten.clone(), "@".into(), "--to".into(), socket.into()])
+                    .is_some()
+        },
+    )
+}
+
+fn is_hcom_kitty_socket(socket: &str) -> bool {
+    Path::new(socket.trim_start_matches("unix:"))
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with(HCOM_KITTY_SOCKET_PREFIX))
+}
+
+fn resolve_kitty_remote(
+    window_id: Option<&str>,
+    listen_on: Option<&str>,
+    kitty_pid: Option<&str>,
+    candidates: impl FnOnce() -> Vec<String>,
+    reachable: impl Fn(&str) -> bool,
+) -> Option<KittyRemote> {
+    // `fd:` addresses only work from inside the process kitty handed them to.
+    let reachable = |socket: &str| !socket.starts_with("fd:") && reachable(socket);
+    // Checked rather than trusted: a tmux server that outlived its kitty
+    // still carries that kitty's address.
+    if let Some(socket) = listen_on.filter(|s| reachable(s)) {
+        return Some(KittyRemote {
+            socket: socket.to_string(),
+            window_id: window_id.map(str::to_string),
+        });
     }
-    std::env::var("KITTY_LISTEN_ON")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(find_kitty_socket)
+    let candidates = candidates();
+    if let (Some(window_id), Some(pid)) = (window_id, kitty_pid)
+        && let Some(socket) = candidates
+            .iter()
+            .find(|s| kitty_socket_pid(s) == Some(pid) && reachable(s))
+    {
+        return Some(KittyRemote {
+            socket: socket.clone(),
+            window_id: Some(window_id.to_string()),
+        });
+    }
+    candidates
+        .into_iter()
+        .find(|s| reachable(s))
+        .map(|socket| KittyRemote {
+            socket,
+            window_id: None,
+        })
+}
+
+/// The PID kitty appended to a kitty.conf `listen_on` (`unix:/tmp/kitty-123`).
+fn kitty_socket_pid(socket: &str) -> Option<&str> {
+    let (_, pid) = socket.rsplit_once('-')?;
+    (!pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())).then_some(pid)
+}
+
+/// This user's kitty sockets to probe, most likely first.
+///
+/// kitty.conf `listen_on` paths are usually absolute (`/tmp/...`), and
+/// relative ones land in kitty's temp dir (`$TMPDIR`, which on macOS isn't
+/// `/tmp`). Linux abstract sockets (`unix:@name`) aren't searched: nothing
+/// shows who owns one, and inside kitty `KITTY_LISTEN_ON` names it anyway.
+fn kitty_socket_candidates() -> Vec<String> {
+    let mut dirs = vec![PathBuf::from("/tmp")];
+    let temp = std::env::temp_dir();
+    if !dirs.iter().any(|d| same_dir(d, &temp)) {
+        dirs.push(temp);
+    }
+    let mut sockets: Vec<(bool, Option<std::time::SystemTime>, String)> = Vec::new();
+    for dir in &dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let path = entry.path();
+            if !name.contains("kitty") || !crate::sys::fs::is_socket(&path) {
+                continue;
+            }
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            // Anyone can create a socket in /tmp; only talk to our own.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                // SAFETY: geteuid has no preconditions and cannot fail.
+                if meta.uid() != unsafe { libc::geteuid() } {
+                    continue;
+                }
+            }
+            sockets.push((
+                name.starts_with(HCOM_KITTY_SOCKET_PREFIX),
+                meta.modified().ok(),
+                format!("unix:{}", path.display()),
+            ));
+        }
+    }
+    // The user's own kitty first, `kitty-window` agents' instances only as a
+    // last resort; newest first within each (names carry PIDs, not age).
+    sockets.sort_by_key(|(agent_owned, modified, _)| (*agent_owned, std::cmp::Reverse(*modified)));
+    sockets.into_iter().map(|(_, _, socket)| socket).collect()
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
 }
 
 fn normalize_terminal_mode_for_launch(
     mut terminal_mode: String,
     opens_new_window: bool,
     run_here: bool,
-) -> (String, String) {
-    let mut kitty_socket = String::new();
+) -> (String, Option<KittyRemote>) {
+    let mut kitty = None;
 
     if opens_new_window {
         if terminal_mode == "default"
             && let Some(detected) = detect_terminal_from_env()
-            // Ptyxis is commonly installed as a Flatpak. Such shells export
-            // PTYXIS_VERSION even when no host-side `ptyxis` launcher exists,
-            // so environment detection alone is not enough to launch a new
-            // window. Keep `default` in that case and use the normal Linux
-            // fallback selection below. A configured `ptyxis.binary` override
-            // (for example, a wrapper around `flatpak run`) is honored.
-            && (detected != "ptyxis"
-                || crate::config::get_merged_preset("ptyxis")
-                    .and_then(|preset| preset.binary)
-                    .is_some_and(|binary| which_bin(&binary).is_some()))
+            // These terminals' env vars can outlive a usable launcher: Ptyxis
+            // is commonly a Flatpak with no host-side `ptyxis`, and Ghostty's
+            // SSH integration carries TERM_PROGRAM to remote hosts. Keep
+            // `default` in that case and use the normal fallback selection
+            // below. A configured `binary` override (for example, a wrapper
+            // around `flatpak run`) is honored.
+            && (!matches!(detected.as_str(), "ptyxis" | "ghostty")
+                || is_preset_available(&detected))
         {
-            terminal_mode = detected;
+            // A split needs remote control, which kitty has off by default;
+            // pick like the `kitty` preset: a tab in another reachable kitty
+            // (possibly an earlier agent's `kitty-window` instance), else a
+            // new window.
+            terminal_mode = if detected == "kitty-split" {
+                "kitty".to_string()
+            } else {
+                detected
+            };
         }
         if terminal_mode == "kitty" {
-            if std::env::var("KITTY_WINDOW_ID")
-                .ok()
-                .filter(|v| !v.is_empty())
-                .is_some()
-            {
-                // Inside kitty — use split, but still need socket for --to injection
-                kitty_socket = resolve_kitty_remote_socket(&kitty_socket);
-                terminal_mode = "kitty-split".to_string();
-            } else {
-                kitty_socket = find_kitty_socket();
-                terminal_mode = if kitty_socket.is_empty() {
-                    "kitty-window".to_string()
-                } else {
-                    "kitty-tab".to_string()
-                };
+            kitty = find_kitty_remote();
+            terminal_mode = match &kitty {
+                Some(remote) if remote.window_id.is_some() => "kitty-split",
+                Some(_) => "kitty-tab",
+                None => "kitty-window",
             }
+            .to_string();
         } else if terminal_mode == "wezterm" {
             if std::env::var("WEZTERM_PANE")
                 .ok()
@@ -548,20 +650,18 @@ fn normalize_terminal_mode_for_launch(
             } else {
                 terminal_mode = "wezterm-window".to_string();
             }
-        }
-
-        if terminal_mode == "kitty-tab" || terminal_mode == "kitty-split" {
-            kitty_socket = resolve_kitty_remote_socket(&kitty_socket);
+        } else if terminal_mode == "kitty-tab" || terminal_mode == "kitty-split" {
+            kitty = find_kitty_remote();
         }
     } else if run_here {
-        if let Some(detected) = detect_terminal_from_env() {
-            terminal_mode = detected;
-        } else if terminal_mode == "here" {
-            terminal_mode = "default".to_string();
-        }
+        // The agent runs in this terminal, so only the terminal detected here
+        // can close its pane on kill. A configured or requested preset names
+        // where new windows open; recording it would have kill try to close a
+        // pane in a terminal the agent never ran in.
+        terminal_mode = detect_terminal_from_env().unwrap_or_else(|| "default".to_string());
     }
 
-    (terminal_mode, kitty_socket)
+    (terminal_mode, kitty)
 }
 
 pub fn resolve_terminal_mode_for_tips(
@@ -866,6 +966,9 @@ fn resolve_binary_path(binary: &str, app_name: Option<&str>, preset_name: &str) 
     if which_bin(binary).is_some() {
         return None; // Already on PATH
     }
+    if binary == "rex" {
+        return rex_cli_path();
+    }
     if !cfg!(target_os = "macos") {
         return None;
     }
@@ -876,6 +979,112 @@ fn resolve_binary_path(binary: &str, app_name: Option<&str>, preset_name: &str) 
     } else {
         None
     }
+}
+
+/// The rex CLI when it isn't on PATH. Rex panes name its directory in
+/// `REX_BIN_DIR`. On macOS it also ships inside the server app, never as
+/// `Rex.app/Contents/MacOS/rex`: on a case-insensitive volume that is the app.
+fn rex_cli_path() -> Option<String> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("REX_BIN_DIR")
+        .map(PathBuf::from)
+        .into_iter()
+        .collect();
+    if cfg!(target_os = "macos") {
+        if let Some(home) = dirs::home_dir() {
+            dirs.push(home.join(
+                "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS",
+            ));
+        }
+        dirs.push(PathBuf::from(
+            "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS",
+        ));
+    }
+    dirs.into_iter()
+        .map(|dir| dir.join("rex"))
+        .find(|path| path.is_file())
+        .map(|path| path.to_string_lossy().into_owned())
+}
+
+/// The rule that lets Rex resume agents from the `hcom r <name>` that `hcom pty`
+/// reports (OSC 7577). Base names are `[a-z0-9_]+`, which `rex.match.id` covers.
+pub const REX_TRUST_RULE: &str =
+    r#"rex.set("resume.trust.hcom", { command = { "hcom", "r", rex.match.id } })"#;
+
+/// The rex CLI, on PATH or where Rex installs it.
+pub fn rex_cli() -> Option<String> {
+    which_bin("rex").or_else(rex_cli_path)
+}
+
+/// What Rex makes of its config file, from `rex config check`.
+pub struct RexConfig {
+    /// The file Rex reads.
+    pub path: PathBuf,
+    /// A resume rule named `hcom` is in force.
+    pub trusts_hcom: bool,
+    /// Errors and warnings, as `source: message`.
+    pub diagnostics: Vec<String>,
+}
+
+/// Ask Rex, so comments, `require`d files and mistakes in the file count as
+/// Rex counts them. `None` without a rex CLI.
+pub fn rex_config() -> Option<RexConfig> {
+    let output = Command::new(rex_cli()?)
+        .args(["config", "check", "--json", "--autostart=false"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    parse_rex_config(&output.stdout)
+}
+
+fn parse_rex_config(json: &[u8]) -> Option<RexConfig> {
+    let value: serde_json::Value = serde_json::from_slice(json).ok()?;
+    let path = PathBuf::from(value.get("path")?.as_str()?);
+    let trusts_hcom = value
+        .get("resume_rules")
+        .and_then(|rules| rules.as_array())
+        .is_some_and(|rules| {
+            rules
+                .iter()
+                .any(|rule| rule.get("name").and_then(|n| n.as_str()) == Some("hcom"))
+        });
+    let diagnostics = value
+        .get("diagnostics")
+        .and_then(|d| d.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .map(|d| {
+                    let field = |k| d.get(k).and_then(|v| v.as_str()).unwrap_or("");
+                    format!("{}: {}", field("source"), field("message"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(RexConfig {
+        path,
+        trusts_hcom,
+        diagnostics,
+    })
+}
+
+/// Whether Rex has a trust rule for hcom in force.
+pub fn rex_trusts_hcom() -> bool {
+    rex_config().is_some_and(|config| config.trusts_hcom)
+}
+
+/// Have a running Rex server read its config again. Never starts one.
+pub fn rex_reload_config() -> bool {
+    let Some(rex) = rex_cli() else {
+        return false;
+    };
+    Command::new(rex)
+        .args(["config", "reload", "--autostart=false"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 /// True if `tok` names a bash-family interpreter — its file stem is `bash`
@@ -968,13 +1177,17 @@ pub fn resolve_terminal_open_argv(preset_name: &str) -> Option<Vec<String>> {
     let mut open_argv = merged.open_argv(cfg!(windows));
     let app_name = merged.app_name.as_deref().unwrap_or(preset_name);
 
+    // App bundles are macOS-only, but `resolve_binary_path` also finds a rex
+    // that isn't on PATH elsewhere.
     if let Some(ref binary) = merged.binary
         && which_bin(binary).is_none()
-        && cfg!(target_os = "macos")
     {
         // New-window presets have hardcoded fallbacks using `open -a`
         for &(name, fallback) in MACOS_APP_FALLBACKS {
-            if name == preset_name && find_macos_app(app_name).is_some() {
+            if cfg!(target_os = "macos")
+                && name == preset_name
+                && find_macos_app(app_name).is_some()
+            {
                 let mut argv: Vec<String> = fallback.iter().map(|s| s.to_string()).collect();
                 rewrite_macos_open_app_argv(&mut argv, app_name);
                 return Some(argv);
@@ -1016,10 +1229,17 @@ fn splice_kitten_to_socket(argv: &mut Vec<String>, kitty_socket: &str) {
     }
 }
 
-/// Pin launches to the inherited Kitty window only while it still exists.
-/// Long-lived sessions can retain an ID for a window that has since closed.
-/// Without a match, Kitty launches in its active tab.
-fn splice_kitty_target(argv: &mut Vec<String>, window_id: &str) {
+/// Aim a `kitten @ launch` and keep it from taking focus.
+///
+/// `window_id` pins the launch to the inherited kitty window while it still
+/// exists. Long-lived sessions can retain an ID for a window that has since
+/// closed; without a match, kitty launches in its active tab.
+///
+/// `--keep-focus` is added only while kitty has focus. When another app has
+/// it, kitty would answer `--keep-focus` by refocusing its previously active
+/// window, which on macOS brings kitty to the front. A plain launch in the
+/// background raises nothing.
+fn splice_kitty_launch(argv: &mut Vec<String>, window_id: Option<&str>) {
     if !argv
         .first()
         .and_then(|arg| Path::new(arg).file_stem())
@@ -1031,25 +1251,39 @@ fn splice_kitty_target(argv: &mut Vec<String>, window_id: &str) {
     let Some(launch) = argv.iter().position(|arg| arg == "launch") else {
         return;
     };
-    if argv
-        .iter()
-        .any(|arg| arg == "--match" || arg.starts_with("--match="))
+    let listing = kitty_window_listing(&argv[..launch]);
+    if let Some(window_id) = window_id
+        && !argv
+            .iter()
+            .any(|arg| arg == "--match" || arg.starts_with("--match="))
+        && let Some(sep) = argv.iter().position(|arg| arg == "--")
+        // Preserve the target if inspection fails; only a confirmed missing
+        // window should change which tab receives the launch.
+        && listing
+            .as_deref()
+            .and_then(|json| kitty_window_exists(json, window_id))
+            != Some(false)
     {
-        return;
-    }
-    let Some(sep) = argv.iter().position(|arg| arg == "--") else {
-        return;
-    };
-    // Preserve the target if inspection fails; only a confirmed missing
-    // window should change which tab receives the launch.
-    let exists = kitty_window_listing(&argv[..launch])
-        .and_then(|json| kitty_window_exists(&json, window_id));
-    if exists != Some(false) {
         argv.splice(
             sep..sep,
             ["--match".to_string(), format!("window_id:{window_id}")],
         );
     }
+    if listing.as_deref().and_then(kitty_has_focus) == Some(true)
+        && !argv.iter().any(|arg| arg == "--keep-focus")
+    {
+        argv.insert(launch + 1, "--keep-focus".to_string());
+    }
+}
+
+/// Whether one of kitty's OS windows has focus, i.e. kitty is the app in use.
+fn kitty_has_focus(json: &[u8]) -> Option<bool> {
+    let os_windows = serde_json::from_slice::<Vec<serde_json::Value>>(json).ok()?;
+    Some(
+        os_windows
+            .iter()
+            .any(|os_window| os_window["is_focused"].as_bool() == Some(true)),
+    )
 }
 
 fn kitty_window_listing(prefix: &[String]) -> Option<Vec<u8>> {
@@ -1192,6 +1426,26 @@ fn pick_wezterm_split(json: &str, launcher_pane: &str) -> Option<(String, &'stat
     Some((pane_id(target)?, if wide { "--right" } else { "--bottom" }))
 }
 
+/// Whether a preset's launcher exists here, honoring `binary` and `app_name`
+/// overrides. A preset with neither has nothing to check, so it counts as
+/// available unless it's a built-in macOS app.
+pub fn is_preset_available(name: &str) -> bool {
+    let Some(preset) = crate::config::get_merged_preset(name) else {
+        return false;
+    };
+    let macos = platform::platform_name() == "Darwin";
+    let app_name = preset.app_name.as_deref();
+    match preset.binary.as_deref() {
+        Some(binary) => {
+            which_bin(binary).is_some() || resolve_binary_path(binary, app_name, name).is_some()
+        }
+        None if macos && crate::shared::terminal_presets::get_terminal_preset(name).is_some() => {
+            find_macos_app(app_name.unwrap_or(name)).is_some()
+        }
+        None => true,
+    }
+}
+
 /// Get terminal presets for current platform with availability status.
 pub fn get_available_presets() -> Vec<(String, bool)> {
     let mut result = vec![("default".to_string(), true)];
@@ -1203,21 +1457,7 @@ pub fn get_available_presets() -> Vec<(String, bool)> {
             continue;
         }
 
-        let available = if let Some(binary) = preset.binary {
-            let in_path = which_bin(binary).is_some();
-            if !in_path && system == "Darwin" {
-                resolve_binary_path(binary, preset.app_name, name).is_some()
-            } else {
-                in_path
-            }
-        } else if system == "Darwin" {
-            let app_name = preset.app_name.unwrap_or(name);
-            find_macos_app(app_name).is_some()
-        } else {
-            true
-        };
-
-        result.push((name.to_string(), available));
+        result.push((name.to_string(), is_preset_available(name)));
         seen.insert(name.to_string());
     }
 
@@ -1226,16 +1466,10 @@ pub fn get_available_presets() -> Vec<(String, bool)> {
     if let Some(presets_val) = crate::config::load_toml_presets(&toml_path)
         && let Some(table) = presets_val.as_table()
     {
-        for (name, preset_val) in table {
-            if seen.contains(name) {
-                continue;
+        for name in table.keys() {
+            if !seen.contains(name) {
+                result.push((name.clone(), is_preset_available(name)));
             }
-            let available = preset_val
-                .get("binary")
-                .and_then(|v| v.as_str())
-                .map(|b| which_bin(b).is_some())
-                .unwrap_or(true);
-            result.push((name.clone(), available));
         }
     }
 
@@ -2009,16 +2243,22 @@ fn get_windows_terminal_argv() -> Vec<String> {
 ///
 /// Returns (success, stdout_first_line) — stdout captured for {id} in close commands.
 fn is_external_terminal_launcher(argv: &[String]) -> bool {
-    let Some(cmd) = argv.first().map(|s| s.as_str()) else {
+    let Some(cmd) = argv
+        .first()
+        .and_then(|bin| Path::new(bin).file_stem())
+        .and_then(|stem| stem.to_str())
+    else {
         return false;
     };
 
     matches!(
         cmd,
         "open"
+            | "osascript"
             | "tmux"
             | "kitty"
             | "kitten"
+            | "ghostty"
             | "wezterm"
             | "alacritty"
             | "cmux"
@@ -2033,9 +2273,9 @@ fn is_external_terminal_launcher(argv: &[String]) -> bool {
             | "zellij"
             | "wsh"
             | "wt"
-            | "wt.exe"
             | "mintty"
             | "herdr"
+            | "rex"
     )
 }
 
@@ -2102,6 +2342,23 @@ pub fn is_zellij_merged(preset: &crate::config::MergedPreset) -> bool {
         || preset.close_windows.as_deref().is_some_and(is_zellij_argv0)
 }
 
+/// Set when a launcher fell back to a window hcom can't track, so the launch
+/// summary doesn't call a managed preset's window closable.
+static OPENED_UNMANAGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Reports and clears whether a launch fell back since the last call.
+pub fn take_opened_unmanaged() -> bool {
+    OPENED_UNMANAGED.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Launcher stderr is normally noise. Our own scripts use this prefix to report
+/// a fallback from a launch that otherwise succeeded.
+fn launcher_warnings(stderr: &str) -> impl Iterator<Item = &str> {
+    stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("hcom: "))
+}
+
 fn validate_terminal_launch_output(
     argv: &[String],
     output: &std::process::Output,
@@ -2138,7 +2395,13 @@ fn validate_terminal_launch_output(
 }
 
 fn spawn_terminal_process(argv: &[String], inside_ai_tool: bool) -> Result<(bool, String)> {
-    let launcher_env = get_launcher_env();
+    let mut launcher_env = get_launcher_env();
+    // The rex CLI opens tabs in the session that holds the caller's pane.
+    if argv_runs(argv, "rex")
+        && let Ok(block) = std::env::var("REX_BLOCK")
+    {
+        launcher_env.insert("REX_BLOCK".to_string(), block);
+    }
     let env_vec: Vec<(String, String)> = launcher_env.into_iter().collect();
 
     #[cfg(windows)]
@@ -2206,6 +2469,11 @@ fn spawn_terminal_process(argv: &[String], inside_ai_tool: bool) -> Result<(bool
 
     validate_terminal_launch_output(argv, &output, inside_ai_tool)?;
 
+    for warning in launcher_warnings(&String::from_utf8_lossy(&output.stderr)) {
+        eprintln!("Warning: {warning}");
+        OPENED_UNMANAGED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     let captured = String::from_utf8_lossy(&output.stdout)
         .lines()
         .next()
@@ -2228,7 +2496,8 @@ fn opens_own_window(argv: &[String]) -> bool {
         .unwrap_or("");
     match stem {
         "wezterm" => argv.get(1).map(String::as_str) != Some("cli"),
-        "kitten" | "tmux" | "zellij" | "cmux" | "herdr" | "wsh" | "open" | "ttab" => false,
+        "kitten" | "tmux" | "zellij" | "cmux" | "herdr" | "rex" | "wsh" | "open" | "ttab"
+        | "osascript" => false,
         // Terminal emulators and unknown custom commands may block.
         _ => true,
     }
@@ -2479,13 +2748,13 @@ pub fn launch_terminal(
     let opens_new_window = !background && !run_here;
 
     // Resolve smart terminal shortcuts
-    let (terminal_mode_resolved, kitty_socket) =
+    let (terminal_mode_resolved, kitty) =
         normalize_terminal_mode_for_launch(terminal_mode, opens_new_window, run_here);
     terminal_mode = terminal_mode_resolved;
 
     let mut final_env = config_and_instance_env;
-    if opens_new_window && !kitty_socket.is_empty() {
-        final_env.insert("KITTY_LISTEN_ON".to_string(), kitty_socket.clone());
+    if opens_new_window && let Some(remote) = &kitty {
+        final_env.insert("KITTY_LISTEN_ON".to_string(), remote.socket.clone());
     }
 
     if terminal_mode != "default" && terminal_mode != "print" {
@@ -2625,36 +2894,33 @@ pub fn launch_terminal(
                 platform::platform_name()
             );
         }
-        // Known preset — check kitty remote control requirements
-        if terminal_mode == "kitty-tab" || terminal_mode == "kitty-split" {
-            let listen_on = std::env::var("KITTY_LISTEN_ON")
-                .ok()
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| kitty_socket.clone());
-            if listen_on.is_empty() {
-                bail!(
-                    "{} requires remote control.\n\
-                     Add to ~/.config/kitty/kitty.conf:\n\
-                     allow_remote_control yes\n\
-                     listen_on unix:/tmp/kitty\n\
-                     Then restart kitty.",
-                    terminal_mode
-                );
-            }
-        }
+        // Known preset — kitty tabs and splits are driven over remote control
         let mut argv = resolve_terminal_open_argv(&terminal_mode).unwrap_or_default();
-        splice_kitten_to_socket(&mut argv, &kitty_socket);
-        if (terminal_mode == "kitty-tab" || terminal_mode == "kitty-split")
-            && let Ok(wid) = std::env::var("KITTY_WINDOW_ID")
-            && !wid.is_empty()
-        {
-            splice_kitty_target(&mut argv, &wid);
+        if terminal_mode == "kitty-tab" || terminal_mode == "kitty-split" {
+            let Some(remote) = &kitty else {
+                bail!(
+                    "{terminal_mode} needs kitty remote control, and no kitty answered.\n\
+                     Run: hcom config terminal {terminal_mode} --setup (then restart kitty)\n\
+                     Or use --terminal kitty-window, which needs no setup."
+                );
+            };
+            splice_kitten_to_socket(&mut argv, &remote.socket);
+            splice_kitty_launch(&mut argv, remote.window_id.as_deref());
         }
         if (terminal_mode == "wezterm-tab" || terminal_mode == "wezterm-split")
             && let Ok(pane) = std::env::var("WEZTERM_PANE")
             && !pane.is_empty()
         {
             splice_wezterm_target(&mut argv, &pane, wezterm_list_panes);
+        }
+        // `rex split` splits the focused pane by default, which may be one the
+        // user is working in elsewhere. Split the launcher's own pane.
+        if terminal_mode == "rex-split"
+            && let Ok(block) = std::env::var("REX_BLOCK")
+            && !block.is_empty()
+            && let Some(at) = argv.iter().position(|arg| arg == "split")
+        {
+            argv.splice(at + 1..at + 1, ["-b".to_string(), block]);
         }
         Some(argv)
     } else {
@@ -2968,10 +3234,10 @@ pub fn close_terminal_pane(pid: u32, info: &TerminalInfo) -> PaneCloseResult {
     } else {
         Vec::new()
     };
-    let retry_command = format_command_with_env(&close_env, &argv);
+    let retry_command = close_retry_command(&close_env, &argv);
     let failed = || PaneCloseResult {
         closed: false,
-        retry_command: Some(retry_command.clone()),
+        retry_command: retry_command.clone(),
     };
 
     // Run the close command directly (no shell) so it works on Windows too.
@@ -3023,7 +3289,7 @@ pub fn close_terminal_pane(pid: u32, info: &TerminalInfo) -> PaneCloseResult {
             && zellij_terminal_pane_exists(zellij_session_name, effective_pane_id) == Some(false);
         return PaneCloseResult {
             closed,
-            retry_command: (!closed).then_some(retry_command),
+            retry_command: retry_command.filter(|_| !closed),
         };
     }
 
@@ -3142,6 +3408,14 @@ pub fn resolve_terminal_info(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        // A slow launcher can report its ID after the child has finished waiting
+        // and bound, which leaves it only in the file it was written to.
+        if info.pane_id.is_empty() && info.terminal_id.is_empty() && !info.process_id.is_empty() {
+            let id_file = paths::hcom_path(&[".tmp", "terminal_ids", &info.process_id]);
+            if let Ok(terminal_id) = fs::read_to_string(id_file) {
+                info.terminal_id = terminal_id.trim().to_string();
+            }
+        }
         if is_zellij_preset(&info.preset_name)
             && let Some(pane_id) = zellij_pane_id_from_terminal_id(&info.terminal_id)
         {
@@ -3334,6 +3608,28 @@ mod tests {
         assert_eq!(info.pane_id, "pane-1");
         assert_eq!(info.process_id, "proc-1");
         assert_eq!(info.terminal_id, "term-1");
+    }
+
+    #[test]
+    #[serial]
+    fn test_resolve_terminal_info_recovers_id_written_after_binding() {
+        let (_dir, hcom_dir, _project_dir, _guard) =
+            crate::hooks::test_helpers::isolated_test_env();
+        let ids_dir = hcom_dir.join(".tmp").join("terminal_ids");
+        std::fs::create_dir_all(&ids_dir).unwrap();
+        std::fs::write(ids_dir.join("proc-1"), "late-id\n").unwrap();
+
+        let late = resolve_terminal_info(Some("ghostty"), Some(r#"{"process_id":"proc-1"}"#));
+        assert_eq!(late.terminal_id, "late-id");
+
+        let bound = resolve_terminal_info(
+            Some("ghostty"),
+            Some(r#"{"process_id":"proc-1","pane_id":"bound-id"}"#),
+        );
+        assert_eq!(bound.terminal_id, "");
+
+        let unknown = resolve_terminal_info(Some("ghostty"), Some(r#"{"process_id":"proc-2"}"#));
+        assert_eq!(unknown.terminal_id, "");
     }
 
     #[test]
@@ -3708,34 +4004,252 @@ mod tests {
 
     #[test]
     #[serial]
-    fn test_normalize_terminal_mode_for_launch_resolves_socket_for_auto_detected_kitty() {
+    fn auto_detected_kitty_without_remote_control_opens_a_window() {
         let _env = EnvVarGuard::remove(TERMINAL_CONTEXT_VARS);
         let _detect = EnvVarGuard::remove(DETECT_ONLY_VARS);
+        let _path = EnvVarGuard::unset("PATH");
+        let empty_path = tempfile::tempdir().unwrap();
         unsafe {
-            std::env::set_var("KITTY_WINDOW_ID", "window-1");
-            std::env::set_var("KITTY_LISTEN_ON", "unix:/tmp/kitty-test");
+            std::env::set_var("KITTY_WINDOW_ID", "1");
+            std::env::set_var("PATH", empty_path.path());
+        }
+        // No kitten, so no kitty can answer. (macOS may still find kitty.app,
+        // where the result depends on the host; only check the no-kitty case.)
+        if find_kitten_binary().is_some() {
+            return;
         }
 
-        let (mode, socket) = normalize_terminal_mode_for_launch("default".to_string(), true, false);
+        let (mode, kitty) = normalize_terminal_mode_for_launch("default".to_string(), true, false);
+        assert_eq!(mode, "kitty-window");
+        assert!(kitty.is_none());
 
-        assert_eq!(mode, "kitty-split");
-        assert_eq!(socket, "unix:/tmp/kitty-test");
+        let (mode, auto) = resolve_terminal_mode_for_tips(None, "default", false, false);
+        assert_eq!(mode, "kitty-window");
+        assert!(auto);
+    }
+
+    fn remote(socket: &str, window_id: Option<&str>) -> Option<KittyRemote> {
+        Some(KittyRemote {
+            socket: socket.to_string(),
+            window_id: window_id.map(str::to_string),
+        })
     }
 
     #[test]
     #[serial]
-    fn test_resolve_terminal_mode_for_tips_uses_normalized_auto_detected_mode() {
+    fn test_run_here_records_only_the_detected_terminal() {
         let _env = EnvVarGuard::remove(TERMINAL_CONTEXT_VARS);
         let _detect = EnvVarGuard::remove(DETECT_ONLY_VARS);
+
+        // Undetected terminal: the configured preset was never used.
+        let (mode, _) = normalize_terminal_mode_for_launch("kitty".to_string(), false, true);
+        assert_eq!(mode, "default");
+
         unsafe {
-            std::env::set_var("KITTY_WINDOW_ID", "window-1");
-            std::env::set_var("KITTY_LISTEN_ON", "unix:/tmp/kitty-test");
+            std::env::set_var("TMUX_PANE", "%3");
+        }
+        let (mode, _) = normalize_terminal_mode_for_launch("kitty".to_string(), false, true);
+        assert_eq!(mode, "tmux-split");
+    }
+
+    #[test]
+    fn kitty_remote_uses_a_live_listen_on_with_its_window() {
+        let found = resolve_kitty_remote(
+            Some("7"),
+            Some("unix:/tmp/kitty-100"),
+            Some("100"),
+            || panic!("no search needed"),
+            |s| s == "unix:/tmp/kitty-100",
+        );
+        assert_eq!(found, remote("unix:/tmp/kitty-100", Some("7")));
+    }
+
+    #[test]
+    fn kitty_remote_searches_past_a_stale_listen_on() {
+        let found = resolve_kitty_remote(
+            None,
+            Some("unix:/tmp/kitty-99999"),
+            None,
+            || vec!["unix:/tmp/kitty-200".to_string()],
+            |s| s == "unix:/tmp/kitty-200",
+        );
+        assert_eq!(found, remote("unix:/tmp/kitty-200", None));
+    }
+
+    #[test]
+    fn kitty_remote_keeps_the_window_only_for_the_same_kitty() {
+        let candidates = || {
+            vec![
+                "unix:/tmp/hcom-kitty-abc".to_string(),
+                "unix:/tmp/kitty-100".to_string(),
+            ]
+        };
+        // KITTY_PID names this kitty's socket: the window ID applies to it.
+        let found = resolve_kitty_remote(Some("1"), None, Some("100"), candidates, |_| true);
+        assert_eq!(found, remote("unix:/tmp/kitty-100", Some("1")));
+
+        // This kitty has no socket. Another kitty's window 1 is unrelated.
+        let found = resolve_kitty_remote(Some("1"), None, Some("100"), candidates, |s| {
+            s == "unix:/tmp/hcom-kitty-abc"
+        });
+        assert_eq!(found, remote("unix:/tmp/hcom-kitty-abc", None));
+    }
+
+    #[test]
+    fn kitty_remote_skips_fd_addresses_and_dead_sockets() {
+        let found = resolve_kitty_remote(
+            Some("1"),
+            Some("fd:3"),
+            Some("100"),
+            || vec!["unix:/tmp/kitty-100".to_string()],
+            |_| false,
+        );
+        assert_eq!(found, None);
+    }
+
+    #[test]
+    fn kitty_has_focus_reads_os_window_focus() {
+        let focused = br#"[{"id":1,"is_focused":false},{"id":2,"is_focused":true}]"#;
+        let background = br#"[{"id":1,"is_focused":false}]"#;
+        assert_eq!(kitty_has_focus(focused), Some(true));
+        assert_eq!(kitty_has_focus(background), Some(false));
+        assert_eq!(kitty_has_focus(b"invalid json"), None);
+    }
+
+    #[test]
+    fn hcom_kitty_sockets_are_told_apart() {
+        assert!(is_hcom_kitty_socket("unix:/tmp/hcom-kitty-d697"));
+        assert!(!is_hcom_kitty_socket("unix:/tmp/kitty-53760"));
+        assert!(!is_hcom_kitty_socket("unix:/tmp/hcom-kitty-dir/kitty-1"));
+    }
+
+    #[test]
+    fn kitty_socket_pid_reads_the_appended_pid() {
+        assert_eq!(kitty_socket_pid("unix:/tmp/kitty-53760"), Some("53760"));
+        assert_eq!(kitty_socket_pid("unix:@mykitty-12"), Some("12"));
+        assert_eq!(kitty_socket_pid("unix:/tmp/kitty"), None);
+        assert_eq!(kitty_socket_pid("unix:/tmp/kitty-"), None);
+    }
+
+    #[test]
+    #[serial]
+    fn test_auto_detected_ghostty_keeps_default_without_usable_launcher() {
+        let _env = EnvVarGuard::remove(TERMINAL_CONTEXT_VARS);
+        let _detect = EnvVarGuard::remove(DETECT_ONLY_VARS);
+        let (_dir, hcom_dir, _project_dir, _guard) =
+            crate::hooks::test_helpers::isolated_test_env();
+        std::fs::write(
+            hcom_dir.join("config.toml"),
+            "[terminal.presets.ghostty]\nbinary = '/nonexistent/ghostty'\n",
+        )
+        .unwrap();
+        unsafe {
+            std::env::set_var("GHOSTTY_RESOURCES_DIR", "/usr/share/ghostty");
         }
 
-        let (mode, auto) = resolve_terminal_mode_for_tips(None, "default", false, false);
+        let (mode, _) = normalize_terminal_mode_for_launch("default".to_string(), true, false);
 
-        assert_eq!(mode, "kitty-split");
-        assert!(auto);
+        assert_eq!(mode, "default");
+    }
+
+    #[test]
+    #[serial]
+    fn test_preset_availability_honors_binary_override() {
+        let (_dir, hcom_dir, _project_dir, _guard) =
+            crate::hooks::test_helpers::isolated_test_env();
+        std::fs::write(
+            hcom_dir.join("config.toml"),
+            "[terminal.presets.kitty-tab]\nbinary = '/nonexistent/kitten'\n\
+             [terminal.presets.xterm]\nbinary = 'sh'\n",
+        )
+        .unwrap();
+
+        assert!(!is_preset_available("kitty-tab"));
+        assert!(is_preset_available("xterm"));
+        assert!(!is_preset_available("no-such-preset"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    #[serial]
+    fn test_launcher_warning_marks_launch_unmanaged_once() {
+        take_opened_unmanaged();
+        let quiet = ["sh", "-c", "echo noise >&2"].map(String::from);
+        spawn_terminal_process(&quiet, false).unwrap();
+        assert!(!take_opened_unmanaged());
+
+        let warned = ["sh", "-c", "echo 'hcom: fell back' >&2"].map(String::from);
+        spawn_terminal_process(&warned, false).unwrap();
+        assert!(take_opened_unmanaged());
+        assert!(!take_opened_unmanaged());
+    }
+
+    #[test]
+    fn test_launcher_warnings_keep_only_prefixed_lines() {
+        let stderr = "noise\nhcom: first\n  hcom: indented\nhcom: second\n";
+        assert_eq!(
+            launcher_warnings(stderr).collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn ghostty_script_argv(preset: &str) -> (Vec<&'static str>, Vec<&'static str>) {
+        let preset = crate::shared::terminal_presets::get_terminal_preset(preset).unwrap();
+        (
+            preset.open.select(false).unwrap().to_vec(),
+            preset.close.select(false).unwrap().to_vec(),
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_ghostty_presets_pick_their_mode_and_close_by_pane_id() {
+        for (preset, mode) in [
+            ("ghostty", "auto"),
+            ("ghostty-split", "split"),
+            ("ghostty-tab", "tab"),
+            ("ghostty-window", "window"),
+        ] {
+            let (open, close) = ghostty_script_argv(preset);
+            assert_eq!(open[5..], ["open", mode, "{script}", "{cwd}"], "{preset}");
+            assert_eq!(close[5..], ["close", "{pane_id}"], "{preset}");
+        }
+    }
+
+    /// Every argv element goes through placeholder substitution, including the
+    /// inline script, so a literal placeholder there would corrupt the code.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_ghostty_script_contains_no_placeholders() {
+        let (open, _) = ghostty_script_argv("ghostty");
+        for placeholder in [
+            "{script}",
+            "{cwd}",
+            "{id}",
+            "{pane_id}",
+            "{process_id}",
+            "{instance_name}",
+            "{tool}",
+            "{pane_title}",
+        ] {
+            assert!(!open[4].contains(placeholder), "{placeholder}");
+        }
+    }
+
+    /// Reaches the usage error without contacting Ghostty, so this also proves
+    /// the embedded script parses.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_ghostty_script_rejects_unknown_command() {
+        let (open, _) = ghostty_script_argv("ghostty");
+        let output = Command::new("osascript")
+            .args(&open[1..5])
+            .arg("bogus")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Usage: open"));
     }
 
     #[test]
@@ -3752,6 +4266,71 @@ mod tests {
 
     #[test]
     #[serial]
+    fn test_detect_terminal_from_rex_block() {
+        let _env = EnvVarGuard::remove(TERMINAL_CONTEXT_VARS);
+        let _detect = EnvVarGuard::remove(DETECT_ONLY_VARS);
+        unsafe {
+            std::env::set_var("REX_BLOCK", "block:01a223f5-95fb-7989-b3b6-12823f237ac8");
+        }
+
+        assert_eq!(detect_terminal_from_env().as_deref(), Some("rex"));
+    }
+
+    #[test]
+    fn test_launcher_env_strips_rex_pane_and_resume_token() {
+        let env = get_launcher_env_from(vec![
+            ("REX_BLOCK".into(), "block:abc".into()),
+            ("OSC7577_TOKEN".into(), "secret".into()),
+            ("REX_SERVER".into(), "unix:///tmp/rex.sock".into()),
+        ]);
+        assert!(!env.contains_key("REX_BLOCK"));
+        assert!(!env.contains_key("OSC7577_TOKEN"));
+        assert_eq!(
+            env.get("REX_SERVER").map(String::as_str),
+            Some("unix:///tmp/rex.sock")
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn test_rex_cli_path_prefers_rex_bin_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let rex = dir.path().join("rex");
+        fs::write(&rex, "").unwrap();
+        let _env = EnvVarGuard::set("REX_BIN_DIR", dir.path().to_str().unwrap());
+
+        assert_eq!(rex_cli_path(), Some(rex.to_string_lossy().into_owned()));
+    }
+
+    #[test]
+    fn test_parse_rex_config_reads_rules_and_diagnostics() {
+        let json = br#"{"path":"/home/u/.config/rex/init.lua","resume_rules":[{"name":"claude"},{"name":"hcom"}],"diagnostics":[{"severity":"error","source":"init.lua:3","message":"syntax error near 'rex'"}]}"#;
+        let config = parse_rex_config(json).unwrap();
+        assert_eq!(config.path, PathBuf::from("/home/u/.config/rex/init.lua"));
+        assert!(config.trusts_hcom);
+        assert_eq!(config.diagnostics, ["init.lua:3: syntax error near 'rex'"]);
+
+        let json = br#"{"path":"/x/init.lua","resume_rules":[{"name":"claude"}],"diagnostics":[]}"#;
+        assert!(!parse_rex_config(json).unwrap().trusts_hcom);
+    }
+
+    #[test]
+    fn test_rex_presets_open_with_rex_cli_and_close_by_block() {
+        for (name, verb) in [("rex", "run"), ("rex-split", "split")] {
+            let preset = crate::shared::terminal_presets::get_terminal_preset(name).unwrap();
+            let open = preset.open.select(false).unwrap();
+            assert_eq!(&open[..2], &["rex", verb]);
+            assert_eq!(&open[open.len() - 3..], &["--", "bash", "{script}"]);
+            assert_eq!(preset.pane_id_env, Some("REX_BLOCK"));
+            assert_eq!(
+                preset.close.select(false),
+                Some(&["rex", "block", "close", "--autostart=false", "{pane_id}"] as ArgvTemplate)
+            );
+        }
+    }
+
+    #[test]
+    #[serial]
     fn test_auto_detected_ptyxis_requires_host_launcher_for_new_window() {
         let _env = EnvVarGuard::remove(TERMINAL_CONTEXT_VARS);
         let _detect = EnvVarGuard::remove(DETECT_ONLY_VARS);
@@ -3762,10 +4341,10 @@ mod tests {
             std::env::set_var("PATH", empty_path.path());
         }
 
-        let (mode, socket) = normalize_terminal_mode_for_launch("default".to_string(), true, false);
+        let (mode, kitty) = normalize_terminal_mode_for_launch("default".to_string(), true, false);
 
         assert_eq!(mode, "default");
-        assert!(socket.is_empty());
+        assert!(kitty.is_none());
     }
 
     #[test]
@@ -4093,14 +4672,19 @@ mod tests {
     }
 
     #[test]
-    fn test_maybe_append_ai_tool_launch_hint_for_wsh() {
-        let message = maybe_append_ai_tool_launch_hint(
-            "Failed to spawn terminal process: operation not permitted".to_string(),
-            &["wsh".to_string(), "launch".to_string()],
-            true,
-        );
-        assert!(message.contains("managed AI tool session"));
-        assert!(message.contains("Rerun it with approval/escalation."));
+    fn test_maybe_append_ai_tool_launch_hint_for_pane_launchers() {
+        for launcher in ["wsh", "osascript", "/usr/bin/osascript"] {
+            let message = maybe_append_ai_tool_launch_hint(
+                "Failed to spawn terminal process: operation not permitted".to_string(),
+                &[launcher.to_string(), "launch".to_string()],
+                true,
+            );
+            assert!(message.contains("managed AI tool session"), "{launcher}");
+            assert!(
+                message.contains("Rerun it with approval/escalation."),
+                "{launcher}"
+            );
+        }
     }
 
     #[cfg(not(windows))]
@@ -4128,6 +4712,8 @@ mod tests {
             &["wezterm", "cli", "spawn", "--", "bash"],
             &["tmux", "split-window"],
             &["open", "-a", "Terminal"],
+            &["osascript", "-l", "JavaScript", "ghostty-terminal.js"],
+            &["/usr/bin/osascript", "ghostty.applescript"],
         ] {
             assert!(!opens_own_window(&argv(cmd)), "{cmd:?}");
         }
@@ -4541,6 +5127,15 @@ mod tests {
         assert!(!is("zellij"));
         assert!(!is("herdr-wrapper"));
         assert!(!is_herdr_argv(&[]));
+    }
+
+    #[test]
+    fn test_close_retry_command_skips_inline_scripts() {
+        let inline = ["osascript", "-e", "first\nsecond", "close", "id"].map(String::from);
+        assert_eq!(close_retry_command(&[], &inline), None);
+
+        let plain = ["kitten", "@", "close-window"].map(String::from);
+        assert!(close_retry_command(&[], &plain).is_some());
     }
 
     #[test]

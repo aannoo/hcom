@@ -206,6 +206,8 @@ fn capture_context() -> serde_json::Map<String, serde_json::Value> {
         "ZELLIJ_SESSION_NAME",
         "ZELLIJ_PANE_ID",
         "HERDR_SOCKET_PATH",
+        "REX_BLOCK",
+        "REX_SERVER",
         "SSH_TTY",
         "SSH_CONNECTION",
         "WSL_DISTRO_NAME",

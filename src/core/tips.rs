@@ -105,26 +105,11 @@ pub fn print_launch_tips(db: &HcomDb, ctx: LaunchTipsContext<'_>) {
         tips.push(text.to_string());
     }
 
-    // Terminal-mode awareness — built-in presets with close support
-    let has_close = ctx.terminal_mode == "kitty"
-        || ctx.terminal_mode.starts_with("kitty-")
-        || ctx.terminal_mode == "wezterm"
-        || ctx.terminal_mode.starts_with("wezterm-")
-        || ctx.terminal_mode.starts_with("tmux")
-        || ctx.terminal_mode.starts_with("zellij")
-        || ctx.terminal_mode == "waveterm"
-        || {
-            // Check user-defined presets in config.toml for close command
-            let config_path = crate::paths::config_toml_path();
-            crate::config::load_toml_presets(&config_path)
-                .and_then(|presets| {
-                    presets
-                        .get(ctx.terminal_mode)
-                        .and_then(|p| p.get("close"))
-                        .map(|_| true)
-                })
-                .unwrap_or(false)
-        };
+    // Terminal-mode awareness: built-in or user preset with close support,
+    // unless this launch fell back to a window hcom can't track
+    let has_close = !crate::terminal::take_opened_unmanaged()
+        && crate::config::get_merged_preset(ctx.terminal_mode)
+            .is_some_and(|preset| preset.has_close(cfg!(windows)));
     let is_tmux = ctx.terminal_mode.starts_with("tmux");
 
     let managed = if has_close { "managed" } else { "unmanaged" };
@@ -137,6 +122,24 @@ pub fn print_launch_tips(db: &HcomDb, ctx: LaunchTipsContext<'_>) {
         "[info] Terminal: {} ({managed}{auto})",
         ctx.terminal_mode
     ));
+
+    // Only for a configured Rex terminal: --setup also sets the terminal, and
+    // following the tip shouldn't turn auto-detection off.
+    let configured = crate::config::load_config_snapshot().core.terminal;
+    if ctx.terminal_mode.starts_with("rex")
+        && configured.starts_with("rex")
+        && !crate::terminal::rex_trusts_hcom()
+    {
+        once(
+            db,
+            &mut tips,
+            ctx.launcher_name,
+            "terminal:rex_resume",
+            &format!(
+                "[tip] Let Rex resume agents after it restarts: hcom config terminal {configured} --setup"
+            ),
+        );
+    }
 
     // --- Always-shown (batch-specific) ---
 

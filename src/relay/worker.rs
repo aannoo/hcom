@@ -152,6 +152,7 @@ fn inherited_identity_vars() -> impl Iterator<Item = String> {
                 "HERDR_PANE_ID",
                 "HERDR_SOCKET_PATH",
                 "HERDR_ENV",
+                "REX_SERVER",
             ]
             .map(String::from),
         )

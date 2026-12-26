@@ -14,8 +14,8 @@ use crate::shared::time::now_epoch_f64;
 const WAIT: Duration = Duration::from_secs(10);
 // Allow the bounded wait, SQLite contention, and process startup to complete.
 const HEALTH_TIMEOUT: f64 = 40.0;
-/// Time for Claude to start and load the mod before health is reported.
-pub const CONNECT_GRACE: Duration = Duration::from_secs(15);
+/// Time after SessionStart binds the session for the mod to load and first poll.
+const CONNECT_GRACE: Duration = Duration::from_secs(15);
 /// Launch env and `claude_delivery` config values; the launch freezes one.
 pub const DELIVERY_ENV: &str = "HCOM_CLAUDE_DELIVERY";
 const INJECT_HINT: &str = "hcom config claude_delivery inject";
@@ -108,7 +108,17 @@ pub fn report_health(db: &HcomDb, process: &str, name: &str) -> Result<()> {
     if !db.is_idle(name) {
         return Ok(());
     }
-    let session = row.session_id.as_deref().unwrap_or("");
+    // The mod can only connect once SessionStart binds this process's session,
+    // and a slow Claude boot can take longer than any fixed grace. Writing a
+    // gate status before then also replaces the launch status SessionStart
+    // needs to recognise the fresh launch.
+    let Some((session, bound_at)) = db.get_process_session_since(process)? else {
+        return Ok(());
+    };
+    if row.session_id.as_deref() != Some(session.as_str()) {
+        return Ok(());
+    }
+    let session = session.as_str();
     let current = state(db, session, process)?;
     let (context, detail) = match current.as_ref() {
         // Error first: a mod that fails every cycle never refreshes checked_at.
@@ -136,6 +146,7 @@ pub fn report_health(db: &HcomDb, process: &str, name: &str) -> Result<()> {
                 opt_out(name)
             ),
         ),
+        None if bound_at + CONNECT_GRACE.as_secs_f64() >= now_epoch_f64() => ("", String::new()),
         None => (
             "tui:mod-unavailable",
             format!(
@@ -699,9 +710,57 @@ mod tests {
         );
     }
 
+    fn age_process_binding(db: &HcomDb) {
+        db.conn()
+            .execute(
+                "UPDATE process_bindings SET updated_at = updated_at - ? WHERE process_id = 'process-1'",
+                [CONNECT_GRACE.as_secs_f64() + 1.0],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn health_waits_for_sessionstart_without_touching_launch_status() {
+        let (_dir, db) = database();
+        db.conn()
+            .execute_batch(
+                "UPDATE instances SET session_id = NULL, status_context = 'start' WHERE name = 'nova';
+                 UPDATE process_bindings SET session_id = NULL, updated_at = 0;",
+            )
+            .unwrap();
+        // A slow Claude boot: no session yet, long after the launch started.
+        report_health(&db, "process-1", "nova").unwrap();
+        let row = db.get_instance_full("nova").unwrap().unwrap();
+        assert_eq!(row.status_context, "start");
+        assert_eq!(row.status_detail, "");
+    }
+
+    #[test]
+    fn a_newly_bound_session_gets_the_connect_grace() {
+        let (_dir, db) = database();
+        report_health(&db, "process-1", "nova").unwrap();
+        assert_eq!(
+            db.get_instance_full("nova")
+                .unwrap()
+                .unwrap()
+                .status_context,
+            ""
+        );
+        age_process_binding(&db);
+        report_health(&db, "process-1", "nova").unwrap();
+        assert_eq!(
+            db.get_instance_full("nova")
+                .unwrap()
+                .unwrap()
+                .status_context,
+            "tui:mod-unavailable"
+        );
+    }
+
     #[test]
     fn unavailable_mod_is_visible_without_changing_status_or_cursor() {
         let (_dir, db) = database();
+        age_process_binding(&db);
         report_health(&db, "process-1", "nova").unwrap();
         let row = db.get_instance_full("nova").unwrap().unwrap();
         assert_eq!(row.status_context, "tui:mod-unavailable");

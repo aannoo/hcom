@@ -57,6 +57,15 @@ fn update_heartbeat(db: &HcomDb, instance_name: &str) {
     instances::update_instance_position(db, instance_name, &updates);
 }
 
+/// A discarded message stays unread, so the next `listen >/dev/null` finds it
+/// again. Without a pause, a script that polls with it would spin.
+fn pace_discarded_output(start_time: std::time::Instant, timeout: f64) {
+    if crate::cli_context::stdout_is_discarded() {
+        let pause = timeout.min(1.0) - start_time.elapsed().as_secs_f64();
+        std::thread::sleep(Duration::from_secs_f64(pause.max(0.0)));
+    }
+}
+
 /// Format messages as text for model consumption.
 fn format_messages_text(
     db: &HcomDb,
@@ -100,6 +109,9 @@ fn message_json(msg: &crate::db::Message) -> String {
     })
     .to_string()
 }
+
+/// The `--json` line for a listen that timed out, as in `hcom events --wait`.
+const TIMEOUT_JSON: &str = r#"{"timed_out":true}"#;
 
 /// Listen writes status only for adhoc rows: with no hooks, `hcom listen` is
 /// their idle state. Every other row runs listen as a tool call mid-turn and
@@ -150,7 +162,9 @@ fn expand_sql_preset(sql: &str) -> Result<String, &'static str> {
 
 /// Main entry point for `hcom listen` command.
 ///
-/// Returns exit code (0 = success, 1 = error, 130 = interrupted).
+/// Returns exit code (0 = message, match or timeout, 1 = error, 130 = interrupted).
+/// A timeout is not a failure: agents run listen in place of `sleep`, and a
+/// failed tool call also skips Claude's PostToolUse message delivery.
 pub fn cmd_listen(db: &HcomDb, args: &ListenArgs, ctx: Option<&CommandContext>) -> i32 {
     let explicit_name = ctx.and_then(|c| c.explicit_name.as_deref());
 
@@ -381,6 +395,7 @@ fn listen_loop(
                 print!("{late}");
             }
 
+            pace_discarded_output(start_time, timeout);
             set_listen_done_status(db, instance_name, instance_data, "message received");
             return 0;
         }
@@ -391,7 +406,9 @@ fn listen_loop(
         let elapsed = start_time.elapsed().as_secs_f64();
         if elapsed >= timeout {
             set_listen_done_status(db, instance_name, instance_data, "listen timeout");
-            if !json_output {
+            if json_output {
+                println!("{TIMEOUT_JSON}");
+            } else {
                 eprintln!("\n[Timeout: no messages after {timeout}s]");
             }
             return 0;
@@ -560,7 +577,9 @@ fn filter_listen_loop(
 
         let elapsed = start_time.elapsed().as_secs_f64();
         if elapsed >= timeout {
-            if !json_output {
+            if json_output {
+                println!("{TIMEOUT_JSON}");
+            } else {
                 eprintln!("\n[Timeout: no match after {timeout}s]");
             }
             set_listen_done_status(db, instance_name, instance_data, "listen timeout");
@@ -639,6 +658,7 @@ fn filter_listen_loop(
                 } else {
                     print!("{note}");
                 }
+                pace_discarded_output(start_time, timeout);
                 set_listen_done_status(db, instance_name, instance_data, "filter matched");
                 return 0;
             }
@@ -647,7 +667,9 @@ fn filter_listen_loop(
             // sustained traffic can't keep the listen draining.
             let end = *backlog_end.get_or_insert(batch.backlog_end);
             let batch_end = batch.messages.last().and_then(|m| m.event_id);
-            if batch.remaining > 0 && batch_end < end {
+            // A discarded batch stays unread, so rereading it would spin.
+            if batch.remaining > 0 && batch_end < end && !crate::cli_context::stdout_is_discarded()
+            {
                 continue;
             }
             if others.iter().any(|m| !m.from.starts_with('[')) {
@@ -658,6 +680,7 @@ fn filter_listen_loop(
                 } else {
                     print!("{late}");
                 }
+                pace_discarded_output(start_time, timeout);
                 set_listen_done_status(db, instance_name, instance_data, "message received");
                 return 0;
             }

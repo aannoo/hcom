@@ -761,11 +761,14 @@ fn is_fresh_claude_process_placeholder(
                             || instances::is_launching_placeholder(&instance)
                             || (instance.status == ST_BLOCKED
                                 && instance.status_context == "launch_blocked")
+                            // Delivery gates (`tui:*`) annotate a listening row
+                            // in place, so they can replace the launch context
+                            // while Claude is still booting.
                             || (instance.status == ST_LISTENING
-                                && matches!(
+                                && (matches!(
                                     instance.status_context.as_str(),
                                     "start" | "ready_observed" | "launch_blocked_cleared"
-                                )))
+                                ) || instance.status_context.starts_with("tui:"))))
                 })
         })
 }
@@ -3815,6 +3818,56 @@ mod tests {
         );
         assert_eq!(
             db.get_validated_claude_session_owner("sess-blocked")
+                .unwrap()
+                .as_deref(),
+            Some("nova")
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn delivery_gate_on_booting_launch_still_binds_on_sessionstart() {
+        crate::config::Config::init();
+        let (_dir, hcom_dir, _test_home, _guard) = isolated_test_env();
+        let db = HcomDb::open_raw(&hcom_dir.join("test.db")).unwrap();
+        db.init_db().unwrap();
+        // A gate status written while Claude was still booting replaced "start".
+        db.conn()
+            .execute(
+                "INSERT INTO instances
+                 (name, tool, status, status_context, status_time, created_at, last_event_id)
+                 VALUES ('nova', 'claude', 'listening', 'tui:mod-unavailable', 0, 0, 0)",
+                [],
+            )
+            .unwrap();
+        db.set_process_binding("process-gated", "", "nova").unwrap();
+
+        let transcript = hcom_dir.join("gated-start.jsonl");
+        std::fs::write(&transcript, "").unwrap();
+        let mut env = std::collections::HashMap::new();
+        env.insert("HCOM_PROCESS_ID".to_string(), "process-gated".to_string());
+        env.insert("HCOM_LAUNCHED".to_string(), "1".to_string());
+        env.insert(
+            "HCOM_DIR".to_string(),
+            hcom_dir.to_string_lossy().to_string(),
+        );
+        let ctx = HcomContext::from_env(&env, PathBuf::from("/tmp"));
+        let raw = serde_json::json!({
+            "source": "startup",
+            "session_id": "sess-gated",
+            "transcript_path": transcript.to_string_lossy(),
+        });
+
+        let _ = handle_sessionstart(
+            &db,
+            &ctx,
+            "sess-gated",
+            raw["transcript_path"].as_str(),
+            &raw,
+        );
+
+        assert_eq!(
+            db.get_validated_claude_session_owner("sess-gated")
                 .unwrap()
                 .as_deref(),
             Some("nova")
