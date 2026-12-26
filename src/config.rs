@@ -1367,10 +1367,10 @@ pub fn load_config_snapshot() -> ConfigSnapshot {
 /// ignored (unknown keys are) and an `inject` set from now on sticks.
 const UNPINNED_FIELDS: &[&str] = &["claude_delivery", "copilot_delivery"];
 
-/// Write default config.toml + env file.
+/// Initialize config.toml without replacing a separately managed env file.
 pub fn write_default_config() -> std::io::Result<()> {
     save_toml_fields(&HcomConfig::default(), UNPINNED_FIELDS)?;
-    save_env_file(&HashMap::new())
+    create_env_file(&HashMap::new())
 }
 
 const ENV_HEADER: &str = "# Env vars passed through to agents (e.g. ANTHROPIC_MODEL=...)\n";
@@ -1403,13 +1403,9 @@ pub fn load_env_extras(path: &std::path::Path) -> HashMap<String, String> {
     result
 }
 
-/// Write env passthrough file (non-HCOM vars only).
-pub fn save_env_file(extras: &HashMap<String, String>) -> std::io::Result<()> {
-    let env_path = Config::get().hcom_dir.join("env");
-
-    if let Some(parent) = env_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+/// Publish the template only if no env file (or symlink) already exists.
+fn create_env_file(extras: &HashMap<String, String>) -> std::io::Result<()> {
+    use std::io::Write;
 
     let mut lines = vec![ENV_HEADER.to_string()];
 
@@ -1435,7 +1431,15 @@ pub fn save_env_file(extras: &HashMap<String, String>) -> std::io::Result<()> {
     }
 
     let content = lines.join("\n") + "\n";
-    atomic_write(&env_path, &content)
+    let dir = paths::hcom_dir();
+    let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+    tmp.write_all(content.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    match tmp.persist_noclobber(dir.join("env")) {
+        Ok(_) => Ok(()),
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e.error),
+    }
 }
 
 /// Parse ENV file value with proper quote and escape handling.
@@ -2732,9 +2736,39 @@ active = "default"
 
     #[test]
     #[serial]
+    fn first_config_load_preserves_existing_agent_env() {
+        let (_dir, hcom_dir, _home, _guard) = isolated_test_env();
+        let env = hcom_dir.join("env");
+        let original = b"# Keep comments and formatting\r\nANTHROPIC_MODEL='my model'\r\n";
+        std::fs::write(&env, original).unwrap();
+
+        HcomConfig::load(None);
+        assert!(hcom_dir.join("config.toml").is_file());
+        assert_eq!(std::fs::read(&env).unwrap(), original);
+        assert_eq!(load_env_extras(&env)["ANTHROPIC_MODEL"], "my model");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn first_config_load_leaves_dangling_env_link_alone() {
+        let (_dir, hcom_dir, _home, _guard) = isolated_test_env();
+        let env = hcom_dir.join("env");
+        let target = hcom_dir.join("managed-env");
+        std::os::unix::fs::symlink(&target, &env).unwrap();
+
+        HcomConfig::load(None);
+        assert_eq!(std::fs::read_link(env).unwrap(), target);
+        assert!(!target.exists());
+    }
+
+    #[test]
+    #[serial]
     fn default_config_file_does_not_pin_delivery() {
-        let (_dir, _hcom_dir, _home, _guard) = isolated_test_env();
+        let (_dir, hcom_dir, _home, _guard) = isolated_test_env();
         write_default_config().unwrap();
+        let env = std::fs::read_to_string(hcom_dir.join("env")).unwrap();
+        assert!(env.lines().any(|line| line == "ANTHROPIC_MODEL="));
         let content = std::fs::read_to_string(paths::config_toml_path()).unwrap();
         assert!(!content.contains("delivery"), "{content}");
         assert!(content.contains("[launch.claude]"), "{content}");

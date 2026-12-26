@@ -1436,7 +1436,7 @@ fn command_help_raw(name: &str) -> String {
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|_| dirs::home_dir().unwrap_or_default().join(".hcom"));
         let config_toml = hcom_dir.join("config.toml");
-        let env_file = hcom_dir.join("config.env");
+        let env_file = hcom_dir.join("env");
         lines.push(format!(
             "  Files: {}, {}",
             config_toml.display(),

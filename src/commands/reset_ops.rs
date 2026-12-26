@@ -143,47 +143,61 @@ pub(crate) fn clean_temp_files() {
 
 /// Archive and reset config files.
 pub(crate) fn reset_config() -> i32 {
-    let base = hcom_dir();
-    let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
-    let archive_config_dir = base.join(ARCHIVE_DIR).join("config");
-
-    let mut archived = false;
-
-    let toml_path = base.join("config.toml");
-    if toml_path.exists() {
-        let _ = fs::create_dir_all(&archive_config_dir);
-        if fs::copy(
-            &toml_path,
-            archive_config_dir.join(format!("config.toml.{timestamp}")),
-        )
-        .is_ok()
-        {
-            let _ = fs::remove_file(&toml_path);
-            println!("Config archived to archive/config/config.toml.{timestamp}");
-            archived = true;
+    match archive_config_files(&hcom_dir()) {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("Error: Failed to archive config: {err}");
+            1
         }
     }
+}
 
-    let env_path = base.join("config.env");
-    if env_path.exists() {
-        let _ = fs::create_dir_all(&archive_config_dir);
-        if fs::copy(
-            &env_path,
-            archive_config_dir.join(format!("env.{timestamp}")),
-        )
-        .is_ok()
-        {
-            let _ = fs::remove_file(&env_path);
-            if !archived {
-                println!("Env archived to archive/config/env.{timestamp}");
+fn archive_config_files(base: &std::path::Path) -> std::io::Result<()> {
+    // Validate the whole set before moving anything. Never follow managed
+    // symlinks into files outside the configuration directory.
+    let mut files = Vec::new();
+    for name in ["env", "config.env", "config.toml"] {
+        match fs::symlink_metadata(base.join(name)) {
+            Ok(meta) if meta.is_file() => files.push(name),
+            Ok(_) => {
+                return Err(std::io::Error::other(format!(
+                    "{name} is not a regular file"
+                )));
             }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
     }
-
-    if !archived {
+    if files.is_empty() {
         println!("No config file to reset");
+        return Ok(());
     }
-    0
+
+    let archive = base.join(ARCHIVE_DIR);
+    let dir = archive.join("config");
+    if archive.is_symlink() || dir.is_symlink() {
+        return Err(std::io::Error::other("config archive is a symlink"));
+    }
+    crate::paths::ensure_private_directory(&dir)?;
+    let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
+    for name in files {
+        // Reserve a distinct backup even for two resets in the same second.
+        // Rename the file itself so a concurrent edit cannot be deleted after a copy.
+        let backup = tempfile::Builder::new()
+            .prefix(&format!("{name}.{timestamp}."))
+            .tempfile_in(&dir)?
+            .into_temp_path()
+            .keep()?;
+        if let Err(err) = fs::rename(base.join(name), &backup) {
+            let _ = fs::remove_file(&backup);
+            return Err(std::io::Error::new(err.kind(), format!("{name}: {err}")));
+        }
+        println!(
+            "Archived {name} to {}",
+            shorten_path(&backup.to_string_lossy())
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn clear_full_reset_artifacts() {
@@ -235,6 +249,71 @@ mod tests {
         assert!(ts.len() >= 15);
         assert!(ts.contains('-'));
         assert!(ts.contains('_'));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn config_reset_archives_current_and_legacy_env_before_reinitializing() {
+        let (_tmp, base, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
+        let files = [
+            ("config.toml", "[tui]\ntheme = 'light'\n"),
+            ("env", "ANTHROPIC_MODEL=old\n"),
+            ("config.env", "HCOM_TAG=legacy\n"),
+        ];
+        for (name, contents) in files {
+            fs::write(base.join(name), contents).unwrap();
+        }
+        assert_eq!(reset_config(), 0);
+        let archive = base.join(ARCHIVE_DIR).join("config");
+        for (name, contents) in files {
+            assert!(!base.join(name).exists());
+            assert!(fs::read_dir(&archive).unwrap().any(|entry| {
+                let entry = entry.unwrap();
+                let filename = entry.file_name();
+                filename.to_string_lossy().starts_with(&format!("{name}."))
+                    && fs::read_to_string(entry.path()).unwrap() == contents
+            }));
+        }
+        crate::config::HcomConfig::load(None);
+        let extras = crate::config::load_env_extras(&base.join("env"));
+        assert_eq!(extras["ANTHROPIC_MODEL"], "");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn config_reset_keeps_files_when_archiving_fails() {
+        let (_tmp, base, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
+        fs::create_dir_all(base.join(ARCHIVE_DIR)).unwrap();
+        fs::write(base.join(ARCHIVE_DIR).join("config"), "occupied").unwrap();
+        fs::write(base.join("config.toml"), "# config").unwrap();
+        fs::write(base.join("env"), "EXAMPLE=value").unwrap();
+
+        assert_ne!(reset_config(), 0);
+        let read = |name| fs::read_to_string(base.join(name)).unwrap();
+        assert_eq!(read("config.toml"), "# config");
+        assert_eq!(read("env"), "EXAMPLE=value");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_reset_does_not_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        let target = base.join("managed-env");
+        fs::write(&target, "EXAMPLE=value").unwrap();
+        symlink(&target, base.join("env")).unwrap();
+        assert!(archive_config_files(base).is_err());
+        assert!(base.join("env").is_symlink());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "EXAMPLE=value");
+
+        let other = tempfile::tempdir().unwrap();
+        fs::write(other.path().join("env"), "local").unwrap();
+        symlink(base, other.path().join(ARCHIVE_DIR)).unwrap();
+        assert!(archive_config_files(other.path()).is_err());
+        assert!(other.path().join("env").is_file());
+        assert!(!base.join("config").exists());
     }
 
     #[test]
