@@ -6,88 +6,84 @@ UTC release dates from [PyPI](https://pypi.org/project/hcom/#history).
 
 ### Added
 
-- Added `rex` and `rex-split` terminal presets for the Rex terminal. Agents open in a new tab of the launcher's Rex session or beside the launcher's pane without taking focus, the preset is auto-detected inside Rex, and `hcom kill` closes the pane. Rex resumes agents with `hcom r <name>` after a restart once it trusts hcom: run `hcom config terminal rex --setup`.
-- Added `ghostty-split`, `ghostty-tab` and `ghostty-window` presets on macOS, driven through Ghostty's scripting API, so `hcom kill` closes the pane. `ghostty` now splits the launcher's tab, or opens a tab from outside Ghostty, instead of starting a new Ghostty instance per agent. If macOS Automation access is refused, the launch falls back to the old behavior and says the window is unmanaged.
-- Added `close_on_exit = true` for terminal presets, so a new window closes when the tool exits instead of leaving a shell.
-- Added `hcom send --no-wake`. An idle agent isn't woken and reads the message on its next turn or tool call; `hcom list` shows it as held [#204](https://github.com/aannoo/hcom/issues/204).
-- Added `hcom config wake on|off|<intents>` to choose which messages wake idle agents, e.g. `hcom config wake request,ack`. The rest wait for the agent's next turn or tool call. A change applies to running agents and wakes those with messages it now allows.
-- Added `hcom send --file -` to read a message from stdin.
-- Added the model and context usage of Grok agents to `hcom list <name> --json`.
-- Added the size of Claude's context window, so `hcom list <name>` and the dashboard show how full it is.
+- Added Mistral Vibe: `hcom vibe` [#70](https://github.com/aannoo/hcom/issues/70), [#197](https://github.com/aannoo/hcom/pull/197) — @ConradinB.
+- Added `hcom send --no-wake`: an idle agent stays idle and reads the message on its next turn or tool call [#204](https://github.com/aannoo/hcom/issues/204).
+- Added `hcom config wake on|off|<intents>` to choose which messages wake idle agents, e.g. `hcom config wake request,ack` [#204](https://github.com/aannoo/hcom/issues/204).
+- Added `hcom send --file -` to read a message from stdin [#218](https://github.com/aannoo/hcom/issues/218), [#220](https://github.com/aannoo/hcom/pull/220) — @markov-root.
+- Added `theme` (`dark` or `light`), `tui_fg` and `tui_bg` settings for the dashboard's colors, e.g. `hcom config theme light` [#52](https://github.com/aannoo/hcom/issues/52), [#224](https://github.com/aannoo/hcom/pull/224) — @linyshdhhcb.
+- Added `rex` and `rex-split` terminal presets for the Rex terminal. Run `hcom config terminal rex --setup` to let Rex resume agents after a restart.
+- Added `ghostty-split`, `ghostty-tab` and `ghostty-window` presets on macOS, which `hcom kill` can close. `ghostty` now splits the current tab instead of starting a new Ghostty instance per agent.
+- Added `close_on_exit = true` for terminal presets, so a new window closes when the tool exits instead of leaving a shell [#216](https://github.com/aannoo/hcom/pull/216) — @debugloop.
+- Added context usage for Grok to `hcom list <name> --json`, and how full the context is for Claude to `hcom list <name>` and the dashboard.
 
 ### Changed
 
-- Made `hcom pty` lead the terminal's foreground process group, so terminals that name a pane after its foreground process show hcom's title instead of `bash`.
-- Made kitty tab and split launches keep focus only while kitty has it; with another app focused, `--keep-focus` raised kitty.
-- Showed the terminal a launch will actually use in the launch preview.
-- Gave each conversation its own hcom name in every tool: `/new`, `/clear` and forks start a new agent, and going back to a conversation brings its name back. In OpenCode and Kilo the name changes with your first prompt in the other session.
-- Made `hcom listen --json` print `{"timed_out": true}` on timeout, and corrected its exit code help.
-- Made `hcom r <name> --terminal <preset>` open a headless agent in that terminal.
-- Made `--terminal <preset>` open that terminal for a single launch too, instead of running in the current one.
-- Made `auto_trust_workspace` cover Grok.
+- Gave each conversation its own hcom name in every tool: `/new`, `/clear` and forks start a new agent, and going back to a conversation brings its name back [#85](https://github.com/aannoo/hcom/issues/85), [#210](https://github.com/aannoo/hcom/issues/210).
+- Reported Grok Build 2.0 launches as blocked, with how to go back to 1.x. They showed as listening, but no message could reach them.
+- Made `--terminal <preset>` always open that terminal, including for a single launch and for `hcom r` on a headless agent [#217](https://github.com/aannoo/hcom/pull/217) — @debugloop.
+- Made `hcom listen --json` print `{"timed_out": true}` on timeout [#200](https://github.com/aannoo/hcom/issues/200).
+- Made `auto_trust_workspace` cover Grok, Antigravity and Kimi.
+- Made `hcom hermes` open Hermes's TUI instead of the classic CLI, which doesn't show delivered messages.
 - Made Codex read unread messages along with a prompt you type, as Claude does.
-- Made `hcom hermes` open Hermes's TUI. The classic CLI (`--cli`) runs delivered messages without showing them.
-- Hid hcom's instructions from the Kimi screen and transcript. Messages still show.
-- Approved hcom's own Copilot extension at launch, so Copilot no longer asks about it once per repository.
+- Hid hcom's instructions from the Kimi screen and transcript.
+- Stopped Copilot asking to approve hcom's extension in every repository.
+- Stopped new kitty tabs and splits taking focus from the window you are in.
+- Showed the terminal a launch will actually use in the launch preview.
+- Showed hcom's title instead of `bash` in terminals that name a pane after its foreground process.
 
 ### Fixed
 
-- Fixed every `hcom hermes` launch failing with "plugin never connected" since Hermes runs its sessions in one shared gateway. Installing the plugin now adds hcom's launch variables to `terminal.client_env_passthrough` and allows the plugin to start turns, in the profile's `config.yaml`; `hcom hooks remove hermes` takes the variables out again.
-- Fixed Kimi agents staying active for 10 seconds or more after Esc or a failed turn, which held back their messages.
-- Fixed a Kimi subagent that finished taking the main agent's messages and marking it as listening.
-- Fixed Kimi agents losing hcom's instructions after a compaction.
-- Fixed Antigravity repeating hcom's instructions before every model call, which added about 1,400 tokens to the context each time. They are now sent once, and again after a compaction.
-- Fixed most Grok agents starting without hcom's instructions or your `--rules` and `--system-prompt` settings. Sessions started without them stay that way when resumed; start a new agent.
-- Fixed forks of a Grok agent sending messages under the original agent's name.
-- Fixed the first `hcom send` of an Antigravity agent failing in Antigravity's sandbox. With `auto_approve` on, hcom adds a rule to Antigravity's settings that lets it write to `~/.hcom`.
-- Fixed Antigravity and Kimi asking whether to trust the folder with `auto_trust_workspace` on.
-- Fixed agents launched with a prompt showing as listening while they worked or waited for an approval, and `hcom term` not reaching such a Copilot agent for its first minute.
-- Fixed OpenCode and Kilo launches with a prompt being reported as blocked while the plugin was still connecting.
-- Fixed Codex transcripts missing the commands, edits and MCP calls of current Codex versions.
-- Fixed Antigravity transcripts missing tool calls, results, model and token usage, and showing Antigravity's own metadata as part of the prompt.
-- Fixed Cursor transcripts showing a timestamp at the start of each prompt.
-- Fixed file collision warnings, `events --file` and `events --cmd` missing Copilot's and Antigravity's edits and Copilot's commands.
-- Fixed `hcom r` sending the original prompt again, or picking up the wrong conversation, after launch flags hcom didn't know, in most tools.
-- Fixed agents that were killed or crashed leaving the terminal in alternate screen, mouse reporting, bracketed paste, kitty keyboard or other modes they had switched on.
-- Fixed `hcom kill` reporting a failed close for agents launched in the current terminal when the configured terminal preset wasn't the one they ran in.
-- Fixed Ghostty launches on Linux, and auto-detection rejecting Ghostty when it has no usable launcher.
-- Fixed `hcom kill` missing the pane of a preset whose launcher reports its pane ID late, and cmux and herdr showing as unmanaged.
-- Fixed kitty launches failing on a stale `KITTY_LISTEN_ON`, splitting into another kitty instance's window, and erroring inside kitty without remote control instead of opening a tab or window. `hcom config terminal kitty --setup` now finds kitty's real socket (kitty appends `-PID` to `listen_on`), reads `allow_remote_control` the way kitty does, creates kitty.conf if missing, and exits non-zero on failure.
-- Fixed a slow-booting Claude agent being reported as "never connected" by the mod health check and then rejecting every hook.
-- Fixed Antigravity delivery blocking on an idle agent because its mode hint (`Auto mode: … to cycle)`) read as a typed draft.
-- Fixed `hcom f` failing with Codex 0.180, which refuses sandbox settings on a fork, and forks into another directory. A Codex fork now runs in its parent's directory, and `--dir` with another one is an error.
-- Fixed `hcom term inject <name> <text> --enter` leaving the text unsent in Codex. It now checks that the text was submitted, and fails if it wasn't.
-- Fixed Codex agents never reading a message when Codex dropped the Enter hcom pressed during startup.
-- Fixed "database is locked" errors by making idle agents write to the database about 14 times less often.
-- Fixed idle Claude agents starting a new helper process every 10 seconds; they now start about two a minute.
-- Fixed Claude losing message delivery after `/resume` or `/branch` inside a running agent, and its tag after `/clear`.
-- Fixed an agent that still uses the name of its previous conversation being told to take that name over with `hcom start --as`; it now gets its current name.
-- Fixed OpenCode launches blocking when the footer shortcut hints are hidden, `--session` and `--continue` launches and forks getting no messages before their first prompt, and losing the first message on a slow start.
-- Fixed OpenCode agents that work in a subdirectory no longer receiving messages after about an hour, and subagents taking over the agent's name.
-- Fixed OpenCode, Kilo, Pi and OMP agents becoming unreachable after `hcom start --as`.
-- Fixed `hcom kill` failing with `No tracked PID` after `hcom start --as`, in every tool.
-- Fixed hcom commands run inside Kilo being taken for OpenCode's, and inside OMP for Claude's, so `hcom start --as` could refuse a name or show the wrong tool.
-- Fixed Copilot being sent the same dropped prompt again and again; retries now back off.
-- Fixed Qoder agents staying active after a failed turn, which held back their messages.
-- Fixed resuming a Grok agent started with `--always-approve` sending its original prompt again.
-- Fixed replies between devices not pointing at the message they answer.
-- Fixed hcom running inside a Linux sandbox, such as Codex's, stopping live agents outside it.
-- Fixed config writes replacing a symlinked file, such as a settings file managed by home-manager, instead of its target.
-- Fixed hcom output sent to `/dev/null` marking messages as read.
-- Fixed commands stopping midway when their output is piped to something that exits early: `hcom kill a b | head -1` never reached `b`.
-- Fixed `hcom config` showing the relay broker password, and config errors quoting relay secrets.
-- Fixed `hcom list --stopped --json` printing text when there is nothing to report.
-- Fixed every hcom start re-applying permissions to `~/.hcom`, which woke programs watching the home folder.
-- Fixed messages being typed into an open Codex `/btw` side chat. They now reach the main thread, also while an unsent draft is in the way [#202](https://github.com/aannoo/hcom/issues/202).
-- Fixed messages staying unread when they were sent to a new Codex agent whose user had picked an older conversation in `/resume`: that conversation's agent gets them, and the reply watch follows [#211](https://github.com/aannoo/hcom/issues/211).
-- Fixed Claude agents losing messages after `←` moved the conversation to the background: the agent keeps its name there [#207](https://github.com/aannoo/hcom/issues/207).
-- Fixed `hcom kill` leaving a Claude agent running after `←` had moved it to the background.
-- Fixed Claude background sessions without an hcom name starting an hcom process every few seconds.
-- Fixed a Claude `/fork` copy taking the name of the conversation it was copied from.
-- Showed a Claude agent as blocked while a menu such as `/rate-limit-options` covers its prompt; it showed as listening while messages waited [#176](https://github.com/aannoo/hcom/issues/176).
+- Fixed "database is locked" errors with many agents or a slow disk [#192](https://github.com/aannoo/hcom/issues/192), [#213](https://github.com/aannoo/hcom/pull/213) — @mtiutin.
+- Fixed hcom running inside a Linux sandbox, such as Codex's, stopping live agents outside it [#182](https://github.com/aannoo/hcom/issues/182), [#183](https://github.com/aannoo/hcom/pull/183) — @lunetics.
+- Fixed `hcom r` sending the original prompt again, or picking up the wrong conversation, after launch flags hcom didn't know [#189](https://github.com/aannoo/hcom/pull/189) — @tsavo-at-pieces.
+- Fixed agents launched with a prompt showing as listening while they worked or waited for an approval.
+- Fixed `hcom kill` failing with `No tracked PID` after `hcom start --as`.
+- Fixed `hcom kill` reporting a failed close for agents launched in the current terminal.
+- Fixed killed or crashed agents leaving the terminal in alternate screen, mouse reporting or other modes.
 - Fixed a message wake being typed into text that `hcom term inject` had just entered [#214](https://github.com/aannoo/hcom/issues/214).
-- Fixed Grok leader processes left running when hcom itself was killed or crashed; the next Grok launch stops them [#186](https://github.com/aannoo/hcom/issues/186).
-- Reported a Grok Build 2.0 launch as blocked, with the reason and the way back to 1.x. hcom showed the agent as listening, but no message could reach it.
+- Fixed `hcom term inject <name> <text> --enter` reporting success when the text wasn't submitted.
+- Fixed hcom output sent to `/dev/null` marking messages as read [#198](https://github.com/aannoo/hcom/issues/198).
+- Fixed commands stopping midway when their output is piped to something that exits early: `hcom kill a b | head -1` never reached `b`.
+- Fixed replies between devices not pointing at the message they answer [#174](https://github.com/aannoo/hcom/pull/174) — @signet-bot-codex.
+- Fixed `hcom config` showing the relay broker password, and config errors quoting relay secrets [#181](https://github.com/aannoo/hcom/issues/181).
+- Fixed config writes replacing a symlinked file, such as one managed by home-manager, instead of its target [#191](https://github.com/aannoo/hcom/pull/191) — @roehrijn.
+- Fixed every hcom start changing `~/.hcom`, which woke programs watching the home folder [#223](https://github.com/aannoo/hcom/pull/223) — @a-polle.
+- Fixed `hcom list --stopped --json` printing text when there is nothing to report. With a name, the JSON now always has `stopped` [#201](https://github.com/aannoo/hcom/issues/201), [#205](https://github.com/aannoo/hcom/pull/205) — @pixelpapillon.
+- Fixed `hcom transcript search --all` not naming the agent a match belongs to.
+- Fixed event subscriptions being left behind under an agent's temporary launch name [#215](https://github.com/aannoo/hcom/pull/215) — @debugloop.
+- Fixed file collision warnings, `events --file` and `events --cmd` missing Copilot's and Antigravity's edits and Copilot's commands.
+- Fixed transcripts missing tool calls in Codex, Antigravity and OpenCode 2, and OpenCode 2 replies showing as "(no response)".
+- Fixed kitty launches failing on a stale `KITTY_LISTEN_ON` or without remote control, and splitting into another kitty instance's window. `hcom config terminal kitty --setup` now finds kitty's real socket.
+- Fixed Ghostty launches on Linux.
+- Fixed Zellij and WaveTerm panes staying open after their shell exits.
+- Fixed cmux and herdr showing as unmanaged, and `hcom kill` missing panes in terminals that are slow to report their pane ID.
+- Fixed Claude losing message delivery after `/resume` or `/branch`, and its tag after `/clear` [#212](https://github.com/aannoo/hcom/pull/212) — @vladimir-ionita, [#199](https://github.com/aannoo/hcom/pull/199) — @mtiutin.
+- Fixed headless Claude agents being killed by `/clear`.
+- Fixed Claude agents losing messages, and `hcom kill` leaving them running, after `←` moved the conversation to the background [#207](https://github.com/aannoo/hcom/issues/207).
+- Fixed a Claude `/fork` copy taking the name of the conversation it was copied from.
+- Fixed Claude showing as listening while a menu such as `/rate-limit-options` covers its prompt; it now shows as blocked [#176](https://github.com/aannoo/hcom/issues/176).
+- Fixed idle Claude agents starting a new helper process every 10 seconds; they now start about one a minute [#203](https://github.com/aannoo/hcom/issues/203).
+- Fixed Claude agents being reported as unavailable after a slow start or after the computer slept.
+- Fixed the help for `subagent_timeout`: it is how long a finished Claude subagent waits for messages, not a limit on its task [#177](https://github.com/aannoo/hcom/issues/177).
+- Fixed `hcom f` failing with Codex 0.180. A Codex fork always runs in its parent's directory, so `--dir` with another one is now an error.
+- Fixed Codex messages being typed into an open `/btw` side chat, or waiting behind an unsent draft [#202](https://github.com/aannoo/hcom/issues/202).
+- Fixed messages to a new Codex agent staying unread when its user picked an older conversation in `/resume` [#211](https://github.com/aannoo/hcom/issues/211).
+- Fixed Codex agents never reading a message that arrived during startup.
+- Fixed OpenCode launches blocking when the footer shortcut hints are hidden, and sessions opened with `--session`, `--continue` or a fork getting no messages before their first prompt [#222](https://github.com/aannoo/hcom/issues/222).
+- Fixed OpenCode agents that work in a subdirectory no longer receiving messages after about an hour, and subagents taking over the agent's name [#193](https://github.com/aannoo/hcom/issues/193), [#195](https://github.com/aannoo/hcom/pull/195) — @TimTronic.
+- Fixed OpenCode and Kilo launches with a prompt being reported as blocked while still starting.
+- Fixed OpenCode, Kilo, Pi and OMP agents becoming unreachable after `hcom start --as` [#187](https://github.com/aannoo/hcom/issues/187).
+- Fixed hcom commands run inside Kilo being taken for OpenCode's, and inside OMP for Claude's.
+- Fixed most Grok agents starting without hcom's instructions or your `--rules` and `--system-prompt`. Agents already affected stay that way when resumed; start a new one.
+- Fixed forks of a Grok agent sending messages under the original agent's name.
+- Fixed Grok leader processes left running when hcom was killed or crashed [#186](https://github.com/aannoo/hcom/issues/186).
+- Fixed `hcom hermes` launches failing with "plugin never connected" on current Hermes versions.
+- Fixed Antigravity repeating hcom's instructions before every model call, which added about 1,400 tokens each time.
+- Fixed the first `hcom send` of an Antigravity agent failing in its sandbox. With `auto_approve` on, hcom now adds a rule to Antigravity's settings that allows writes to `~/.hcom`.
+- Fixed messages to idle Antigravity agents waiting forever because its mode hint read as a typed draft [#194](https://github.com/aannoo/hcom/issues/194).
+- Fixed Kimi and Qoder agents staying active after a failed turn, and Kimi after Esc, which held back their messages.
+- Fixed Kimi subagents taking the main agent's messages, and Kimi losing hcom's instructions after a compaction.
+- Fixed Copilot being sent the same dropped prompt again and again.
 
 ## 0.7.31 — 2026-10-21
 
