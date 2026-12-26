@@ -57,6 +57,48 @@ impl HcomDb {
         }
     }
 
+    /// Readdress the unread messages that name `old` to `new`, with the watches
+    /// on requests among them and its place in their threads. For a launch name that gives way to the name of
+    /// the conversation the user picked: whoever wrote to it meant this agent.
+    pub fn hand_over_unread(&self, old: &str, new: &str) -> Result<usize> {
+        let Some(status) = self.get_instance_status(old)? else {
+            return Ok(0);
+        };
+        let rows: Vec<(i64, String)> = self
+            .conn
+            .prepare("SELECT id, data FROM events WHERE id > ? AND type = 'message'")?
+            .query_map(params![status.last_event_id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut moved = 0;
+        for (id, data) in rows {
+            let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&data) else {
+                continue;
+            };
+            if json["scope"] != "mentions" || !Self::should_deliver_to(&json, old) {
+                continue;
+            }
+            for field in ["mentions", "delivered_to"] {
+                for name in json[field].as_array_mut().into_iter().flatten() {
+                    if name == old {
+                        *name = serde_json::json!(new);
+                    }
+                }
+            }
+            self.conn.execute(
+                "UPDATE events SET data = ? WHERE id = ?",
+                params![json.to_string(), id],
+            )?;
+            super::subscriptions::retarget_request_watch(self, id, old, new)?;
+            if let Some(thread) = json["thread"].as_str() {
+                super::subscriptions::rename_thread_member(self, thread, old, new)?;
+            }
+            moved += 1;
+        }
+        Ok(moved)
+    }
+
     /// Returns true iff there is at least one unread message that names this
     /// instance directly (`scope='mentions'` and the recipient is in the
     /// `mentions` array). Broadcasts are ignored.

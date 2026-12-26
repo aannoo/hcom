@@ -436,6 +436,29 @@ fn retire_true_placeholder_after_canonical_bind(
     delete_true_placeholder_if_migrated(db, ph_name, canonical_name, placeholder_data)
 }
 
+/// Give `new_name` the messages sent to a launch name that never had a session.
+/// Codex reports the thread picked in `/resume` only with its first turn, so
+/// until then peers can only write to the launch name. A name that had a
+/// conversation keeps its messages for when that conversation is resumed.
+fn hand_over_launch_messages(
+    db: &HcomDb,
+    launch: Option<&InstanceRow>,
+    new_name: &str,
+) -> anyhow::Result<()> {
+    let Some(launch) = launch.filter(|row| row.session_id.is_none()) else {
+        return Ok(());
+    };
+    let moved = db.hand_over_unread(&launch.name, new_name)?;
+    if moved > 0 {
+        crate::log::log_info(
+            "binding",
+            "bind_session_to_process.unread_handed_over",
+            &format!("old={} new={new_name} messages={moved}", launch.name),
+        );
+    }
+    Ok(())
+}
+
 /// Retire a live identity whose process switched to another session's identity.
 /// Unlike a launch placeholder it is a real agent row, so it is soft-stopped
 /// (kept, inactive) rather than deleted. The stopped event records its session so
@@ -729,6 +752,7 @@ fn bind_session_to_process_inner(
         if let Some(ref ph_name) = placeholder_name
             && ph_name != canonical_name
         {
+            hand_over_launch_messages(db, placeholder_data.as_ref(), canonical_name)?;
             let migrated = migrate_placeholder_notify(db, ph_name, canonical_name);
 
             if is_true_launch_placeholder(placeholder_data.as_ref()) {
@@ -842,6 +866,9 @@ fn bind_session_to_process_inner(
         updates.insert("session_id".into(), serde_json::json!(session_id));
         db.update_instance_fields(&stopped_name, &updates)?;
         db.rebind_session(session_id, &stopped_name)?;
+        if placeholder_name.as_ref() != Some(&stopped_name) {
+            hand_over_launch_messages(db, placeholder_data.as_ref(), &stopped_name)?;
+        }
         let mut ownership_migrated = retire_true_placeholder_after_canonical_bind(
             db,
             placeholder_name.as_ref(),
@@ -3064,6 +3091,71 @@ mod tests {
         // Default HcomConfig::timeout is 86400 (schema-equivalent default),
         // preserved for anyone who hasn't set HCOM_TIMEOUT.
         assert_eq!(row.wait_timeout, Some(86400));
+
+        cleanup(path);
+    }
+
+    #[test]
+    #[serial]
+    fn picked_conversation_gets_the_messages_sent_to_the_launch_name() {
+        crate::config::Config::init();
+        let (db, path) = setup_test_db();
+        let now = now_epoch_i64();
+        let add = |name: &str, status: &str| {
+            let data = serde_json::Map::from_iter([
+                ("name".to_string(), serde_json::json!(name)),
+                ("tool".to_string(), serde_json::json!("codex")),
+                ("created_at".to_string(), serde_json::json!(now)),
+                ("status".to_string(), serde_json::json!(status)),
+                ("status_context".to_string(), serde_json::json!("start")),
+            ]);
+            db.save_instance_named(name, &data).unwrap();
+        };
+        add("fano", "inactive");
+        db.log_life_event(
+            "fano",
+            "stopped",
+            "test",
+            "exit",
+            Some(serde_json::json!({ "session_id": "ses-old", "tool": "codex" })),
+        )
+        .unwrap();
+        add("luna", "listening");
+        add("mozi", "listening");
+        db.set_process_binding("pid-1", "", "mozi").unwrap();
+        let request = db
+            .log_event(
+                "message",
+                "luna",
+                &serde_json::json!({
+                    "from": "luna", "scope": "mentions", "intent": "request", "text": "hi",
+                    "mentions": ["mozi", "luna"], "delivered_to": ["mozi", "luna"],
+                    "thread": "ops",
+                }),
+            )
+            .unwrap();
+        db.add_thread_memberships("ops", Some("luna"), &["mozi".to_string()]);
+        crate::db::subscriptions::create_request_watches(
+            &db,
+            "luna",
+            request,
+            &["mozi".to_string()],
+        );
+
+        let bound = bind_session_to_process(&db, "ses-old", Some("pid-1"));
+        assert_eq!(bound.as_deref(), Some("fano"));
+        let unread = db.get_unread_messages("fano");
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].text, "hi");
+        let watch = |name: &str| {
+            db.kv_get(&format!("events_sub:reqwatch-{request}-{name}"))
+                .unwrap()
+        };
+        assert!(watch("mozi").is_none());
+        let sub: serde_json::Value = serde_json::from_str(&watch("fano").unwrap()).unwrap();
+        assert_eq!(sub["filters"]["target"], "fano");
+        assert_eq!(sub["params"], serde_json::json!(["fano", "fano"]));
+        assert_eq!(db.get_thread_members("ops"), ["fano", "luna"]);
 
         cleanup(path);
     }

@@ -319,6 +319,44 @@ fn sweep_expired_reqwatch_graces(db: &HcomDb, now: f64) {
     }
 }
 
+/// Point the watch on a request to `old` at `new`, which now holds the request.
+pub(super) fn retarget_request_watch(
+    db: &HcomDb,
+    request_id: i64,
+    old: &str,
+    new: &str,
+) -> Result<()> {
+    let old_key = format!("events_sub:reqwatch-{request_id}-{old}");
+    let Some(mut sub) = db
+        .kv_get(&old_key)?
+        .and_then(|value| serde_json::from_str::<serde_json::Value>(&value).ok())
+    else {
+        return Ok(());
+    };
+    let id = format!("reqwatch-{request_id}-{new}");
+    sub["id"] = serde_json::json!(id);
+    sub["params"] = serde_json::json!([new, new]);
+    sub["filters"]["target"] = serde_json::json!(new);
+    db.kv_set(&old_key, None)?;
+    db.kv_set(&format!("events_sub:{id}"), Some(&sub.to_string()))
+}
+
+/// Give `new` the place `old` has in a thread.
+pub(super) fn rename_thread_member(db: &HcomDb, thread: &str, old: &str, new: &str) -> Result<()> {
+    let old_key = format!("events_sub:{}", thread_membership_sub_id(thread, old));
+    let Some(mut sub) = db
+        .kv_get(&old_key)?
+        .and_then(|value| serde_json::from_str::<serde_json::Value>(&value).ok())
+    else {
+        return Ok(());
+    };
+    let id = thread_membership_sub_id(thread, new);
+    sub["id"] = serde_json::json!(id);
+    sub["caller"] = serde_json::json!(new);
+    db.kv_set(&old_key, None)?;
+    db.kv_set(&format!("events_sub:{id}"), Some(&sub.to_string()))
+}
+
 /// Create request-watch subscriptions for each recipient.
 pub(crate) fn create_request_watches(
     db: &HcomDb,

@@ -54,6 +54,7 @@ UTC release dates from [PyPI](https://pypi.org/project/hcom/#history).
 - Fixed `hcom config` showing the relay broker password, and config errors quoting relay secrets.
 - Fixed `hcom list --stopped --json` printing text when there is nothing to report.
 - Fixed every hcom start re-applying permissions to `~/.hcom`, which woke programs watching the home folder.
+- Fixed messages staying unread when they were sent to a new Codex agent whose user had picked an older conversation in `/resume`: that conversation's agent gets them, and the reply watch follows [#211](https://github.com/aannoo/hcom/issues/211).
 - Fixed a message wake being typed into text that `hcom term inject` had just entered [#214](https://github.com/aannoo/hcom/issues/214).
 - Fixed Grok leader processes left running when hcom itself was killed or crashed; the next Grok launch stops them [#186](https://github.com/aannoo/hcom/issues/186).
 
