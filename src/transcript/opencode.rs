@@ -124,7 +124,7 @@ fn family_text_rows(conn: &rusqlite::Connection) -> Result<Vec<(String, String, 
     if has_v2 {
         let mut stmt = conn
             .prepare(
-                "SELECT s.id, s.title, m.type, m.data
+                "SELECT s.id, s.title, m.type, m.data, m.id
                  FROM session_v2 s
                  JOIN session_message m ON m.session_id = s.id
                  WHERE m.type IN ('user', 'assistant')
@@ -138,10 +138,12 @@ fn family_text_rows(conn: &rusqlite::Connection) -> Result<Vec<(String, String, 
                     row.get::<_, Option<String>>(1)?.unwrap_or_default(),
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
                 ))
             })
             .map_err(|e| format!("Query error: {e}"))?;
-        for (session_id, title, kind, data_str) in rows.flatten() {
+        let mut parts = V2Parts::prepare(conn, "AND type = 'text'")?;
+        for (session_id, title, kind, data_str, message_id) in rows.flatten() {
             let Ok(data) = serde_json::from_str::<Value>(&data_str) else {
                 continue;
             };
@@ -151,12 +153,7 @@ fn family_text_rows(conn: &rusqlite::Connection) -> Result<Vec<(String, String, 
                 }
                 continue;
             }
-            for block in data
-                .get("content")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
+            for block in parts.content(&message_id, &data)? {
                 if block.get("type").and_then(Value::as_str) == Some("text")
                     && let Some(text) = block.get("text").and_then(Value::as_str)
                 {
@@ -334,6 +331,52 @@ fn v2_content_text(content: Option<&Value>) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// Reads the content blocks of OpenCode 2 assistant messages.
+///
+/// Blocks live in `session_part` rows, leaving `content` empty in the message
+/// row. Messages from before that table, or written with
+/// `experimental.part_rows: false`, keep them inline in `content`.
+struct V2Parts<'c>(Option<rusqlite::Statement<'c>>);
+
+impl<'c> V2Parts<'c> {
+    /// `filter` is extra SQL narrowing which part rows are read.
+    fn prepare(conn: &'c rusqlite::Connection, filter: &str) -> Result<Self, String> {
+        if !table_exists(conn, "session_part") {
+            return Ok(Self(None));
+        }
+        conn.prepare(&format!(
+            "SELECT data FROM session_part WHERE message_id = ?1 {filter} ORDER BY ordinal ASC"
+        ))
+        .map(|stmt| Self(Some(stmt)))
+        .map_err(|e| format!("Query error: {e}"))
+    }
+
+    /// Part rows, then inline blocks: OpenCode's own order when a message has both.
+    fn content(&mut self, message_id: &str, data: &Value) -> Result<Vec<Value>, String> {
+        let mut blocks = Vec::new();
+        if let Some(stmt) = self.0.as_mut() {
+            let rows = stmt
+                .query_map([message_id], |row| row.get::<_, String>(0))
+                .map_err(|e| format!("Query error: {e}"))?;
+            for row in rows {
+                let part = row.map_err(|e| format!("Query error: {e}"))?;
+                match serde_json::from_str(&part) {
+                    Ok(block) => blocks.push(block),
+                    Err(e) => log_warn(
+                        "transcript",
+                        "opencode_parse",
+                        &format!("skipping part of message {message_id}: invalid JSON: {e}"),
+                    ),
+                }
+            }
+        }
+        if let Some(inline) = data.get("content").and_then(Value::as_array) {
+            blocks.extend(inline.iter().cloned());
+        }
+        Ok(blocks)
+    }
+}
+
 /// Convert an OpenCode 2 assistant content block to a v1-style part.
 fn v2_block_to_part(block: &Value) -> Option<Value> {
     match block.get("type").and_then(Value::as_str)? {
@@ -378,7 +421,7 @@ fn v2_block_to_part(block: &Value) -> Option<Value> {
 }
 
 /// OpenCode 2: `session_message` rows whose `type` is the role and whose JSON
-/// `data` holds the body (`text` for user, `content[]` blocks for assistant).
+/// `data` holds the body (`text` for user, see [`V2Parts`] for assistant).
 /// Other row types (system, synthetic, idle, switches) are not conversation.
 fn load_v2_messages(conn: &rusqlite::Connection, session_id: &str) -> Result<Vec<MsgRow>, String> {
     // OpenCode 1 DBs can carry a pre-split `session_message`; only the
@@ -402,6 +445,7 @@ fn load_v2_messages(conn: &rusqlite::Connection, session_id: &str) -> Result<Vec
             ))
         })
         .map_err(|e| format!("Query error: {e}"))?;
+    let mut content = V2Parts::prepare(conn, "")?;
     let mut messages = Vec::new();
     for (id, role, data_str, time_created) in rows.flatten() {
         let data = match serde_json::from_str::<Value>(&data_str) {
@@ -418,10 +462,11 @@ fn load_v2_messages(conn: &rusqlite::Connection, session_id: &str) -> Result<Vec
         let parts = if role == "user" {
             vec![json!({"type": "text", "text": data.get("text").cloned().unwrap_or_default()})]
         } else {
-            data.get("content")
-                .and_then(Value::as_array)
-                .map(|blocks| blocks.iter().filter_map(v2_block_to_part).collect())
-                .unwrap_or_default()
+            content
+                .content(&id, &data)?
+                .iter()
+                .filter_map(v2_block_to_part)
+                .collect()
         };
         messages.push(MsgRow {
             role,
@@ -862,6 +907,49 @@ mod tests {
         assert_eq!(hits[0].label.as_deref(), Some("v2 work"));
         assert!(
             search_opencode_sessions(&db_path, "internal", 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn reads_opencode2_part_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = v2_db(dir.path());
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER,
+                                          type TEXT, data TEXT);
+               INSERT INTO session_message VALUES
+                 ('msg_5', 'ses_2', 'assistant', 5, 1005, '{"content":[]}'),
+                 ('msg_6', 'ses_2', 'user', 6, 1006, '{"text":"third"}'),
+                 ('msg_7', 'ses_2', 'assistant', 7, 1007,
+                  '{"content":[{"type":"text","text":"inline tail"}]}');
+               INSERT INTO session_part VALUES
+                 ('msg_5', 'ses_2', 2, 'text', '{"type":"text","text":"the answer"}'),
+                 ('msg_5', 'ses_2', 0, 'reasoning', '{"type":"reasoning","text":"pondering"}'),
+                 ('msg_5', 'ses_2', 1, 'tool', '{"type":"tool","id":"c9","name":"shell","state":
+                   {"status":"completed","input":{"command":"ls"},"content":[{"type":"text","text":"a.rs"}]}}'),
+                 ('msg_7', 'ses_2', 0, 'text', '{"type":"text","text":"part head"}');"#,
+        )
+        .unwrap();
+        drop(conn);
+
+        let exchanges = parse_opencode_sqlite(&db_path, "ses_2", 10).unwrap();
+        assert_eq!(exchanges.len(), 3);
+        // Messages written before the table existed still read inline.
+        assert!(exchanges[0].action.contains("running now"));
+        assert_eq!(exchanges[1].action, "the answer");
+        assert_eq!(exchanges[1].tools[0].command.as_deref(), Some("ls"));
+        assert_eq!(exchanges[1].tools[0].output.as_deref(), Some("a.rs"));
+        assert_eq!(exchanges[2].action, "part head\ninline tail");
+
+        for text in ["running now", "the answer", "part head", "inline tail"] {
+            let hits = search_opencode_sessions(&db_path, text, 10).unwrap();
+            assert_eq!(hits.len(), 1, "{text}");
+        }
+        assert!(
+            search_opencode_sessions(&db_path, "pondering", 10)
                 .unwrap()
                 .is_empty()
         );
