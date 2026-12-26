@@ -40,6 +40,7 @@ UTC release dates from [PyPI](https://pypi.org/project/hcom/#history).
 - Fixed Antigravity transcripts missing tool calls, results, model and token usage, and showing Antigravity's own metadata as part of the prompt.
 - Fixed Cursor transcripts showing a timestamp at the start of each prompt.
 - Fixed file collision warnings, `events --file` and `events --cmd` missing Copilot's and Antigravity's edits and Copilot's commands.
+- Fixed `hcom r` sending the original prompt again, or picking up the wrong conversation, after launch flags hcom didn't know, in most tools.
 - Fixed agents that were killed or crashed leaving the terminal in alternate screen, mouse reporting, bracketed paste, kitty keyboard or other modes they had switched on.
 - Fixed `hcom kill` reporting a failed close for agents launched in the current terminal when the configured terminal preset wasn't the one they ran in.
 - Fixed Ghostty launches on Linux, and auto-detection rejecting Ghostty when it has no usable launcher.

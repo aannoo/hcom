@@ -3255,6 +3255,52 @@ mod tests {
         );
     }
 
+    /// A boolean flag missing from the table would hold on to the prompt after
+    /// it, and resume would send that prompt again.
+    #[test]
+    fn test_merge_resume_args_boolean_flag_does_not_replay_prompt() {
+        for (tool, flag) in [
+            (Tool::Claude, "--chrome"),
+            (Tool::Codex, "--cloud"),
+            (Tool::Cursor, "--force"),
+            (Tool::Cursor, "-f"),
+            (Tool::Copilot, "--autopilot"),
+            (Tool::Qoder, "--dangerously-skip-permissions"),
+            (Tool::Grok, "--minimal"),
+            (Tool::Omp, "--offline"),
+        ] {
+            let merged = merge_resume_args(tool, &s(&[flag, "fix x"]), &s(&["--resume", "sid"]));
+            assert!(merged.contains(&flag.to_string()), "{tool:?}: {merged:?}");
+            assert!(
+                !merged.contains(&"fix x".to_string()),
+                "{tool:?}: {merged:?}"
+            );
+        }
+    }
+
+    /// The flags that picked the original conversation must not pick it again.
+    #[test]
+    fn test_merge_resume_args_drops_other_session_selectors() {
+        for (tool, saved) in [
+            (Tool::Antigravity, &["--resume", "old"][..]),
+            (Tool::Antigravity, &["-r", "old"][..]),
+            (Tool::Omp, &["--restore", "old"][..]),
+            (Tool::Omp, &["--from-agy", "old"][..]),
+            (Tool::Grok, &["--fork", "old"][..]),
+            (Tool::Claude, &["--from-pr", "old"][..]),
+            (Tool::Claude, &["--teleport", "old"][..]),
+            (Tool::OpenCode, &["-p", "old"][..]),
+            (Tool::Vibe, &["-p", "old"][..]),
+        ] {
+            let resume = s(&["--model", "m"]);
+            assert_eq!(
+                merge_resume_args(tool, &s(saved), &resume),
+                resume,
+                "{tool:?} {saved:?}"
+            );
+        }
+    }
+
     #[test]
     fn test_merge_resume_args_resume_flag_replaces_saved_across_spellings() {
         // OpenCode keeps its positional project dir; `-m` and `--model` are one flag.
