@@ -34,6 +34,8 @@ UTC release dates from [PyPI](https://pypi.org/project/hcom/#history).
 - Fixed forks of a Grok agent sending messages under the original agent's name.
 - Fixed the first `hcom send` of an Antigravity agent failing in Antigravity's sandbox. With `auto_approve` on, hcom adds a rule to Antigravity's settings that lets it write to `~/.hcom`.
 - Fixed Antigravity and Kimi asking whether to trust the folder with `auto_trust_workspace` on.
+- Fixed agents launched with a prompt showing as listening while they worked or waited for an approval, and `hcom term` not reaching such a Copilot agent for its first minute.
+- Fixed OpenCode and Kilo launches with a prompt being reported as blocked while the plugin was still connecting.
 - Fixed Codex transcripts missing the commands, edits and MCP calls of current Codex versions.
 - Fixed Antigravity transcripts missing tool calls, results, model and token usage, and showing Antigravity's own metadata as part of the prompt.
 - Fixed Cursor transcripts showing a timestamp at the start of each prompt.

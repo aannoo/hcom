@@ -2164,9 +2164,10 @@ pub static COPILOT: IntegrationSpec = IntegrationSpec {
     // hooks/instructions. Gate on "/ commands" footer text so delivery doesn't
     // inject during the loading window.
     ready_patterns: &["/ commands"],
-    // Closed-source; unknown instance-state vars are a documented gap.
+    // Launched with a prompt, Copilot goes straight to work and may stop at an
+    // approval without ever showing the footer; `hcom term` needs this thread.
     pty: PtySpec {
-        delivery_start_timeout_secs: 60,
+        delivery_start_timeout_secs: 10,
         console_input: ConsoleInput::Vt,
     },
     // hcom's per-launch delivery mode; a nested `hcom copilot` decides its own.
@@ -2888,7 +2889,7 @@ mod tests {
             );
         }
         assert_eq!(GEMINI.pty.delivery_start_timeout_secs, 60);
-        assert_eq!(COPILOT.pty.delivery_start_timeout_secs, 60);
+        assert_eq!(COPILOT.pty.delivery_start_timeout_secs, 10);
         assert_eq!(CLAUDE.pty.delivery_start_timeout_secs, 5);
     }
 

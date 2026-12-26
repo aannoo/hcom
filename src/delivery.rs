@@ -1140,6 +1140,17 @@ fn mark_launch_phase_complete(
     state.launch_phase_active.store(false, Ordering::Release);
 }
 
+/// The turn or approval prompt a hook reported while the tool was starting.
+/// Launch bookkeeping must not replace it with `listening`.
+fn hook_status(db: &HcomDb, name: &str) -> Option<&'static str> {
+    let (status, context) = db.get_status(name).ok().flatten()?;
+    match status.as_str() {
+        ST_ACTIVE => Some(ST_ACTIVE),
+        ST_BLOCKED if context != "launch_blocked" => Some(ST_BLOCKED),
+        _ => None,
+    }
+}
+
 fn emit_launch_ready_once(
     db: &HcomDb,
     state: &DeliveryState,
@@ -1158,7 +1169,10 @@ fn emit_launch_ready_once(
     } else {
         "ready_observed"
     };
-    if let Err(e) = db.set_status(current_name, ST_LISTENING, context) {
+    let status = hook_status(db, current_name).unwrap_or(ST_LISTENING);
+    if status == ST_LISTENING
+        && let Err(e) = db.set_status(current_name, ST_LISTENING, context)
+    {
         log_warn(
             "native",
             "delivery.launch_ready_status_fail",
@@ -1166,7 +1180,7 @@ fn emit_launch_ready_once(
         );
         return;
     }
-    if let Err(e) = db.emit_ready_event(current_name, ST_LISTENING, context) {
+    if let Err(e) = db.emit_ready_event(current_name, status, context) {
         log_warn(
             "native",
             "delivery.launch_ready_event_fail",
@@ -1257,7 +1271,11 @@ fn maybe_emit_launch_blocked(
     // once the grace elapses with no kind='plugin' endpoint.
     const SETTLE_THRESHOLD: Duration = Duration::from_millis(1500);
     const PLUGIN_BIND_GRACE: Duration = Duration::from_secs(10);
-    let settle_threshold = if config.launch_ready_on_plugin_bind {
+    // OpenCode and Kilo are ready on either signal, but started with a prompt they
+    // never show the ready pattern, so only the bind is left to wait for.
+    let awaits_bind =
+        config.launch_ready_on_plugin_bind || matches!(config.tool.as_str(), "opencode" | "kilo");
+    let settle_threshold = if awaits_bind {
         PLUGIN_BIND_GRACE
     } else {
         SETTLE_THRESHOLD
@@ -1947,7 +1965,9 @@ pub fn run_delivery_loop(
     // Set initial listening status AFTER resolving authoritative name. This is
     // runtime state only; launch readiness is emitted explicitly below after
     // the delivery loop observes a usable screen state.
-    if let Err(e) = db.set_status(&current_name, "listening", "start") {
+    if hook_status(db, &current_name).is_none()
+        && let Err(e) = db.set_status(&current_name, "listening", "start")
+    {
         log_error(
             "native",
             "delivery.status.fail",
@@ -4099,6 +4119,75 @@ mod tests {
             };
             assert!(!wake.wants_enter(&screen, later));
             assert_eq!(wake.stuck(&screen, later), Some("dialog open"));
+        }
+    }
+
+    /// Started with a prompt, OpenCode never shows "Ask anything": the screen
+    /// settles seconds before the plugin binds, which is not a blocked launch.
+    #[test]
+    #[serial_test::serial]
+    fn settled_opencode_screen_waits_for_the_plugin() {
+        let _env = crate::hooks::test_helpers::isolated_test_env();
+        // SAFETY: serial test; the guard restores the environment.
+        unsafe { std::env::set_var("HCOM_LAUNCHED", "1") };
+        let (_dir, db) = open_ready_test_db();
+        db.conn()
+            .execute(
+                "INSERT INTO instances (name, tool, created_at) VALUES ('mira', 'opencode', 0)",
+                [],
+            )
+            .unwrap();
+        let outcome_after = |tool: crate::tool::Tool, settled_secs: u64| {
+            let mut screen = safe_screen();
+            screen.ready = false;
+            screen.visible_tail = Some("Thinking".into());
+            screen.last_output = Instant::now() - Duration::from_secs(settled_secs);
+            let mut outcome = LaunchOutcome::Pending;
+            drive_launch_outcome(
+                &db,
+                &make_state(screen, 500),
+                "mira",
+                ST_LISTENING,
+                &ToolConfig::for_tool(tool),
+                &mut outcome,
+            );
+            outcome
+        };
+        for tool in [crate::tool::Tool::OpenCode, crate::tool::Tool::Kilo] {
+            assert_eq!(outcome_after(tool, 3), LaunchOutcome::Pending, "{tool:?}");
+            assert_eq!(outcome_after(tool, 11), LaunchOutcome::Blocked, "{tool:?}");
+        }
+        let agy = crate::tool::Tool::Antigravity;
+        assert_eq!(outcome_after(agy, 3), LaunchOutcome::Blocked);
+    }
+
+    /// Hooks can report a turn or an approval before the launch counts as ready.
+    #[test]
+    fn launch_ready_keeps_the_status_a_hook_reported() {
+        let (_dir, db) = open_ready_test_db();
+        db.conn()
+            .execute(
+                "INSERT INTO instances (name, tool, created_at) VALUES ('mira', 'copilot', 0)",
+                [],
+            )
+            .unwrap();
+        let state = make_state(safe_screen(), 500);
+        for (status, context, expected) in [
+            (ST_BLOCKED, "approval", (ST_BLOCKED, "approval")),
+            (ST_ACTIVE, "tool:Bash", (ST_ACTIVE, "tool:Bash")),
+            (
+                ST_BLOCKED,
+                "launch_blocked",
+                (ST_LISTENING, "ready_observed"),
+            ),
+            ("pending", "new", (ST_LISTENING, "ready_observed")),
+        ] {
+            db.set_status("mira", status, context).unwrap();
+            let mut outcome = LaunchOutcome::Pending;
+            emit_launch_ready_once(&db, &state, "mira", &mut outcome);
+            assert_eq!(outcome, LaunchOutcome::Ready);
+            let (status, context) = db.get_status("mira").unwrap().unwrap();
+            assert_eq!((status.as_str(), context.as_str()), expected);
         }
     }
 
