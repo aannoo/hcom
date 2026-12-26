@@ -1106,7 +1106,7 @@ fn antigravity_e2e_hook_dispatch() {
     let first_stdout = String::from_utf8_lossy(&out.stdout);
     let first: serde_json::Value =
         serde_json::from_str(first_stdout.trim()).expect("first sessionstart json");
-    let first_context = first["injectSteps"][0]["ephemeralMessage"]
+    let first_context = first["injectSteps"][0]["systemMessage"]["systemMessage"]
         .as_str()
         .expect("initial Antigravity bootstrap");
     assert!(first_context.contains("[HCOM SESSION]"));
@@ -1118,44 +1118,48 @@ fn antigravity_e2e_hook_dispatch() {
     let v: serde_json::Value = serde_json::from_str(&stdout).expect("failed to parse list json");
     assert_eq!(v["session_id"].as_str(), Some("sess-agy-1"));
 
-    // Antigravity fires this hook before every model invocation. Its ephemeral
-    // bootstrap must be present after the one-shot name announcement too.
-    let mut cmd = h.cmd();
-    cmd.args(["gemini-sessionstart"]);
-    cmd.env("ANTIGRAVITY_AGENT", "1");
-    cmd.env("HCOM_PROCESS_ID", "pid-agy-123");
-    cmd.stdin(Stdio::piped());
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-
-    let mut child = cmd.spawn().expect("failed to spawn repeated sessionstart");
-    {
-        let mut stdin = child.stdin.take().expect("failed to open stdin");
-        stdin
-            .write_all(
-                serde_json::to_string(&session_start_payload)
-                    .unwrap()
-                    .as_bytes(),
-            )
+    // Antigravity fires this hook before every model invocation and keeps the
+    // injected step, so the bootstrap repeats only once a compaction dropped it.
+    let before_model_call = || -> serde_json::Value {
+        let mut cmd = h.cmd();
+        cmd.args(["gemini-sessionstart"]);
+        cmd.env("ANTIGRAVITY_AGENT", "1");
+        cmd.env("HCOM_PROCESS_ID", "pid-agy-123");
+        cmd.stdin(Stdio::piped());
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+        let mut child = cmd.spawn().expect("failed to spawn repeated sessionstart");
+        child
+            .stdin
+            .take()
+            .expect("failed to open stdin")
+            .write_all(session_start_payload.to_string().as_bytes())
             .unwrap();
-    }
-    let out = child
-        .wait_with_output()
-        .expect("failed to wait repeated sessionstart");
-    assert_eq!(
-        out.status.code().unwrap_or(-1),
-        0,
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let repeated_stdout = String::from_utf8_lossy(&out.stdout);
-    let repeated: serde_json::Value =
-        serde_json::from_str(repeated_stdout.trim()).expect("repeated sessionstart json");
-    let repeated_context = repeated["injectSteps"][0]["ephemeralMessage"]
+        let out = child
+            .wait_with_output()
+            .expect("failed to wait repeated sessionstart");
+        assert_eq!(
+            out.status.code().unwrap_or(-1),
+            0,
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        match stdout.trim() {
+            "" => serde_json::Value::Null,
+            json => serde_json::from_str(json).expect("repeated sessionstart json"),
+        }
+    };
+    let repeated = before_model_call();
+    assert!(repeated["injectSteps"].is_null(), "{repeated}");
+
+    std::fs::write(transcript.path(), "{\"type\":\"CHECKPOINT\"}\n").expect("write checkpoint");
+    let compacted = before_model_call();
+    let compacted_context = compacted["injectSteps"][0]["systemMessage"]["systemMessage"]
         .as_str()
-        .expect("recurring Antigravity bootstrap");
-    assert!(repeated_context.contains("[HCOM SESSION]"));
-    assert!(repeated_context.contains(&format!("--name {me}")));
+        .expect("Antigravity bootstrap after compaction");
+    assert!(compacted_context.contains("[HCOM SESSION]"));
+    assert!(compacted_context.contains(&format!("--name {me}")));
 
     // 2. Now pipe PreToolUse to gemini-beforetool.
     // Since the session is bound, it should resolve the instance and execute successfully.

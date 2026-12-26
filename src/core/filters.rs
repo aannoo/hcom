@@ -46,7 +46,7 @@ const MESSAGE_FLAGS: &[&str] = &[
 const LIFE_FLAGS: &[&str] = &["action"];
 
 /// File-write tool contexts for SQL filters.
-pub const FILE_WRITE_CONTEXTS: &str = "('tool:Write', 'tool:Edit', 'tool:NotebookEdit', 'tool:write_file', 'tool:replace', 'tool:apply_patch', 'tool:write', 'tool:edit', 'tool:write_to_file', 'tool:replace_file_content', 'tool:multi_replace_file_content', 'tool:StrReplace', 'tool:create', 'tool:search_replace', 'tool:MultiEdit', 'tool:patch', 'tool:file_system.write_file', 'tool:file_system.edit')";
+pub const FILE_WRITE_CONTEXTS: &str = "('tool:Write', 'tool:Edit', 'tool:NotebookEdit', 'tool:write_file', 'tool:replace', 'tool:apply_patch', 'tool:write', 'tool:edit', 'tool:write_to_file', 'tool:replace_file_content', 'tool:multi_replace_file_content', 'tool:StrReplace', 'tool:create', 'tool:edit_file', 'tool:search_replace', 'tool:MultiEdit', 'tool:patch', 'tool:file_system.write_file', 'tool:file_system.edit')";
 
 /// Whether `context` is listed in [`FILE_WRITE_CONTEXTS`].
 pub fn is_file_write_context(context: &str) -> bool {
@@ -81,6 +81,7 @@ pub const FILE_OP_CONTEXTS: &[&str] = &[
     "tool:multi_replace_file_content",
     "tool:StrReplace",
     "tool:create",
+    "tool:edit_file",
     "tool:search_replace",
     "tool:MultiEdit",
     "tool:patch",

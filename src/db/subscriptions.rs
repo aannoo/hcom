@@ -2042,7 +2042,6 @@ mod tests {
         let sql = collision_self_relevance_sql("luna");
         assert!(sql.contains(FILE_WRITE_CONTEXTS));
         assert!(sql.contains("< 30"));
-        assert!(!sql.contains("tool:edit_file"));
         assert!(!sql.contains("< 20"));
     }
 

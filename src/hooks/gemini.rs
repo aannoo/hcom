@@ -10,8 +10,8 @@ use serde_json::Value;
 
 use crate::bootstrap;
 use crate::db::{HcomDb, InstanceRow};
-use crate::hooks::common;
 use crate::hooks::{HookPayload, HookResult};
+use crate::hooks::{antigravity, common};
 use crate::instance_binding;
 use crate::instance_lifecycle as lifecycle;
 use crate::instances;
@@ -270,9 +270,9 @@ fn handle_sessionstart(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) ->
     let _ = db.rebind_instance_session(&instance_name, session_id);
 
     // agy fires PreInvocation before every model call, not just at process start.
-    // Once the instance is initialized on the same session, skip the setup
-    // side-effects below but refresh its bootstrap: agy's ephemeralMessage is
-    // not persisted in the conversation trajectory.
+    // Once the instance is initialized on the same session, skip the setup below.
+    // Injected steps stay in the conversation, so the bootstrap is repeated only
+    // after agy compacts it away.
     //
     // re-running set_status("listening","start") mid-turn would briefly clobber an
     // in-progress delivery status (e.g. "active:deliver:sender") set by the previous
@@ -284,10 +284,14 @@ fn handle_sessionstart(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) ->
     if already_bootstrapped {
         if let Some(inst) = instance.as_ref()
             && bootstrap::is_antigravity_tool(&inst.tool)
+            && payload
+                .transcript_path
+                .as_deref()
+                .is_some_and(|path| antigravity::bootstrap_compacted(std::path::Path::new(path)))
         {
-            let recurring = bootstrap::get_bootstrap(db, ctx, &instance_name, &inst.tool);
+            let bootstrap = bootstrap::get_bootstrap(db, ctx, &instance_name, &inst.tool);
             return HookResult::Allow {
-                additional_context: Some(recurring),
+                additional_context: Some(bootstrap),
                 system_message: None,
                 delivery_ack: None,
             };
@@ -609,7 +613,7 @@ fn get_handler(hook_name: &str) -> Option<fn(&HcomDb, &HcomContext, &HookPayload
 ///
 /// Gemini lifecycle hooks: `hookSpecificOutput.additionalContext`.
 /// Antigravity PreInvocation/PostInvocation (mapped from gemini-sessionstart, -beforeagent,
-/// -afteragent) use `injectSteps[*].ephemeralMessage` per agy hooks docs.
+/// -afteragent) use `injectSteps[*].systemMessage` per agy hooks docs.
 /// Antigravity PostToolUse (mapped from gemini-aftertool) cannot inject — must return `{}`,
 /// so additional_context from those handlers is dropped.
 /// Tool permission hooks: Antigravity uses flat `decision: deny` per agy-hooks.md.
@@ -634,7 +638,7 @@ fn serialize_hook_result(tool: &str, hook_name: &str, result: &HookResult) -> Op
                         return Some(serde_json::json!({}));
                     }
                     return Some(serde_json::json!({
-                        "injectSteps": [ { "ephemeralMessage": ctx } ]
+                        "injectSteps": [ { "systemMessage": { "systemMessage": ctx } } ]
                     }));
                 }
                 let event_name = match hook_name {
@@ -2887,7 +2891,7 @@ mod tests {
         // silently ignored. Only gemini-sessionstart, -beforeagent, -afteragent emit injection.
         let out = serialize_hook_result("antigravity", "gemini-beforeagent", &result).unwrap();
         assert_eq!(
-            out["injectSteps"][0]["ephemeralMessage"],
+            out["injectSteps"][0]["systemMessage"]["systemMessage"],
             "pending messages"
         );
         assert!(out.get("hookSpecificOutput").is_none());
@@ -3029,6 +3033,53 @@ mod tests {
         assert_eq!(cursor, 0);
         assert_eq!(db.get_unread_messages("vago").len(), 1);
         assert_eq!(db.get_unread_messages("vago")[0].event_id, Some(message_id));
+    }
+
+    /// agy keeps injected steps, so the bootstrap goes in once and again only
+    /// after a compaction (`CHECKPOINT`) drops it.
+    #[test]
+    fn test_antigravity_bootstrap_repeats_only_after_compaction() {
+        let (dir, db) = make_test_db();
+        insert_test_instance(&db, "vago", "antigravity");
+        db.rebind_session("sess-vago", "vago").unwrap();
+        db.conn()
+            .execute("UPDATE instances SET session_id = 'sess-vago'", [])
+            .unwrap();
+        let ctx = launched_ctx(&db, "vago");
+        let transcript = dir.path().join("transcript_full.jsonl");
+        let step = |kind: &str, content: &str| {
+            serde_json::json!({"type": kind, "content": content}).to_string() + "\n"
+        };
+        let bootstrap = step("SYSTEM_MESSAGE", "x\n[HCOM SESSION]\ny");
+        let checkpoint = step("CHECKPOINT", "{{ CHECKPOINT 0 }}");
+        let quoted = step("PLANNER_RESPONSE", "I see [HCOM SESSION] and CHECKPOINT");
+
+        let invoke = |steps: &[&str]| {
+            std::fs::write(&transcript, steps.concat()).unwrap();
+            let payload = HookPayload {
+                session_id: Some("sess-vago".to_string()),
+                transcript_path: Some(transcript.to_string_lossy().into_owned()),
+                hook_name: "gemini-sessionstart".to_string(),
+                tool: "antigravity".to_string(),
+                tool_name: String::new(),
+                tool_input: serde_json::Value::Null,
+                tool_result: String::new(),
+                notification_type: None,
+                raw: serde_json::Value::Null,
+            };
+            matches!(
+                handle_sessionstart(&db, &ctx, &payload),
+                HookResult::Allow { additional_context: Some(text), .. }
+                    if text.contains(crate::bootstrap::BOOTSTRAP_MARKER)
+            )
+        };
+
+        assert!(invoke(&[]), "first model call");
+        assert!(!invoke(&[&bootstrap]), "second model call");
+        assert!(!invoke(&[&bootstrap, &quoted]));
+        assert!(invoke(&[&bootstrap, &checkpoint]), "compacted");
+        assert!(invoke(&[&bootstrap, &checkpoint, &quoted]));
+        assert!(!invoke(&[&bootstrap, &checkpoint, &bootstrap]));
     }
 
     #[test]

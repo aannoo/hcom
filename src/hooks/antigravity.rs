@@ -1,6 +1,9 @@
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
+use crate::bootstrap::BOOTSTRAP_MARKER;
+use crate::transcript::antigravity::CHECKPOINT_TYPE;
+
 #[derive(Debug, thiserror::Error)]
 pub enum VerifyFailReason {
     #[error("hooks.json settings unreadable or empty")]
@@ -109,10 +112,42 @@ fn hook_sh_cmd(hcom_cmd: &str, subcmd: &str, fallback_json: &str) -> String {
     }
 }
 
-/// PreInvocation sessionstart: invoke hcom; idempotent via `name_announced`
-/// (bootstrap injection no-ops after first run, so re-firing per turn is safe).
+/// PreInvocation sessionstart: invoke hcom before every model call. Idempotent
+/// via `name_announced`: the bootstrap is injected once, then again only after
+/// [`bootstrap_compacted`].
 fn hook_sessionstart_cmd(hcom_cmd: &str) -> String {
     hook_sh_cmd(hcom_cmd, "gemini-sessionstart", "")
+}
+
+/// Whether agy compacted the conversation since hcom's bootstrap last entered it.
+///
+/// Compaction writes a `CHECKPOINT` step in place of everything before it.
+pub(crate) fn bootstrap_compacted(transcript: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(transcript) else {
+        return false;
+    };
+    let mut compacted = false;
+    for line in std::io::BufRead::lines(std::io::BufReader::new(file)).map_while(Result::ok) {
+        // Parsing every step of a long conversation before each model call would
+        // be wasteful; only these two kinds matter.
+        let checkpoint = line.contains(CHECKPOINT_TYPE);
+        if !checkpoint && !line.contains(BOOTSTRAP_MARKER) {
+            continue;
+        }
+        let Ok(step) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        match step.get("type").and_then(Value::as_str) {
+            Some(CHECKPOINT_TYPE) => compacted = true,
+            // The model and the user can quote the bootstrap; only an injected
+            // step counts.
+            Some("SYSTEM_MESSAGE" | "EPHEMERAL_MESSAGE") if line.contains(BOOTSTRAP_MARKER) => {
+                compacted = false;
+            }
+            _ => {}
+        }
+    }
+    compacted
 }
 
 /// Try to set up Antigravity hooks in `hooks.json`.
@@ -661,9 +696,11 @@ fn antigravity_cleanup_dirs() -> Vec<PathBuf> {
     crate::runtime_env::gemini_family_cleanup_dirs()
 }
 
-/// Build the list of `command(...)` rules for safe hcom commands.
+/// The allow-rules hcom needs: its safe commands, and its own folder, which
+/// agy's sandbox otherwise hides from those commands.
 fn antigravity_permission_rules() -> Vec<String> {
-    let mut rules = Vec::new();
+    let hcom_dir = crate::paths::hcom_dir();
+    let mut rules = vec![format!("write_file({})", hcom_dir.display())];
     for prefix in &["hcom", "uvx hcom"] {
         for cmd in crate::hooks::common::SAFE_HCOM_COMMANDS {
             rules.push(format!("command({} {})", prefix, cmd));
@@ -998,6 +1035,8 @@ mod tests {
             !allow.is_empty(),
             "hcom rules should be present after install"
         );
+        let own_folder = format!("write_file({})", crate::paths::hcom_dir().display());
+        assert!(allow.contains(&json!(own_folder)), "{allow:?}");
 
         // Remove hooks — should also strip hcom permissions
         assert!(remove_antigravity_hooks());

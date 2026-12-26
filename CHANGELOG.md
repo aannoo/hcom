@@ -28,7 +28,10 @@ UTC release dates from [PyPI](https://pypi.org/project/hcom/#history).
 
 ### Fixed
 
+- Fixed Antigravity repeating hcom's instructions before every model call, which added about 1,400 tokens to the context each time. They are now sent once, and again after a compaction.
+- Fixed the first `hcom send` of an Antigravity agent failing in Antigravity's sandbox. With `auto_approve` on, hcom adds a rule to Antigravity's settings that lets it write to `~/.hcom`.
 - Fixed Antigravity and Kimi asking whether to trust the folder with `auto_trust_workspace` on.
+- Fixed Antigravity transcripts missing tool calls, results, model and token usage, and showing Antigravity's own metadata as part of the prompt.
 - Fixed agents that were killed or crashed leaving the terminal in alternate screen, mouse reporting, bracketed paste, kitty keyboard or other modes they had switched on.
 - Fixed `hcom kill` reporting a failed close for agents launched in the current terminal when the configured terminal preset wasn't the one they ran in.
 - Fixed Ghostty launches on Linux, and auto-detection rejecting Ghostty when it has no usable launcher.

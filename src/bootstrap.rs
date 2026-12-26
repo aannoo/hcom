@@ -65,6 +65,9 @@ pub(crate) fn parse_excluded_parts(value: &str) -> Result<std::collections::Hash
     Ok(parts)
 }
 
+/// First line of every bootstrap; marks one in a conversation.
+pub(crate) const BOOTSTRAP_MARKER: &str = "[HCOM SESSION]";
+
 const IDENTITY_HEAD: &str = r#"[HCOM SESSION]
 You have access to the hcom cli communication tool.
 - Your name: {display_name}

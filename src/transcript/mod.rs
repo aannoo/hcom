@@ -5,6 +5,7 @@
 //! identity is kept separate from parser backend so aliases and shared formats
 //! cannot drift into a second tool registry.
 
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod copilot;
@@ -33,11 +34,12 @@ pub(crate) use opencode::TranscriptSearchMatch;
 /// Parser implementation used for a transcript format.
 ///
 /// This deliberately describes the backend rather than duplicating tool
-/// identity: Antigravity shares Claude's JSONL parser, while Kilo shares the
-/// OpenCode SQLite parser.
+/// identity: Qoder shares Claude's JSONL parser, while Kilo shares the OpenCode
+/// SQLite parser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TranscriptBackend {
     ClaudeJsonl,
+    AntigravityJsonl,
     GeminiJson,
     CodexJsonl,
     OpenCodeSqlite,
@@ -137,7 +139,7 @@ static TRANSCRIPT_PROFILES: &[TranscriptProfile] = &[
     },
     TranscriptProfile {
         tool: Tool::Antigravity,
-        backend: TranscriptBackend::ClaudeJsonl,
+        backend: TranscriptBackend::AntigravityJsonl,
         discovery: TranscriptDiscovery::GeminiTree,
     },
     TranscriptProfile {
@@ -251,6 +253,9 @@ pub fn read(
     let mut transcript = match backend {
         TranscriptBackend::ClaudeJsonl => {
             claude::parse_claude_jsonl_with_usage(path, opts.detailed)
+        }
+        TranscriptBackend::AntigravityJsonl => {
+            antigravity::parse_antigravity_jsonl_with_usage(path)
         }
         TranscriptBackend::GeminiJson => gemini::parse_gemini_json_with_usage(path),
         TranscriptBackend::CodexJsonl => codex::parse_codex_jsonl_with_usage(path, opts.detailed),
@@ -733,7 +738,7 @@ mod tests {
     #[test]
     fn identity_selects_shared_backends_without_duplicate_tool_enum() {
         assert_eq!(
-            backend_for_tool(Tool::Antigravity),
+            backend_for_tool(Tool::Qoder),
             Some(TranscriptBackend::ClaudeJsonl)
         );
         assert_eq!(
