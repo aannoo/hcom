@@ -38,7 +38,7 @@ UTC release dates from [PyPI](https://pypi.org/project/hcom/#history).
 - Fixed `hcom r` sending the original prompt again, or picking up the wrong conversation, after launch flags hcom didn't know [#189](https://github.com/aannoo/hcom/pull/189) — @tsavo-at-pieces.
 - Fixed agents launched with a prompt showing as listening while they worked or waited for an approval.
 - Fixed `hcom kill` failing with `No tracked PID` after `hcom start --as`.
-- Fixed `hcom kill` reporting a failed close for agents launched in the current terminal.
+- Fixed `hcom kill` sometimes taking 10 seconds longer, or reporting a failed close for agents launched in the current terminal.
 - Fixed killed or crashed agents leaving the terminal in alternate screen, mouse reporting or other modes.
 - Fixed a message wake being typed into text that `hcom term inject` had just entered [#214](https://github.com/aannoo/hcom/issues/214).
 - Fixed `hcom term inject <name> <text> --enter` reporting success when the text wasn't submitted.

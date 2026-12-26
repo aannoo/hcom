@@ -56,7 +56,7 @@ use std::os::unix::process::CommandExt;
 #[cfg(unix)]
 use std::process::{Child, Command, ExitStatus};
 #[cfg(unix)]
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, Ordering};
 #[cfg(unix)]
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -574,6 +574,25 @@ static SIGINT_RECEIVED: AtomicBool = AtomicBool::new(false);
 static SIGTERM_RECEIVED: AtomicBool = AtomicBool::new(false);
 #[cfg(unix)]
 static SIGHUP_RECEIVED: AtomicBool = AtomicBool::new(false);
+/// Write end of the proxy loop's wake pipe, or -1. A flag alone is missed for a
+/// whole poll timeout (10s) when the signal lands between the loop's flag check
+/// and its poll, or on another thread; a byte in the pipe ends the poll.
+#[cfg(unix)]
+static SIGNAL_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
+
+/// Set `flag` and wake the proxy loop. Runs in signal handlers, so only
+/// async-signal-safe calls, and errno is left as the interrupted code had it.
+#[cfg(unix)]
+fn raise(flag: &AtomicBool) {
+    flag.store(true, Ordering::Release);
+    let fd = SIGNAL_WAKE_FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        let errno = Errno::last_raw();
+        // A full pipe (EAGAIN) means a wake is already pending.
+        unsafe { libc::write(fd, [1u8].as_ptr().cast(), 1) };
+        Errno::set_raw(errno);
+    }
+}
 
 // Exit reason flag lives in `delivery` so the delivery loop compiles without
 // the PTY wrapper; the proxy sets it here.
@@ -582,22 +601,22 @@ use crate::delivery::EXIT_WAS_KILLED;
 
 #[cfg(unix)]
 pub extern "C" fn handle_sigwinch(_: libc::c_int) {
-    SIGWINCH_RECEIVED.store(true, Ordering::Release);
+    raise(&SIGWINCH_RECEIVED);
 }
 
 #[cfg(unix)]
 pub extern "C" fn handle_sigint(_: libc::c_int) {
-    SIGINT_RECEIVED.store(true, Ordering::Release);
+    raise(&SIGINT_RECEIVED);
 }
 
 #[cfg(unix)]
 pub extern "C" fn handle_sigterm(_: libc::c_int) {
-    SIGTERM_RECEIVED.store(true, Ordering::Release);
+    raise(&SIGTERM_RECEIVED);
 }
 
 #[cfg(unix)]
 extern "C" fn handle_sighup(_: libc::c_int) {
-    SIGHUP_RECEIVED.store(true, Ordering::Release);
+    raise(&SIGHUP_RECEIVED);
 }
 
 /// Configuration for the PTY proxy
@@ -657,7 +676,8 @@ pub struct Proxy {
     current_name: Arc<RwLock<String>>,
     /// Current status (shared with delivery thread, updated on status change)
     current_status: Arc<RwLock<String>>,
-    /// Read side used to interrupt the proxy poll when title state changes.
+    /// Read side used to interrupt the proxy poll when title state changes or a
+    /// signal arrives.
     title_notify_read: OwnedFd,
     /// Write side shared with the delivery thread's title wake callback.
     title_notify_write: Arc<OwnedFd>,
@@ -808,6 +828,7 @@ impl Proxy {
         let (title_notify_read, title_notify_write) = pipe().context("title notify pipe failed")?;
         set_nonblocking(&title_notify_read)?;
         set_nonblocking(&title_notify_write)?;
+        SIGNAL_WAKE_FD.store(title_notify_write.as_raw_fd(), Ordering::Release);
 
         Ok(Self {
             config,
@@ -1699,6 +1720,9 @@ impl Proxy {
 impl Drop for Proxy {
     fn drop(&mut self) {
         use crate::log::log_info;
+
+        // The pipe closes with this proxy; its fd number may be reused.
+        SIGNAL_WAKE_FD.store(-1, Ordering::Release);
 
         // Signal delivery thread to stop
         self.running.store(false, Ordering::Release);
