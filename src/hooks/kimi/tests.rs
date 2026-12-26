@@ -8,7 +8,7 @@ use crate::db::HcomDb;
 use crate::hooks::HookResult;
 use crate::hooks::common::commit_delivery_ack;
 use crate::hooks::test_helpers::isolated_test_env;
-use crate::shared::{ST_ACTIVE, ST_LISTENING};
+use crate::shared::{ST_ACTIVE, ST_BLOCKED, ST_LISTENING};
 use serial_test::serial;
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table};
 
@@ -120,28 +120,143 @@ fn merge_hooks_strips_stale_uvx_prefix_rows() {
 }
 
 #[test]
-fn permission_events_are_registered_and_dispatchable() {
-    // Both observation-only permission events must be (a) installed into
-    // config.toml via KIMI_HOOK_COMMANDS and (b) routable to a handler,
-    // else the blocked-on-approval status transition never fires.
-    for (event, suffix) in [
-        ("PermissionRequest", "kimi-permissionrequest"),
-        ("PermissionResult", "kimi-permissionresult"),
-    ] {
-        assert!(
-            KIMI_HOOK_COMMANDS.contains(&(event, suffix)),
-            "{event}/{suffix} must be in KIMI_HOOK_COMMANDS"
-        );
-        assert!(
-            get_handler(suffix).is_some(),
-            "{suffix} must resolve to a handler"
-        );
+fn every_installed_hook_is_routed_to_a_handler() {
+    // Tool::from_hook_name routes by the spec's list, dispatch by get_handler.
+    let mut routed = crate::tool::Tool::Kimi.hooks().to_vec();
+    let mut installed: Vec<&str> = KIMI_HOOK_COMMANDS.iter().map(|(_, name)| *name).collect();
+    routed.sort();
+    installed.sort();
+    assert_eq!(routed, installed);
+    for name in installed {
+        assert!(get_handler(name).is_some(), "{name}");
     }
-    // The spec's routing list (Tool::from_hook_name) must agree, or the
-    // installed hook command would never reach dispatch_kimi_hook.
-    let spec_names = crate::tool::Tool::Kimi.hooks();
-    assert!(spec_names.contains(&"kimi-permissionrequest"));
-    assert!(spec_names.contains(&"kimi-permissionresult"));
+}
+
+fn payload_with(
+    session_id: &str,
+    hook_name: &str,
+    raw: serde_json::Value,
+) -> crate::hooks::HookPayload {
+    crate::hooks::HookPayload {
+        raw,
+        ..kimi_payload(session_id, hook_name)
+    }
+}
+
+/// Runs one hook of `kima` and returns its result with her status after it.
+fn run_hook(db: &HcomDb, hook: &str, raw: serde_json::Value) -> (HookResult, (String, String)) {
+    let result = get_handler(hook).unwrap()(
+        db,
+        &ctx_with_process("pid-turn"),
+        &payload_with("sess-turn", hook, raw),
+    );
+    let (status, context) = db.get_status("kima").unwrap().unwrap();
+    (result, (status, context))
+}
+
+#[test]
+fn turns_that_end_without_stop_leave_the_agent_listening() {
+    for (hook, raw, context) in [
+        (
+            "kimi-interrupt",
+            serde_json::json!({"agent_id": "main"}),
+            "interrupted",
+        ),
+        (
+            "kimi-stopfailure",
+            serde_json::json!({"agent_id": "main", "error_type": "RateLimit", "error_message": "slow down"}),
+            "failure:RateLimit",
+        ),
+    ] {
+        let (_dir, db) = make_test_db();
+        seed_bound_kimi_instance(&db, "kima", "sess-turn", "pid-turn");
+        insert_unread_message(&db, "homo", "waits for the next turn");
+
+        let (result, status) = run_hook(&db, hook, raw);
+        assert_allow_no_delivery(result);
+        assert_eq!(status, (ST_LISTENING.into(), context.into()));
+        assert_eq!(db.get_unread_messages("kima").len(), 1, "{hook}");
+    }
+}
+
+#[test]
+fn a_subagent_neither_ends_the_turn_nor_takes_messages() {
+    let (_dir, db) = make_test_db();
+    seed_bound_kimi_instance(&db, "kima", "sess-turn", "pid-turn");
+    insert_unread_message(&db, "homo", "for kima herself");
+    let sub = serde_json::json!({"agent_id": "agent-0"});
+    for hook in ["kimi-stop", "kimi-interrupt", "kimi-stopfailure"] {
+        let (result, status) = run_hook(&db, hook, sub.clone());
+        assert_allow_no_delivery(result);
+        assert_eq!(status.0, "active", "{hook}");
+    }
+    let (result, _) = run_hook(&db, "kimi-stop", serde_json::json!({"agent_id": "main"}));
+    assert!(matches!(result, HookResult::Block { ref reason, .. } if reason.contains("herself")));
+
+    // In the background, after the main agent's turn.
+    db.set_status("kima", ST_LISTENING, "").unwrap();
+    let (_, status) = run_hook(&db, "kimi-pretooluse", sub);
+    assert_eq!(status.0, ST_LISTENING);
+}
+
+#[test]
+fn a_subagents_approval_blocks_then_restores_the_main_agent() {
+    let (_dir, db) = make_test_db();
+    seed_bound_kimi_instance(&db, "kima", "sess-turn", "pid-turn");
+    let main = serde_json::json!({"agent_id": "main"});
+    let sub = serde_json::json!({"agent_id": "agent-0", "decision": "approved"});
+    // Idle while a background subagent asks, twice over.
+    run_hook(&db, "kimi-stop", main.clone());
+    for (hook, expected) in [
+        ("kimi-permissionrequest", ST_BLOCKED),
+        ("kimi-permissionrequest", ST_BLOCKED),
+        ("kimi-permissionresult", ST_LISTENING),
+        ("kimi-permissionresult", ST_LISTENING),
+    ] {
+        assert_eq!(run_hook(&db, hook, sub.clone()).1.0, expected, "{hook}");
+    }
+    // Waiting for a foreground subagent: still its turn.
+    run_hook(&db, "kimi-userpromptsubmit", main);
+    run_hook(&db, "kimi-permissionrequest", sub.clone());
+    assert_eq!(run_hook(&db, "kimi-permissionresult", sub).1.0, ST_ACTIVE);
+}
+
+#[test]
+fn the_bootstrap_is_context_and_messages_are_shown() {
+    let (_dir, db) = make_test_db();
+    seed_bound_kimi_instance(&db, "kima", "sess-turn", "pid-turn");
+    let main = serde_json::json!({"agent_id": "main"});
+    let prompt = || match run_hook(&db, "kimi-userpromptsubmit", main.clone()) {
+        (
+            HookResult::Allow {
+                additional_context,
+                system_message,
+                ..
+            },
+            status,
+        ) => (additional_context, system_message, status),
+        (other, _) => panic!("{other:?}"),
+    };
+    // No SessionStart hook ran for this agent, so its first prompt announces it.
+    let (bootstrap, messages, status) = prompt();
+    assert!(bootstrap.unwrap().contains("kima"));
+    assert_eq!(messages, None);
+    assert_eq!(status, ("active".into(), "prompt".into()));
+
+    insert_unread_message(&db, "homo", "look here");
+    let (bootstrap, messages, _) = prompt();
+    assert_eq!(bootstrap, None);
+    assert!(messages.unwrap().contains("look here"));
+
+    // A compaction removes it from the conversation. A subagent's own does not.
+    run_hook(
+        &db,
+        "kimi-postcompact",
+        serde_json::json!({"agent_id": "agent-0"}),
+    );
+    assert_eq!(prompt().0, None);
+    run_hook(&db, "kimi-postcompact", main.clone());
+    assert!(prompt().0.unwrap().contains("kima"));
 }
 
 #[test]
@@ -438,12 +553,11 @@ fn userpromptsubmit_with_pending_delivers_and_acks() {
 
     let ack = match result {
         HookResult::Allow {
-            additional_context,
+            system_message,
             delivery_ack,
             ..
         } => {
-            let ctx = additional_context.expect("expected formatted delivery context");
-            assert!(ctx.contains("deliver me"));
+            assert!(system_message.unwrap().contains("deliver me"));
             delivery_ack.expect("expected deferred delivery ack")
         }
         _ => panic!("expected Allow with delivery"),
@@ -685,11 +799,20 @@ fn sessionstart_accepts_kimi_canonical_owner_and_migrates_placeholder() {
     db.upsert_notify_endpoint("temp", "pty", 51_234).unwrap();
     seed_bound_kimi_instance(&db, "kima", "sess-kimi", "pid-old");
 
-    assert_allow_no_delivery(handle_sessionstart(
-        &db,
-        &ctx_with_process("pid-kimi"),
-        &kimi_payload("sess-kimi", "kimi-sessionstart"),
-    ));
+    let start = || {
+        handle_sessionstart(
+            &db,
+            &ctx_with_process("pid-kimi"),
+            &kimi_payload("sess-kimi", "kimi-sessionstart"),
+        )
+    };
+    match start() {
+        HookResult::Allow {
+            additional_context, ..
+        } => assert!(additional_context.unwrap().contains("kima")),
+        other => panic!("{other:?}"),
+    }
+    assert_allow_no_delivery(start()); // announced once
 
     assert!(db.get_instance_full("temp").unwrap().is_none());
     let canonical = db.get_instance_full("kima").unwrap().unwrap();

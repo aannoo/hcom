@@ -26,10 +26,14 @@ UTC release dates from [PyPI](https://pypi.org/project/hcom/#history).
 - Made `--terminal <preset>` open that terminal for a single launch too, instead of running in the current one.
 - Made `auto_trust_workspace` cover Grok.
 - Made Codex read unread messages along with a prompt you type, as Claude does.
+- Hid hcom's instructions from the Kimi screen and transcript. Messages still show.
 - Approved hcom's own Copilot extension at launch, so Copilot no longer asks about it once per repository.
 
 ### Fixed
 
+- Fixed Kimi agents staying active for 10 seconds or more after Esc or a failed turn, which held back their messages.
+- Fixed a Kimi subagent that finished taking the main agent's messages and marking it as listening.
+- Fixed Kimi agents losing hcom's instructions after a compaction.
 - Fixed Antigravity repeating hcom's instructions before every model call, which added about 1,400 tokens to the context each time. They are now sent once, and again after a compaction.
 - Fixed most Grok agents starting without hcom's instructions or your `--rules` and `--system-prompt` settings. Sessions started without them stay that way when resumed; start a new agent.
 - Fixed forks of a Grok agent sending messages under the original agent's name.

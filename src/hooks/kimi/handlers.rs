@@ -22,6 +22,16 @@ fn resolve_instance(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) -> Op
     )
 }
 
+/// Kimi fires turn, tool and permission events inside subagents too, under the
+/// main agent's session id.
+fn from_subagent(payload: &HookPayload) -> bool {
+    payload
+        .raw
+        .get("agent_id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| id != "main")
+}
+
 /// Resolve a Kimi session's transcript file.
 ///
 /// Kimi stores each session's wire log at:
@@ -141,11 +151,19 @@ pub(crate) fn handle_sessionstart(
     crate::runtime_env::set_terminal_title(&instance_name);
     crate::relay::worker::try_spawn_worker();
 
-    // NOTE: bootstrap is intentionally NOT injected here. Kimi does not add
-    // SessionStart hook output to model context (it is an observation-only
-    // event), so bootstrapping happens on the first UserPromptSubmit instead
-    // (see handle_userpromptsubmit).
-    hook_noop()
+    // Kimi holds the first turn until this hook answers, and gives the context to
+    // the model without showing it.
+    let bootstrap = match db.get_instance_full(&instance_name) {
+        Ok(Some(instance)) => {
+            common::inject_bootstrap_once(db, ctx, &instance_name, &instance, "kimi")
+        }
+        _ => None,
+    };
+    HookResult::Allow {
+        additional_context: bootstrap,
+        system_message: None,
+        delivery_ack: None,
+    }
 }
 
 fn handle_userpromptsubmit(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) -> HookResult {
@@ -156,41 +174,19 @@ fn handle_userpromptsubmit(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload
     let instance_name = &instance.name;
     update_position(db, ctx, payload, instance_name);
 
-    // Bootstrap is delivered here, NOT at SessionStart: kimi only injects
-    // UserPromptSubmit hook output into model context — SessionStart output is
-    // not added to context (see kimi hooks docs). Prepend it to the first
-    // delivery so a launched agent learns it's on hcom.
-    //
-    // KNOWN LIMITATION (kimi 0.9.0): this makes the bootstrap *visible* — kimi
-    // wraps UserPromptSubmit output as a `<hook_result>` block in the turn,
-    // unlike codex/claude which inject it invisibly into the system prompt.
-    // Kimi has no per-instance invisible channel today: no `--system-prompt`
-    // flag, no `-c` config override, no `systemPrompt` config key, and AGENTS.md
-    // (its only invisible system-prompt source) loads from shared paths so it
-    // can't carry a per-instance name without polluting the workspace. Revisit
-    // and switch to an invisible launch-time injection (mirroring codex's
-    // developer_instructions path) if a future kimi release adds a system-prompt
-    // append flag or env var.
+    // Normally announced at SessionStart already. After a compaction, again.
     let bootstrap =
         common::inject_bootstrap_once(db, ctx, instance_name, &instance, &instance.tool);
     let pending = common::prepare_pending_messages(db, instance_name);
-
-    let additional_context = match (&bootstrap, &pending) {
-        (Some(boot), Some(p)) => Some(format!("{boot}\n\n{}", p.formatted)),
-        (Some(boot), None) => Some(boot.clone()),
-        (None, Some(p)) => Some(p.formatted.clone()),
-        (None, None) => None,
-    };
-
-    if let Some(additional_context) = additional_context {
-        return HookResult::Allow {
-            additional_context: Some(additional_context),
-            system_message: None,
-            delivery_ack: pending.map(|p| p.ack),
-        };
+    if pending.is_none() {
+        lifecycle::set_status(db, instance_name, ST_ACTIVE, "prompt", Default::default());
     }
-
-    hook_noop()
+    let (messages, delivery_ack) = pending.map(|p| (p.formatted, p.ack)).unzip();
+    HookResult::Allow {
+        additional_context: bootstrap,
+        system_message: messages,
+        delivery_ack,
+    }
 }
 
 fn handle_pretooluse(db: &HcomDb, _ctx: &HcomContext, payload: &HookPayload) -> HookResult {
@@ -199,6 +195,12 @@ fn handle_pretooluse(db: &HcomDb, _ctx: &HcomContext, payload: &HookPayload) -> 
         None => return hook_noop(),
     };
     let instance_name = &instance.name;
+
+    // A background subagent works on while the main agent idles. No Stop would
+    // follow to make the main agent listen again.
+    if from_subagent(payload) && instance.status == ST_LISTENING {
+        return hook_noop();
+    }
 
     crate::hooks::common::update_tool_status(
         db,
@@ -259,12 +261,24 @@ fn handle_permissionrequest(db: &HcomDb, ctx: &HcomContext, payload: &HookPayloa
 /// The payload's `decision` (`approved`/`rejected`/`cancelled`/`error`) drives a
 /// decision-aware context so a declined call isn't mislabeled as approved:
 /// `approved:<tool>` only when actually approved, `denied:<tool>` otherwise.
+///
+/// A background subagent can ask while the main agent idles. The dialog is on
+/// screen, so that blocks the agent too, but no Stop follows the answer: go back
+/// to listening here.
 fn handle_permissionresult(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) -> HookResult {
     let instance = match resolve_instance(db, ctx, payload) {
         Some(inst) => inst,
         None => return hook_noop(),
     };
     let instance_name = &instance.name;
+
+    if from_subagent(payload)
+        && db.last_unblocked_status(instance_name).as_deref() == Some(ST_LISTENING)
+    {
+        lifecycle::set_status(db, instance_name, ST_LISTENING, "", Default::default());
+        common::notify_hook_instance_with_db(db, instance_name);
+        return hook_noop();
+    }
 
     let decision = payload.raw.get("decision").and_then(Value::as_str);
     let verb = if decision == Some("approved") {
@@ -283,7 +297,63 @@ fn handle_permissionresult(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload
     hook_noop()
 }
 
+/// Esc ends the turn without Stop.
+fn handle_interrupt(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) -> HookResult {
+    end_turn(db, ctx, payload, "interrupted", "")
+}
+
+/// An error, such as a rejected request, ends the turn without Stop.
+fn handle_stopfailure(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) -> HookResult {
+    let field = |key: &str| payload.raw.get(key).and_then(Value::as_str);
+    let error = field("error_type").unwrap_or("unknown");
+    let detail = field("error_message").unwrap_or(error);
+    end_turn(db, ctx, payload, &format!("failure:{error}"), detail)
+}
+
+/// Compaction drops what hooks added to the conversation, the bootstrap too:
+/// announce the agent again with its next prompt.
+fn handle_postcompact(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) -> HookResult {
+    if !from_subagent(payload)
+        && let Some(instance) = resolve_instance(db, ctx, payload)
+    {
+        let mut updates = serde_json::Map::new();
+        updates.insert("name_announced".into(), json!(false));
+        instances::update_instance_position(db, &instance.name, &updates);
+    }
+    hook_noop()
+}
+
+fn end_turn(
+    db: &HcomDb,
+    ctx: &HcomContext,
+    payload: &HookPayload,
+    context: &str,
+    detail: &str,
+) -> HookResult {
+    if from_subagent(payload) {
+        return hook_noop();
+    }
+    if let Some(instance) = resolve_instance(db, ctx, payload) {
+        lifecycle::set_status(
+            db,
+            &instance.name,
+            ST_LISTENING,
+            context,
+            lifecycle::StatusUpdate {
+                detail,
+                ..Default::default()
+            },
+        );
+        common::notify_hook_instance_with_db(db, &instance.name);
+    }
+    hook_noop()
+}
+
 pub(crate) fn handle_stop(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) -> HookResult {
+    // Blocking a subagent's Stop would give it the main agent's messages.
+    if from_subagent(payload) {
+        return hook_noop();
+    }
     let instance = match resolve_instance(db, ctx, payload) {
         Some(inst) => inst,
         None => return hook_noop(),
@@ -388,6 +458,9 @@ pub(crate) fn get_handler(
         "kimi-permissionrequest" => Some(handle_permissionrequest),
         "kimi-permissionresult" => Some(handle_permissionresult),
         "kimi-stop" => Some(handle_stop),
+        "kimi-stopfailure" => Some(handle_stopfailure),
+        "kimi-interrupt" => Some(handle_interrupt),
+        "kimi-postcompact" => Some(handle_postcompact),
         "kimi-sessionend" => Some(handle_sessionend),
         "kimi-subagentstart" => Some(handle_subagentstart),
         "kimi-subagentstop" => Some(handle_subagentstop),
@@ -486,18 +559,22 @@ pub fn dispatch_kimi_hook(hook_name: &str) -> i32 {
     };
 
     let output = match result {
+        // Kimi shows `message` to the user, and `additionalContext` only to the
+        // model.
         HookResult::Allow {
-            additional_context: Some(ctx),
+            additional_context,
+            system_message,
             delivery_ack,
-            ..
-        } => Some((
-            json!({
-                "hookSpecificOutput": {
-                    "message": ctx,
-                }
-            }),
-            delivery_ack,
-        )),
+        } if additional_context.is_some() || system_message.is_some() => {
+            let mut output = serde_json::Map::new();
+            if let Some(context) = additional_context {
+                output.insert("additionalContext".into(), context.into());
+            }
+            if let Some(message) = system_message {
+                output.insert("message".into(), message.into());
+            }
+            Some((json!({ "hookSpecificOutput": output }), delivery_ack))
+        }
         HookResult::Block {
             reason,
             delivery_ack,

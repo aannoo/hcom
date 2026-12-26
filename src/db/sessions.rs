@@ -666,6 +666,20 @@ impl HcomDb {
         })
     }
 
+    /// The status this agent last reported other than `blocked`.
+    pub fn last_unblocked_status(&self, instance_name: &str) -> Option<String> {
+        self.conn
+            .query_row(
+                "SELECT json_extract(data, '$.status') FROM events
+                  WHERE type = 'status' AND instance = ?
+                    AND json_extract(data, '$.status') != 'blocked'
+                  ORDER BY id DESC LIMIT 1",
+                params![instance_name],
+                |row| row.get(0),
+            )
+            .ok()
+    }
+
     /// Delete all process bindings for an instance.
     pub fn delete_process_bindings_for_instance(&self, instance_name: &str) -> Result<()> {
         self.conn.execute(

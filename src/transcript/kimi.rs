@@ -110,7 +110,7 @@ pub fn parse_kimi_wire_jsonl_with_usage(path: &Path, detailed: bool) -> Result<T
                     exchanges.push(build_exchange(t, position, detailed));
                 }
                 cur = Some(Turn {
-                    user: extract_content_text(v.get("input")),
+                    user: prompt_text(v.get("input")),
                     ..Default::default()
                 });
             }
@@ -258,6 +258,32 @@ fn build_exchange(t: Turn, position: usize, detailed: bool) -> Exchange {
     }
 }
 
+/// What the user or hcom said in a prompt. Kimi puts the text of
+/// UserPromptSubmit hooks in front of the typed text, which for a delivery is
+/// only the `<hcom>` trigger. The model alone sees hcom's bootstrap.
+fn prompt_text(input: Option<&Value>) -> String {
+    let Some(Value::Array(parts)) = input else {
+        return extract_content_text(input);
+    };
+    let texts = parts
+        .iter()
+        .filter_map(|p| p.get("text").and_then(Value::as_str));
+    let mut texts: Vec<String> = texts
+        .filter(|text| !(text.starts_with("<hook_result") && is_bootstrap(text)))
+        .map(unwrap_hook_result)
+        .filter(|text| !text.is_empty())
+        .collect();
+    if texts.len() > 1 {
+        texts.retain(|text| text != "<hcom>");
+    }
+    texts.join("\n")
+}
+
+/// A message can quote the bootstrap; only the bootstrap opens with its tag.
+fn is_bootstrap(hook_result: &str) -> bool {
+    unwrap_hook_result(hook_result).starts_with("<hcom_system_context>")
+}
+
 /// Strip the `<hook_result hook_event="…">…</hook_result>` wrapper that kimi
 /// puts around UserPromptSubmit hook deliveries, leaving the inner message.
 fn unwrap_hook_result(text: &str) -> String {
@@ -277,6 +303,7 @@ fn unwrap_hook_result(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bootstrap::BOOTSTRAP_MARKER;
     use std::io::Write;
 
     fn turn_prompt(text: &str) -> String {
@@ -397,6 +424,39 @@ mod tests {
         assert_eq!(ex.len(), 1);
         assert_eq!(ex[0].user, "<hcom>[request #1] bigboss → me: ping</hcom>");
         assert_eq!(ex[0].action, "pong");
+    }
+
+    #[test]
+    fn a_prompt_shows_hook_messages_but_not_the_bootstrap() {
+        let hook = |text: &str| {
+            json!({"type": "text",
+                   "text": format!("<hook_result hook_event=\"UserPromptSubmit\">\n{text}\n</hook_result>"),
+                   "meta": {"source": "user prompt submit hook"}})
+        };
+        let bootstrap = hook(&format!(
+            "<hcom_system_context>\n{BOOTSTRAP_MARKER}\nYour name: kima"
+        ));
+        let message = hook("<hcom>[inform #1] bigboss → kima: what is [HCOM SESSION]?</hcom>");
+        let typed = |text: &str| json!({"type": "text", "text": text});
+        let prompt = |parts: &[&Value]| {
+            json!({"type": "turn.prompt", "input": parts, "origin": {"kind": "user"}}).to_string()
+        };
+        let jsonl = make_temp_jsonl(&[
+            prompt(&[&bootstrap, &message, &typed("<hcom>")]),
+            prompt(&[&bootstrap, &typed("fix the bug")]),
+            prompt(&[&typed("<hcom>")]),
+        ]);
+
+        let ex = parse_kimi_wire_jsonl(jsonl.path(), 10, false).unwrap();
+        let users: Vec<&str> = ex.iter().map(|e| e.user.as_str()).collect();
+        assert_eq!(
+            users,
+            [
+                "<hcom>[inform #1] bigboss → kima: what is [HCOM SESSION]?</hcom>",
+                "fix the bug",
+                "<hcom>"
+            ]
+        );
     }
 
     #[test]
