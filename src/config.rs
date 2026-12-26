@@ -1075,17 +1075,20 @@ fn pane_identity_env_vars_from_path(
 /// Returns None if the name matches neither a TOML preset nor a built-in preset.
 pub fn get_merged_preset(name: &str) -> Option<MergedPreset> {
     let toml_path = paths::config_toml_path();
-    let toml_preset = load_toml_presets(&toml_path).and_then(|presets| {
-        let table = presets.as_table()?;
-        let val = table
-            .get(name)
+    let presets = load_toml_presets(&toml_path);
+    let lookup = |key: &str| {
+        let table = presets.as_ref()?.as_table()?;
+        table
+            .get(key)
             .or_else(|| {
                 table
                     .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
                     .map(|(_, v)| v)
             })?
-            .as_table()?;
+            .as_table()
+    };
+    let toml_preset = lookup(name).and_then(|val| {
         let open_result = val.get("open").map(toml_val_to_argv).transpose();
         let close_result = val.get("close").map(toml_val_to_argv).transpose();
         match (open_result, close_result) {
@@ -1108,6 +1111,7 @@ pub fn get_merged_preset(name: &str) -> Option<MergedPreset> {
                     .get("pane_id_env")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string()),
+                close_on_exit: val.get("close_on_exit").and_then(|v| v.as_bool()),
             }),
         }
     });
@@ -1165,6 +1169,20 @@ pub fn get_merged_preset(name: &str) -> Option<MergedPreset> {
                 pane_id_env: t
                     .and_then(|t| t.pane_id_env.clone())
                     .or_else(|| b_pane_env.map(|s| s.to_string())),
+                // Smart presets resolve to concrete variants before launch.
+                // Inherit only this flag, including when there is no variant table.
+                close_on_exit: t
+                    .and_then(|t| t.close_on_exit)
+                    .or_else(|| {
+                        let (parent, variant) = name.split_once('-')?;
+                        if !matches!(parent, "kitty" | "wezterm")
+                            || !matches!(variant, "window" | "tab" | "split")
+                        {
+                            return None;
+                        }
+                        lookup(parent)?.get("close_on_exit")?.as_bool()
+                    })
+                    .unwrap_or(false),
             })
         }
     }
@@ -1236,6 +1254,7 @@ struct TomlPresetFields {
     open: Option<Vec<String>>,
     close: Option<Vec<String>>,
     pane_id_env: Option<String>,
+    close_on_exit: Option<bool>,
 }
 
 /// Fully merged terminal preset (TOML + built-in), as argument vectors.
@@ -1252,6 +1271,8 @@ pub struct MergedPreset {
     pub binary: Option<String>,
     pub app_name: Option<String>,
     pub pane_id_env: Option<String>,
+    /// Close the window when the tool exits instead of leaving a shell.
+    pub close_on_exit: bool,
 }
 
 impl MergedPreset {
@@ -2433,6 +2454,28 @@ pane_id_env = "MYTERM_PANE_ID"
         assert!(vars.contains("HERDR_PANE_ID"));
         assert!(vars.contains("KITTY_WINDOW_ID"));
         assert!(vars.contains("MYTERM_PANE_ID"));
+    }
+
+    #[test]
+    #[serial]
+    fn test_merged_preset_close_on_exit_is_opt_in() {
+        let (_dir, hcom_dir, _home, _guard) = isolated_test_env();
+        std::fs::write(
+            hcom_dir.join("config.toml"),
+            r#"
+[terminal.presets.closing]
+open = "myterm spawn -- bash {script}"
+close_on_exit = true
+
+[terminal.presets.plain]
+open = "myterm spawn -- bash {script}"
+"#,
+        )
+        .unwrap();
+
+        assert!(get_merged_preset("closing").unwrap().close_on_exit);
+        assert!(!get_merged_preset("plain").unwrap().close_on_exit);
+        assert!(!get_merged_preset("kitty").unwrap().close_on_exit);
     }
 
     #[test]
