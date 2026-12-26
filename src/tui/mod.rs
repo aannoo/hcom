@@ -277,6 +277,24 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
+    fn tui_theme_load_leaves_existing_env_untouched() {
+        use crate::hooks::test_helpers::{EnvVarGuard, isolated_test_env};
+
+        let (_dir, hcom_dir, _home, _guard) = isolated_test_env();
+        let env = hcom_dir.join("env");
+        let original = "# Keep this comment\nDEMO_SETTING=keep-me\n";
+        std::fs::write(&env, original).unwrap();
+        let _fg = EnvVarGuard::set("HCOM_TUI_FG", "#123456");
+
+        let mut app = App::new();
+        assert_eq!(std::fs::read_to_string(&env).unwrap(), original);
+        assert!(!hcom_dir.join("config.toml").exists());
+        let frame = render_once(&mut app);
+        assert_eq!(frame[(0, 0)].fg, Color::Rgb(18, 52, 86));
+    }
+
+    #[test]
     fn tui_theme_keeps_terminal_defaults_until_selected() {
         let mut app = make_test_app(Rc::new(Cell::new(0)));
         let mut config = crate::config::HcomConfig::default();

@@ -35,7 +35,10 @@ impl Default for App {
 impl App {
     pub fn new() -> Self {
         let mut app = Self::with_source(data::create_data_source(), Some(RpcClient::start()));
-        app.theme = Theme::from_config(&crate::config::HcomConfig::load(None));
+        // Reading the dashboard palette must not initialize missing config files.
+        let (values, _) = crate::config::read_toml_values(&crate::paths::config_toml_path());
+        let (config, _) = crate::config::HcomConfig::load_from_sources(&values, None);
+        app.theme = Theme::from_config(&config);
         app
     }
 
