@@ -43,6 +43,7 @@ UTC release dates from [PyPI](https://pypi.org/project/hcom/#history).
 - Fixed OpenCode agents that work in a subdirectory no longer receiving messages after about an hour, and subagents taking over the agent's name.
 - Fixed OpenCode, Kilo, Pi and OMP agents becoming unreachable after `hcom start --as`.
 - Fixed `hcom kill` failing with `No tracked PID` after `hcom start --as`, in every tool.
+- Fixed hcom commands run inside Kilo being taken for OpenCode's, and inside OMP for Claude's, so `hcom start --as` could refuse a name or show the wrong tool.
 - Fixed Copilot being sent the same dropped prompt again and again; retries now back off.
 - Fixed Qoder agents staying active after a failed turn, which held back their messages.
 - Fixed resuming a Grok agent started with `--always-approve` sending its original prompt again.

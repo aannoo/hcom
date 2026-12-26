@@ -1974,7 +1974,10 @@ pub static OMP: IntegrationSpec = IntegrationSpec {
     },
     instance_state_env: &[],
     detection: DetectionSpec {
-        markers: &[EnvPredicate::equals("HCOM_OMP", "1")],
+        markers: &[
+            EnvPredicate::equals("OMPCODE", "1"),
+            EnvPredicate::equals("HCOM_OMP", "1"),
+        ],
         clear_for_child: &["PI_CODING_AGENT", "PI_CODING_AGENT_SESSION_DIR"],
     },
     hooks: HooksSpec {
