@@ -351,7 +351,7 @@ fn delete_true_placeholder_instance(db: &HcomDb, placeholder_name: &str) {
 /// `launch_context` (pane_id) are written once at spawn under the launch name
 /// (`src/pty/mod.rs`); without migrating them, `hcom kill <canonical>` finds no pid
 /// and can't close the terminal pane.
-fn migrate_placeholder_runtime_state(
+pub(crate) fn migrate_runtime_state(
     db: &HcomDb,
     canonical_name: &str,
     placeholder_data: Option<&InstanceRow>,
@@ -404,7 +404,7 @@ fn delete_true_placeholder_if_migrated(
     if is_true_launch_placeholder(placeholder_data) {
         // Move pid/launch_context to the canonical row before dropping the placeholder
         // so the restored agent stays killable and its pane closeable.
-        if migrate_placeholder_runtime_state(db, canonical_name, placeholder_data) {
+        if migrate_runtime_state(db, canonical_name, placeholder_data) {
             delete_true_placeholder_instance(db, placeholder_name);
             return true;
         }
@@ -449,7 +449,7 @@ fn retire_switched_identity(
     new_name: &str,
     old_data: Option<&InstanceRow>,
 ) -> bool {
-    if !migrate_placeholder_runtime_state(db, new_name, old_data) {
+    if !migrate_runtime_state(db, new_name, old_data) {
         return false;
     }
     if let Err(e) = db.clear_instance_pid(name) {
