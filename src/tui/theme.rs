@@ -51,20 +51,21 @@ pub struct Theme {
 
 impl Theme {
     pub fn from_config(config: &HcomConfig) -> Self {
-        let color = |s: &str| parse_tui_color(s).map(|(r, g, b)| Color::Rgb(r, g, b));
-        let (fg, bg) = match config.theme.as_str() {
-            "light" => (
-                Some(light_foreground(palette::FG)),
-                Some(Color::Rgb(247, 248, 252)),
-            ),
-            "dark" => (Some(palette::FG), Some(palette::BG)),
-            _ => (None, None),
+        let rgb = |(r, g, b)| Color::Rgb(r, g, b);
+        let background = parse_tui_color(&config.tui_bg);
+        let (light, default_bg) = match config.theme.as_str() {
+            "light" => (true, Some(Color::Rgb(247, 248, 252))),
+            "dark" => (false, Some(palette::BG)),
+            _ => (background.is_some_and(is_light_background), None),
         };
-        Self {
-            light: config.theme == "light",
-            fg: color(&config.tui_fg).or(fg),
-            bg: color(&config.tui_bg).or(bg),
-        }
+        let bg = background.map(rgb).or(default_bg);
+        let default_fg = match bg {
+            None => None,
+            Some(_) if light => Some(light_foreground(palette::FG)),
+            Some(_) => Some(palette::FG),
+        };
+        let fg = parse_tui_color(&config.tui_fg).map(rgb).or(default_fg);
+        Self { light, fg, bg }
     }
 
     /// Resolve the palette once widgets (including Clear) have finished painting.
@@ -184,6 +185,21 @@ impl Theme {
     }
 }
 
+/// Choose the palette with the higher contrast against a custom background.
+/// The two text colors (#c0caf5 and #26304c) have equal contrast at an
+/// sRGB relative luminance of approximately 0.179.
+fn is_light_background((r, g, b): (u8, u8, u8)) -> bool {
+    let linear = |channel: u8| {
+        let c = f64::from(channel) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b) > 0.179
+}
+
 fn light_foreground(color: Color) -> Color {
     use Color::Rgb;
     match color {
@@ -229,6 +245,36 @@ mod tests {
     use ratatui::layout::Rect;
 
     #[test]
+    fn custom_background_selects_a_readable_palette_unless_theme_is_explicit() {
+        let light_fg = Color::Rgb(38, 48, 76);
+        let light_blue = Color::Rgb(26, 76, 167);
+        for (mode, bg, fg, accent) in [
+            ("", "#ffffff", light_fg, light_blue),
+            ("", "#fff8e0", light_fg, light_blue),
+            ("", "#00ff00", light_fg, light_blue),
+            ("", "#0000ff", palette::FG, palette::BLUE),
+            ("", "#101020", palette::FG, palette::BLUE),
+            ("dark", "#ffffff", palette::FG, palette::BLUE),
+            ("light", "#101020", light_fg, light_blue),
+        ] {
+            let theme = Theme::from_config(&HcomConfig {
+                theme: mode.into(),
+                tui_bg: bg.into(),
+                ..Default::default()
+            });
+            let mut buf = Buffer::empty(Rect::new(0, 0, 3, 1));
+            buf[(1, 0)].set_fg(palette::FG);
+            buf[(2, 0)].set_fg(palette::BLUE);
+            theme.apply(&mut buf);
+            assert_eq!(buf[(0, 0)].fg, fg, "{mode} on {bg}");
+            assert_eq!(buf[(1, 0)].fg, fg);
+            assert_eq!(buf[(2, 0)].fg, accent);
+            let (r, g, b) = parse_tui_color(bg).unwrap();
+            assert!(buf.content.iter().all(|c| c.bg == Color::Rgb(r, g, b)));
+        }
+    }
+
+    #[test]
     fn foreground_override_only_applies_on_the_default_background() {
         for mode in ["", "dark", "light"] {
             let theme = Theme::from_config(&HcomConfig {
@@ -250,7 +296,7 @@ mod tests {
                 theme.apply(&mut buf);
 
                 assert_eq!(buf[(0, 0)].fg, Color::Rgb(40, 44, 67));
-                let expected = if mode == "light" {
+                let expected = if mode != "dark" {
                     Color::Rgb(38, 48, 76)
                 } else {
                     palette::FG

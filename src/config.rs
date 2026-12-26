@@ -342,7 +342,7 @@ pub struct HcomConfig {
     /// `{icon} name [tool]` only, `"off"` leaves the tool's own title untouched.
     /// See [`crate::shared::TitleMode`].
     pub title_mode: String,
-    /// Empty keeps the original dark palette on the terminal's background.
+    /// Empty follows a custom background, or keeps the original terminal defaults.
     pub theme: String,
     pub tui_fg: String,
     pub tui_bg: String,

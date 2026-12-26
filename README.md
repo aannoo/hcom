@@ -298,7 +298,7 @@ hcom config -i <name> <key> <value>   # per-agent override at runtime
 | `auto_subscribe` | Event subscription presets: `collision`, `created`, `stopped`, `blocked` |
 | `name_export` | Export instance name to a custom env var |
 | `title_mode` | Terminal/tab title behavior: `combined` (default), `label`, or `off` |
-| `theme` | TUI palette and background: `dark` or `light`. Unset keeps the dark palette on your terminal's background. |
+| `theme` | TUI palette and background, either `dark` or `light`. With no theme or custom background, the dark palette uses your terminal's background. |
 | `tui_fg` / `tui_bg` | Override the TUI's main text and background colors with `#RRGGBB` values |
 | `terminal` | Where new agent windows open (`hcom config terminal --info`) |
 | `timeout` | Idle timeout for headless Claude (seconds) |
@@ -307,7 +307,7 @@ hcom config -i <name> <key> <value>   # per-agent override at runtime
 
 #### TUI colors
 
-The dashboard reads colors at startup. Choose a theme, then optionally override either color. Status colors, selections, and search highlights follow the theme.
+The dashboard reads colors at startup. If you set only `tui_bg`, it chooses the light or dark palette for better contrast. You can also choose a theme and override either color. Status colors, selections, and search highlights follow the palette.
 
 ```bash
 hcom config theme light

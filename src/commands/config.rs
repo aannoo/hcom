@@ -1482,10 +1482,11 @@ HCOM_THEME - TUI dashboard theme
 
   hcom config theme light
   hcom config theme dark
-  hcom config theme --unset    # dark palette on the terminal's background (default)
+  hcom config theme --unset    # choose the palette from tui_bg, if set
   HCOM_THEME=light hcom        # one launch
 
-The dashboard reads the theme at startup. Both dark and light set a background.
+Without a theme or tui_bg, the dashboard uses the dark palette on the terminal background.
+Both dark and light set a background at startup.
 Custom tui_fg and tui_bg colors override the theme until you clear them with --unset.",
         ),
 
@@ -1502,7 +1503,10 @@ HCOM_TUI_FG - Override the TUI foreground color (#RRGGBB)
 HCOM_TUI_BG - Override the TUI background color (#RRGGBB)
 
   hcom config tui_bg \"#ffffff\"
-  hcom config tui_bg --unset   # use the theme's background",
+  hcom config tui_bg --unset   # use the theme's background
+
+With no explicit theme, the dashboard picks the light or dark palette for this
+background. An explicit theme or tui_fg still takes precedence.",
         ),
 
         "HCOM_NAME_EXPORT" => Some(
