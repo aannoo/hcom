@@ -487,9 +487,9 @@ fn parse_timestamp(s: &str) -> Result<String, String> {
     if b.len() >= 10
         && b[4] == b'-'
         && b[7] == b'-'
-        && s[..4].parse::<u16>().is_ok()
-        && s[5..7].parse::<u8>().is_ok()
-        && s[8..10].parse::<u8>().is_ok()
+        && [0..4, 5..7, 8..10]
+            .into_iter()
+            .all(|r| b[r].iter().all(u8::is_ascii_digit))
     {
         Ok(s.to_string())
     } else {
@@ -1076,6 +1076,12 @@ mod tests {
             ..Default::default()
         };
         assert!(args.has_filters());
+    }
+
+    #[test]
+    fn test_parse_timestamp_rejects_non_ascii_without_panicking() {
+        assert!(parse_timestamp("2026-01-0\u{e9}").is_err());
+        assert!(parse_timestamp("2026-0\u{e9}-01").is_err());
     }
 
     #[test]
