@@ -942,6 +942,7 @@ static KIMI_RESUME_FLAGS: ArgFlags = ArgFlags {
 static VIBE_RESUME_FLAGS: ArgFlags = ArgFlags {
     value: &[
         "--workdir",
+        "--session-id",
         "--model",
         "--thinking",
         "--agent",
@@ -951,9 +952,15 @@ static VIBE_RESUME_FLAGS: ArgFlags = ArgFlags {
         "--add-dir",
     ],
     multi_value: &["--resume", "--worktree"],
-    subcommands: &["mcp", "config", "help", "update"],
+    subcommands: &["mcp", "config", "logout", "help", "update"],
     boolean: &["--continue", "--auto-approve", "--smart-approve", "--trust"],
-    drop: &["--resume", "--continue", "--workdir", "--worktree"],
+    drop: &[
+        "--resume",
+        "--continue",
+        "--session-id",
+        "--workdir",
+        "--worktree",
+    ],
     repeatable: &["--enabled-tools", "--disabled-tools", "--add-dir"],
     aliases: &[("-c", "--continue"), ("--yolo", "--auto-approve")],
     positional_prompt: true,

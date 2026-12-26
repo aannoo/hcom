@@ -195,6 +195,11 @@ pub(crate) const VIBE_REJECTED_ARGS: &[RejectedArg] = &[
         kind: RejectedArgKind::RootSubcommand,
     },
     RejectedArg {
+        token: "logout",
+        reason: "signs out of Vibe and exits",
+        kind: RejectedArgKind::RootSubcommand,
+    },
+    RejectedArg {
         token: "update",
         reason: "checks for an update and exits",
         kind: RejectedArgKind::RootSubcommand,
@@ -444,6 +449,7 @@ mod tests {
         assert_eq!(errors(&["--", "-p"]), 0);
         // A root subcommand still counts from the first token only.
         assert_eq!(errors(&["config"]), 1);
+        assert_eq!(errors(&["logout"]), 1);
         assert_eq!(errors(&["--", "config"]), 0);
     }
 

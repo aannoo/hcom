@@ -2861,6 +2861,17 @@ mod tests {
         );
     }
 
+    /// Vibe refuses `--session-id` next to `--resume`.
+    #[test]
+    fn test_merge_resume_args_vibe_drops_the_launch_session_id() {
+        let merged = merge_resume_args(
+            Tool::Vibe,
+            &s(&["--session-id", "sid-1", "--agent", "lean", "fix the bug"]),
+            &s(&["--resume", "sid-1"]),
+        );
+        assert_eq!(merged, s(&["--resume", "sid-1", "--agent", "lean"]));
+    }
+
     /// cwd/worktree selectors are owned by the launcher (snapshot dir or --dir),
     /// so a stale --workspace / -w must be stripped and not fight the recovered
     /// cwd. --continue and the prompt are also dropped.
