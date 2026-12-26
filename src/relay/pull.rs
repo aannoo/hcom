@@ -839,6 +839,8 @@ pub(crate) fn insert_remote_event(
             }
         }
 
+        localize_reply(db, obj, short_id, own_short_id);
+
         // Store relay origin
         obj.insert(
             "_relay".to_string(),
@@ -937,15 +939,35 @@ fn localize_name(name: &str, origin_short_id: &str, own_short_id: &str) -> Strin
     }
 }
 
+/// Map a reply reference from the origin device's event IDs into ours: bare IDs
+/// are the origin's own events, and IDs carrying our suffix become bare.
+/// `reply_to_local` is the origin's row number, so look up ours, or drop it when
+/// we don't have the message. Request watches match on it.
+fn localize_reply(
+    db: &HcomDb,
+    data: &mut serde_json::Map<String, Value>,
+    origin_short_id: &str,
+    own_short_id: &str,
+) {
+    data.remove("reply_to_local");
+    let Some(reply_to) = data.get("reply_to").and_then(|v| v.as_str()) else {
+        return;
+    };
+    let reply_to = localize_name(reply_to.trim(), origin_short_id, own_short_id);
+    if let Some(local_id) = crate::commands::send::resolve_reply_to_local(db, &reply_to) {
+        data.insert("reply_to_local".to_string(), Value::from(local_id));
+    }
+    data.insert("reply_to".to_string(), Value::String(reply_to));
+}
+
 /// Strip own device suffix from a name (case-insensitive).
 /// e.g. "nuvi:RIVA" with own_short_id="RIVA" → "nuvi"
 fn strip_device_suffix(name: &str, own_short_id: &str) -> String {
-    let suffix = format!(":{}", own_short_id);
-    if name.len() > suffix.len() && name[name.len() - suffix.len()..].eq_ignore_ascii_case(&suffix)
-    {
-        name[..name.len() - suffix.len()].to_string()
-    } else {
-        name.to_string()
+    match name.rsplit_once(':') {
+        Some((base, suffix)) if !base.is_empty() && suffix.eq_ignore_ascii_case(own_short_id) => {
+            base.to_string()
+        }
+        _ => name.to_string(),
     }
 }
 
@@ -1001,6 +1023,96 @@ mod tests {
             &db, "remote", "PEER", &events, 0.0, "SELF"
         ));
         assert_eq!(event_cursor(&db, "remote"), 2);
+    }
+
+    /// Reply references arrive in the sender's event IDs. Taken as ours, they
+    /// name unrelated events and cancel the wrong request watch.
+    #[test]
+    #[serial]
+    fn imported_reply_points_at_our_event() {
+        let (_dir, _hcom_dir, _home, _guard) = isolated_test_env();
+        let db = HcomDb::open().unwrap();
+        let request = json!({"from": "luna", "text": "q", "intent": "request"});
+        let first = db
+            .insert_event_row("message", "luna", &request, None)
+            .unwrap();
+        let second = db
+            .insert_event_row("message", "luna", &request, None)
+            .unwrap();
+        for id in [first, second] {
+            crate::db::subscriptions::create_request_watches(
+                &db,
+                "luna",
+                id,
+                &["nova:PEER".to_string()],
+            );
+        }
+        let watched = |id: i64| {
+            db.kv_get(&format!("events_sub:reqwatch-{id}-nova:PEER"))
+                .unwrap()
+                .is_some()
+        };
+        // The replier's row for `first` happens to be numbered like our `second`.
+        let reply = |id: i64, reply_to: &str| {
+            json!({"id": id, "type": "message", "instance": "nova", "data": {
+                "from": "nova", "text": "a", "scope": "mentions",
+                "delivered_to": ["luna:SELF"],
+                "reply_to": reply_to, "reply_to_local": second,
+            }})
+        };
+        let imported = |remote_id: i64| -> (i64, Value) {
+            let (id, raw): (i64, String) = db
+                .conn()
+                .query_row(
+                    "SELECT id, data FROM events WHERE json_extract(data, '$._relay.id') = ?",
+                    [remote_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            (id, serde_json::from_str(&raw).unwrap())
+        };
+
+        let ours = format!("{first}:SELF");
+        assert!(import_remote_events(
+            &db,
+            "remote",
+            "PEER",
+            &[reply(500, &ours)],
+            0.0,
+            "SELF"
+        ));
+        let (reply_row, data) = imported(500);
+        assert_eq!(data["reply_to"], first.to_string());
+        assert_eq!(data["reply_to_local"], first);
+        assert!(!watched(first), "the answered request is settled");
+        assert!(watched(second), "the other request still waits");
+
+        // A bare ID is the sender's own event: found when we imported it,
+        // otherwise linked to nothing.
+        assert!(import_remote_events(
+            &db,
+            "remote",
+            "PEER",
+            &[reply(501, "500"), reply(502, "7")],
+            0.0,
+            "SELF"
+        ));
+        let (_, data) = imported(501);
+        assert_eq!(data["reply_to"], "500:PEER");
+        assert_eq!(data["reply_to_local"], reply_row);
+        let (_, data) = imported(502);
+        assert_eq!(data["reply_to"], "7:PEER");
+        assert!(data.get("reply_to_local").is_none());
+    }
+
+    #[test]
+    fn strip_device_suffix_takes_only_our_suffix() {
+        assert_eq!(strip_device_suffix("nuvi:RIVA", "RIVA"), "nuvi");
+        assert_eq!(strip_device_suffix("nuvi:riva", "RIVA"), "nuvi");
+        // The last five bytes start inside a character: must not panic.
+        for name in ["nuvi:BOXE", "nuvi", ":RIVA", "1:ééé"] {
+            assert_eq!(strip_device_suffix(name, "RIVA"), name);
+        }
     }
 
     fn fixture_psk() -> [u8; 32] {
