@@ -74,6 +74,8 @@ conpty-assets = "=0.1.1"
 
 [dev-dependencies]
 serial_test = "3"
+# commit_hook, used by unit tests that count write-lock acquisitions
+rusqlite = { version = "0.40.2", features = ["hooks"] }
 
 [profile.release]
 opt-level = 3

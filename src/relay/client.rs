@@ -261,7 +261,7 @@ impl MqttRelay {
         // on each tick if the previous open failed — otherwise a transient DB
         // open failure at startup would leave the worker forever heartbeat-less,
         // which derive_relay_health would (correctly) report as Starting.
-        let mut hb_db: Option<HcomDb> = HcomDb::open().ok();
+        let mut hb_db: Option<HcomDb> = open_heartbeat_db();
         let mut last_heartbeat: Option<Instant> = None;
 
         // Initial subscribe
@@ -272,7 +272,7 @@ impl MqttRelay {
         loop {
             if last_heartbeat.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
                 if hb_db.is_none() {
-                    hb_db = HcomDb::open().ok();
+                    hb_db = open_heartbeat_db();
                 }
                 let heartbeat_ok = if let Some(ref mut db) = hb_db {
                     // A reset or schema recovery can atomically replace hcom.db while the
@@ -1032,6 +1032,15 @@ pub fn clear_retained_state(config: &HcomConfig) -> bool {
 static PUSH_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PUSH_FAILURE_LOGGED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 const PUSH_FAILURE_LOG_INTERVAL_SECS: u64 = 60;
+
+/// Heartbeat-only connection: it commits one kv row a second and never a
+/// message or cursor, so it skips the per-commit WAL fsync (`synchronous=NORMAL`).
+/// A power loss can only roll the heartbeat back to an older value.
+fn open_heartbeat_db() -> Option<HcomDb> {
+    let mut db = HcomDb::open().ok()?;
+    db.relax_commit_sync();
+    Some(db)
+}
 
 fn log_push_failure(error: &str) {
     use std::sync::atomic::Ordering;

@@ -127,7 +127,7 @@ pub fn is_in_wake_grace_shared(db: &crate::db::HcomDb) -> bool {
 /// Wake-grace check for long-lived loops, which also publishes the shared state
 /// that [`is_in_wake_grace_shared`] reads.
 ///
-/// Call it every poll: the beacon write is what tells short-lived processes that
+/// Call it every liveness refresh: the beacon write is what tells short-lived processes that
 /// a loop is running and up to date, and the drift branch is what arms the grace
 /// window for them the instant this process observes a wake.
 pub fn is_in_wake_grace_publishing(db: &crate::db::HcomDb) -> bool {
@@ -223,11 +223,28 @@ fn wake_grace(db: Option<&crate::db::HcomDb>, publish: bool) -> bool {
             );
             let grace_deadline = now_mono + std::time::Duration::from_secs_f64(WAKE_GRACE_PERIOD);
             state.grace_until_mono = Some(grace_deadline);
+        }
+    }
 
-            if publish && let Some(db) = db {
-                let grace_wall = now_wall + WAKE_GRACE_PERIOD;
-                let _ = db.kv_set("_wake_grace_until", Some(&grace_wall.to_string()));
-            }
+    // Publish whatever grace is still running, not only on the call that saw the
+    // drift: that call's write can be rolled back with its scope, and the next
+    // call sees no drift. The deadline is the original one, so repeating this
+    // never extends the window.
+    if publish
+        && let Some(db) = db
+        && let Some(deadline) = state.grace_until_mono
+        && deadline > now_mono
+    {
+        let grace_wall = now_wall + deadline.duration_since(now_mono).as_secs_f64();
+        // Another process may have published a later window; only ever extend.
+        // The caller holds the write scope, so this read-then-write is not raced.
+        let stored = db
+            .kv_get("_wake_grace_until")
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<f64>().ok());
+        if stored.is_none_or(|s| grace_wall > s) {
+            let _ = db.kv_set("_wake_grace_until", Some(&grace_wall.to_string()));
         }
     }
 
@@ -1013,7 +1030,7 @@ fn cleanup_stale_remote_instances(db: &HcomDb) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::path::PathBuf;
 
@@ -1043,7 +1060,7 @@ mod tests {
     /// into any reaper test running beside it. Serialize the ones that care.
     static WAKE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    fn wake_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn wake_test_guard() -> std::sync::MutexGuard<'static, ()> {
         let guard = WAKE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1554,6 +1571,77 @@ mod tests {
     }
 
     #[test]
+    fn liveness_worst_age_meets_consumers() {
+        let _guard = wake_test_guard();
+        let (db, path) = setup_test_db();
+        let now = now_epoch_i64();
+        let worst = crate::delivery::LIVENESS_WORST_AGE_SECS;
+
+        // Heartbeat: a listening pty seat (tcp_mode=1) at the worst age stays listening.
+        let listening = |age: i64| InstanceRow {
+            name: "seat".into(),
+            status: ST_LISTENING.into(),
+            status_time: now - 3600,
+            last_stop: now - age,
+            tcp_mode: 1,
+            ..default_instance()
+        };
+        let ok = get_instance_status(&listening(worst), &db);
+        assert_eq!(ok.status, ST_LISTENING);
+        let stale = get_instance_status(&listening(36), &db);
+        assert_eq!(stale.status, ST_INACTIVE, "negative control: 36 s is stale");
+        assert_eq!(stale.context, "stale");
+
+        // Beacon: a gap of the worst age does not arm the wake grace.
+        db.kv_set(
+            "_wake_last_wall",
+            Some(&(now_epoch_f64() - worst as f64).to_string()),
+        )
+        .unwrap();
+        assert!(!is_in_wake_grace_shared(&db));
+        reset_wake_state_for_test();
+        db.kv_set(
+            "_wake_last_wall",
+            Some(&(now_epoch_f64() - 31.0).to_string()),
+        )
+        .unwrap();
+        assert!(
+            is_in_wake_grace_shared(&db),
+            "negative control: 31 s arms the grace"
+        );
+
+        // Orphan prune: endpoint rows refreshed at the worst age survive.
+        let seed = |age: f64| {
+            db.conn()
+                .execute("DELETE FROM notify_endpoints", [])
+                .unwrap();
+            for kind in ["pty", "inject"] {
+                db.conn()
+                    .execute(
+                        "INSERT INTO notify_endpoints (instance, kind, port, updated_at)
+                         VALUES ('ghost', ?1, 4000, ?2)",
+                        rusqlite::params![kind, now_epoch_f64() - age],
+                    )
+                    .unwrap();
+            }
+        };
+        seed(worst as f64);
+        assert_eq!(
+            db.prune_orphan_endpoints(ORPHAN_ENDPOINT_GRACE_SECS)
+                .unwrap(),
+            0
+        );
+        seed(61.0);
+        assert_eq!(
+            db.prune_orphan_endpoints(ORPHAN_ENDPOINT_GRACE_SECS)
+                .unwrap(),
+            2,
+            "negative control: 61 s old orphans are pruned"
+        );
+        cleanup(path);
+    }
+
+    #[test]
     fn test_publishing_wake_grace_leaves_state_a_one_shot_can_read() {
         let _guard = wake_test_guard();
         let (db, path) = setup_test_db();
@@ -1563,6 +1651,118 @@ mod tests {
         assert!(
             db.kv_get("_wake_last_wall").unwrap().is_some(),
             "long-lived loops must publish the liveness beacon"
+        );
+        cleanup(path);
+    }
+
+    #[test]
+    fn test_wake_grace_republished_after_rolled_back_publish() {
+        let _guard = wake_test_guard();
+        let (db, path) = setup_test_db();
+
+        // Make the next sample look like a wake: 100 s of wall clock passed
+        // against ~0 s of monotonic time.
+        {
+            let mut state = WAKE_STATE.lock().unwrap();
+            state.last_mono = Some(Instant::now());
+            state.last_wall = now_epoch_f64() - 100.0;
+        }
+
+        // The refresh that observes the wake is rolled back.
+        let rolled_back: anyhow::Result<()> = db.with_write_scope(|| {
+            assert!(is_in_wake_grace_publishing(&db));
+            anyhow::bail!("commit failed")
+        });
+        assert!(rolled_back.is_err());
+        assert!(
+            db.kv_get("_wake_grace_until").unwrap().is_none(),
+            "the failed scope must not have persisted the window"
+        );
+
+        // The in-memory deadline survives the rollback; capture it as wall time.
+        let deadline_wall = {
+            let state = WAKE_STATE.lock().unwrap();
+            let deadline = state.grace_until_mono.expect("grace armed in memory");
+            now_epoch_f64()
+                + deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_secs_f64()
+        };
+
+        // Long enough that a restarted window would be detectably later.
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+
+        // The retry sees no drift of its own but must still publish the window.
+        db.with_write_scope(|| {
+            is_in_wake_grace_publishing(&db);
+            Ok(())
+        })
+        .unwrap();
+        let published: f64 = db
+            .kv_get("_wake_grace_until")
+            .unwrap()
+            .expect("remaining grace is republished")
+            .parse()
+            .unwrap();
+        assert!(
+            (published - deadline_wall).abs() < 0.5,
+            "deadline is not extended: published {published}, original {deadline_wall}"
+        );
+        cleanup(path);
+    }
+
+    #[test]
+    fn test_wake_grace_publish_never_shortens_stored_window() {
+        let _guard = wake_test_guard();
+        let (db, path) = setup_test_db();
+
+        // This process's in-memory deadline: ~WAKE_GRACE_PERIOD from now.
+        {
+            let mut state = WAKE_STATE.lock().unwrap();
+            state.last_mono = Some(Instant::now());
+            state.last_wall = now_epoch_f64() - 100.0;
+        }
+        db.with_write_scope(|| {
+            is_in_wake_grace_publishing(&db);
+            Ok(())
+        })
+        .unwrap();
+
+        // Another process stored a later deadline; a publish must not lower it.
+        let later = now_epoch_f64() + WAKE_GRACE_PERIOD + 30.0;
+        db.kv_set("_wake_grace_until", Some(&later.to_string()))
+            .unwrap();
+        db.with_write_scope(|| {
+            is_in_wake_grace_publishing(&db);
+            Ok(())
+        })
+        .unwrap();
+        let stored: f64 = db
+            .kv_get("_wake_grace_until")
+            .unwrap()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((stored - later).abs() < 1e-6, "later window was lowered");
+
+        // An earlier stored deadline is raised to this process's later one.
+        let earlier = now_epoch_f64() + 5.0;
+        db.kv_set("_wake_grace_until", Some(&earlier.to_string()))
+            .unwrap();
+        db.with_write_scope(|| {
+            is_in_wake_grace_publishing(&db);
+            Ok(())
+        })
+        .unwrap();
+        let stored: f64 = db
+            .kv_get("_wake_grace_until")
+            .unwrap()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            stored > earlier + 30.0,
+            "later in-memory window not published"
         );
         cleanup(path);
     }
