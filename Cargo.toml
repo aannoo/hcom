@@ -32,6 +32,7 @@ chrono = "0.4"
 # TUI dependencies
 ratatui = { version = "0.30", features = ["scrolling-regions"] }
 crossterm = "0.29"
+terminal-colorsaurus = "1"
 unicode-width = "0.2"
 unicode-segmentation = "1.13.2"
 shell-words = "1"

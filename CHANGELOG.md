@@ -10,7 +10,7 @@ UTC release dates from [PyPI](https://pypi.org/project/hcom/#history).
 - Added `hcom send --no-wake`: an idle agent stays idle and reads the message on its next turn or tool call [#204](https://github.com/aannoo/hcom/issues/204).
 - Added `hcom config wake on|off|<intents>` to choose which messages wake idle agents, e.g. `hcom config wake request,ack` [#204](https://github.com/aannoo/hcom/issues/204).
 - Added `hcom send --file -` to read a message from stdin [#218](https://github.com/aannoo/hcom/issues/218), [#220](https://github.com/aannoo/hcom/pull/220) — @markov-root.
-- Added `theme` (`dark` or `light`), `tui_fg` and `tui_bg` settings for the dashboard's colors, e.g. `hcom config theme light` [#52](https://github.com/aannoo/hcom/issues/52), [#224](https://github.com/aannoo/hcom/pull/224) — @linyshdhhcb.
+- Added light colors to the dashboard. It matches the terminal's background; `hcom config theme light` or `dark` overrides it [#52](https://github.com/aannoo/hcom/issues/52), [#224](https://github.com/aannoo/hcom/pull/224) — @linyshdhhcb.
 - Added `rex` and `rex-split` terminal presets for the Rex terminal. Run `hcom config terminal rex --setup` to let Rex resume agents after a restart.
 - Added `ghostty-split`, `ghostty-tab` and `ghostty-window` presets on macOS, which `hcom kill` can close. `ghostty` now splits the current tab instead of starting a new Ghostty instance per agent.
 - Added `close_on_exit = true` for terminal presets, so a new window closes when the tool exits instead of leaving a shell [#216](https://github.com/aannoo/hcom/pull/216) — @debugloop.
@@ -47,6 +47,7 @@ UTC release dates from [PyPI](https://pypi.org/project/hcom/#history).
 - Fixed replies between devices not pointing at the message they answer [#174](https://github.com/aannoo/hcom/pull/174) — @signet-bot-codex.
 - Fixed `hcom config` showing the relay broker password, and config errors quoting relay secrets [#181](https://github.com/aannoo/hcom/issues/181).
 - Fixed config writes replacing a symlinked file, such as one managed by home-manager, instead of its target [#191](https://github.com/aannoo/hcom/pull/191) — @roehrijn.
+- Fixed hcom replacing an existing `~/.hcom/env` with a blank one when `config.toml` was missing.
 - Fixed every hcom start changing `~/.hcom`, which woke programs watching the home folder [#223](https://github.com/aannoo/hcom/pull/223) — @a-polle.
 - Fixed `hcom list --stopped --json` printing text when there is nothing to report. With a name, the JSON now always has `stopped` [#201](https://github.com/aannoo/hcom/issues/201), [#205](https://github.com/aannoo/hcom/pull/205) — @pixelpapillon.
 - Fixed `hcom transcript search --all` not naming the agent a match belongs to.

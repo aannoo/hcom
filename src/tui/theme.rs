@@ -1,94 +1,136 @@
+use std::time::Duration;
+
+use crossterm::event;
 use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Modifier, Style};
+use terminal_colorsaurus::{QueryOptions, background_color};
 
-use crate::config::{HcomConfig, parse_tui_color};
+/// Defines each color with its light counterpart, so neither can be forgotten.
+/// Widgets draw with the dark constants; [`Theme::apply`] swaps in the light
+/// ones by value, so every dark color must be unique (a duplicate is an
+/// unreachable-pattern warning).
+macro_rules! palette {
+    ($($(#[$meta:meta])* $name:ident: $dark:tt => $light:tt;)+) => {
+        /// Tokyo Night inspired palette
+        pub mod palette {
+            use ratatui::style::Color;
 
-/// Tokyo Night inspired palette
-pub mod palette {
-    use ratatui::style::Color;
+            $($(#[$meta])* pub const $name: Color = Color::Rgb $dark;)+
 
-    // Base
-    pub const BG: Color = Color::Rgb(26, 27, 38);
-    pub const FG: Color = Color::Rgb(192, 202, 245);
-    pub const FG_MID: Color = Color::Rgb(140, 148, 190);
-    pub const FG_DIM: Color = Color::Rgb(86, 95, 137);
-    pub const FG_DARK: Color = Color::Rgb(59, 66, 97);
-
-    // Accent
-    pub const BLUE: Color = Color::Rgb(122, 162, 247);
-    pub const CYAN: Color = Color::Rgb(125, 207, 255);
-    pub const GREEN: Color = Color::Rgb(158, 206, 106);
-    pub const TEAL: Color = Color::Rgb(80, 180, 150);
-    pub const RED: Color = Color::Rgb(247, 118, 142);
-    pub const YELLOW: Color = Color::Rgb(224, 175, 104);
-    pub const ORANGE: Color = Color::Rgb(255, 158, 100);
-    pub const MAGENTA: Color = Color::Rgb(187, 154, 247);
-
-    // Surface
-    pub const SELECTION: Color = Color::Rgb(40, 44, 67);
-    pub const SEARCH_BG: Color = Color::Rgb(60, 55, 30);
-    pub const TAB_CURSOR_SELECTED: Color = Color::Rgb(55, 70, 135);
-    pub const TAB_SELECTED: Color = Color::Rgb(45, 60, 120);
-    pub const TAB_MENTION: Color = Color::Rgb(48, 28, 8);
-    pub const TAB_UNREAD: Color = Color::Rgb(46, 42, 14);
-
-    // Mode-tinted input backgrounds
-    pub const MODE_SEARCH: Color = Color::Rgb(45, 42, 25);
-    pub const MODE_CMD: Color = Color::Rgb(42, 35, 55);
-    pub const MODE_TAG: Color = Color::Rgb(50, 38, 25);
-    pub const MODE_COMPOSE: Color = Color::Rgb(52, 57, 83);
-    pub const MODE_KILL: Color = Color::Rgb(58, 32, 42);
-    pub const MODE_FORK: Color = Color::Rgb(32, 42, 66);
-    pub const MODE_RESUME: Color = Color::Rgb(34, 52, 39);
+            pub fn light(color: Color) -> Color {
+                match color {
+                    $($name => Color::Rgb $light,)+
+                    other => other,
+                }
+            }
+        }
+    };
 }
 
-#[derive(Default)]
+palette! {
+    // Base
+    /// Painted only when the theme is set explicitly.
+    BG: (26, 27, 38) => (247, 248, 252);
+    FG: (192, 202, 245) => (26, 34, 58);
+    FG_MID: (140, 148, 190) => (62, 73, 106);
+    FG_DIM: (86, 95, 137) => (94, 105, 134);
+    FG_DARK: (59, 66, 97) => (124, 134, 158);
+
+    // Accent
+    BLUE: (122, 162, 247) => (26, 76, 167);
+    CYAN: (125, 207, 255) => (0, 116, 174);
+    GREEN: (158, 206, 106) => (47, 103, 34);
+    TEAL: (80, 180, 150) => (0, 100, 86);
+    RED: (247, 118, 142) => (170, 37, 65);
+    YELLOW: (224, 175, 104) => (122, 83, 0);
+    ORANGE: (255, 158, 100) => (152, 62, 4);
+    MAGENTA: (187, 154, 247) => (111, 52, 161);
+
+    // Surface
+    SELECTION: (40, 44, 67) => (222, 230, 248);
+    SEARCH_BG: (60, 55, 30) => (255, 212, 84);
+    TAB_CURSOR_SELECTED: (55, 70, 135) => (179, 204, 250);
+    TAB_SELECTED: (45, 60, 120) => (201, 219, 253);
+    TAB_MENTION: (48, 28, 8) => (255, 204, 163);
+    TAB_UNREAD: (46, 42, 14) => (250, 222, 120);
+
+    // Mode-tinted input backgrounds
+    MODE_SEARCH: (45, 42, 25) => (250, 228, 145);
+    MODE_CMD: (42, 35, 55) => (239, 230, 252);
+    MODE_TAG: (50, 38, 25) => (255, 216, 184);
+    MODE_COMPOSE: (52, 57, 83) => (228, 233, 247);
+    MODE_KILL: (58, 32, 42) => (255, 226, 232);
+    MODE_FORK: (32, 42, 66) => (223, 236, 255);
+    MODE_RESUME: (34, 52, 39) => (208, 238, 212);
+}
+
+/// The default is the dark palette on the terminal's own background.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Theme {
     light: bool,
-    fg: Option<Color>,
-    bg: Option<Color>,
+    /// Paint the background too. Off when the palette was matched to the
+    /// terminal's own background.
+    paint: bool,
 }
 
 impl Theme {
-    pub fn from_config(config: &HcomConfig) -> Self {
-        let rgb = |(r, g, b)| Color::Rgb(r, g, b);
-        let background = parse_tui_color(&config.tui_bg);
-        let (light, default_bg) = match config.theme.as_str() {
-            "light" => (true, Some(Color::Rgb(247, 248, 252))),
-            "dark" => (false, Some(palette::BG)),
-            _ => (background.is_some_and(is_light_background), None),
-        };
-        let bg = background.map(rgb).or(default_bg);
-        let default_fg = match bg {
-            None => None,
-            Some(_) if light => Some(light_foreground(palette::FG)),
-            Some(_) => Some(palette::FG),
-        };
-        let fg = parse_tui_color(&config.tui_fg).map(rgb).or(default_fg);
-        Self { light, fg, bg }
+    /// The `theme` setting, or a match for the terminal when it is unset. Asks
+    /// the terminal and reads its reply from the tty, so call this in raw mode
+    /// and before anything else reads input.
+    pub fn resolve(setting: &str) -> Self {
+        // The default timeout is only reached by a terminal that answers
+        // nothing at all. Cutting it shorter would let a late reply (slow SSH)
+        // arrive as keypresses.
+        //
+        // Only the background is asked for: some terminals, and tmux with no
+        // known foreground, report that but not the foreground.
+        Self::from_setting(setting, || {
+            // A key pressed while hcom was starting would be read as the reply
+            // and fail the query.
+            while event::poll(Duration::ZERO).ok()? {
+                event::read().ok()?;
+            }
+            let background = background_color(QueryOptions::default()).ok()?;
+            Some(background.perceived_lightness() > 0.5)
+        })
     }
 
-    /// Resolve the palette once widgets (including Clear) have finished painting.
-    /// Inline scrollback is a separate buffer and uses the same mapping.
+    fn from_setting(setting: &str, is_light: impl FnOnce() -> Option<bool>) -> Self {
+        match setting {
+            "light" => Self {
+                light: true,
+                paint: true,
+            },
+            "dark" => Self {
+                light: false,
+                paint: true,
+            },
+            _ => Self {
+                light: is_light() == Some(true),
+                paint: false,
+            },
+        }
+    }
+
+    /// Recolor a finished buffer. Runs after every widget (including Clear) has
+    /// drawn; inline scrollback is a separate buffer and gets its own pass.
     pub fn apply(&self, buffer: &mut Buffer) {
-        if self.fg.is_none() && self.bg.is_none() {
+        if *self == Self::default() {
             return;
         }
         for cell in &mut buffer.content {
-            // Explicit backgrounds (selections, inputs, tabs and matches) need
-            // their paired foreground, even for text with no explicit color.
-            cell.fg = match cell.fg {
-                Color::Reset | palette::FG if cell.bg == Color::Reset => self.fg.unwrap_or(cell.fg),
-                Color::Reset | palette::FG if self.light => light_foreground(palette::FG),
-                Color::Reset | palette::FG => palette::FG,
-                fg if self.light => light_foreground(fg),
-                fg => fg,
-            };
-            cell.bg = match cell.bg {
-                Color::Reset => self.bg.unwrap_or(Color::Reset),
-                bg if self.light => light_background(bg),
-                bg => bg,
-            };
+            if self.paint {
+                if cell.fg == Color::Reset {
+                    cell.fg = palette::FG;
+                }
+                if cell.bg == Color::Reset {
+                    cell.bg = palette::BG;
+                }
+            }
+            if self.light {
+                cell.fg = palette::light(cell.fg);
+                cell.bg = palette::light(cell.bg);
+            }
         }
     }
 
@@ -185,127 +227,41 @@ impl Theme {
     }
 }
 
-/// Choose the palette with the higher contrast against a custom background.
-/// The two text colors (#c0caf5 and #26304c) have equal contrast at an
-/// sRGB relative luminance of approximately 0.179.
-fn is_light_background((r, g, b): (u8, u8, u8)) -> bool {
-    let linear = |channel: u8| {
-        let c = f64::from(channel) / 255.0;
-        if c <= 0.04045 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b) > 0.179
-}
-
-fn light_foreground(color: Color) -> Color {
-    use Color::Rgb;
-    match color {
-        palette::FG => Rgb(38, 48, 76),
-        palette::FG_MID => Rgb(69, 80, 111),
-        palette::FG_DIM => Rgb(85, 97, 124),
-        palette::FG_DARK => Rgb(101, 112, 137),
-        palette::BLUE => Rgb(26, 76, 167),
-        palette::CYAN => Rgb(0, 94, 132),
-        palette::GREEN => Rgb(47, 103, 34),
-        palette::TEAL => Rgb(0, 100, 86),
-        palette::RED => Rgb(170, 37, 65),
-        palette::YELLOW => Rgb(122, 83, 0),
-        palette::ORANGE => Rgb(152, 62, 4),
-        palette::MAGENTA => Rgb(111, 52, 161),
-        other => other,
-    }
-}
-
-fn light_background(color: Color) -> Color {
-    use Color::Rgb;
-    match color {
-        palette::SELECTION => Rgb(222, 230, 248),
-        palette::SEARCH_BG => Rgb(255, 230, 142),
-        palette::TAB_CURSOR_SELECTED => Rgb(179, 204, 250),
-        palette::TAB_SELECTED => Rgb(201, 219, 253),
-        palette::TAB_MENTION => Rgb(255, 227, 201),
-        palette::TAB_UNREAD => Rgb(255, 242, 194),
-        palette::MODE_SEARCH => Rgb(252, 244, 209),
-        palette::MODE_CMD => Rgb(239, 230, 252),
-        palette::MODE_TAG => Rgb(255, 235, 216),
-        palette::MODE_COMPOSE => Rgb(228, 233, 247),
-        palette::MODE_KILL => Rgb(255, 226, 232),
-        palette::MODE_FORK => Rgb(223, 236, 255),
-        palette::MODE_RESUME => Rgb(224, 244, 226),
-        other => other,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use ratatui::layout::Rect;
 
     #[test]
-    fn custom_background_selects_a_readable_palette_unless_theme_is_explicit() {
-        let light_fg = Color::Rgb(38, 48, 76);
-        let light_blue = Color::Rgb(26, 76, 167);
-        for (mode, bg, fg, accent) in [
-            ("", "#ffffff", light_fg, light_blue),
-            ("", "#fff8e0", light_fg, light_blue),
-            ("", "#00ff00", light_fg, light_blue),
-            ("", "#0000ff", palette::FG, palette::BLUE),
-            ("", "#101020", palette::FG, palette::BLUE),
-            ("dark", "#ffffff", palette::FG, palette::BLUE),
-            ("light", "#101020", light_fg, light_blue),
-        ] {
-            let theme = Theme::from_config(&HcomConfig {
-                theme: mode.into(),
-                tui_bg: bg.into(),
-                ..Default::default()
-            });
-            let mut buf = Buffer::empty(Rect::new(0, 0, 3, 1));
-            buf[(1, 0)].set_fg(palette::FG);
-            buf[(2, 0)].set_fg(palette::BLUE);
-            theme.apply(&mut buf);
-            assert_eq!(buf[(0, 0)].fg, fg, "{mode} on {bg}");
-            assert_eq!(buf[(1, 0)].fg, fg);
-            assert_eq!(buf[(2, 0)].fg, accent);
-            let (r, g, b) = parse_tui_color(bg).unwrap();
-            assert!(buf.content.iter().all(|c| c.bg == Color::Rgb(r, g, b)));
-        }
+    fn an_unset_theme_matches_the_terminal_and_a_set_one_does_not_ask() {
+        let theme = |light, paint| Theme { light, paint };
+        assert_eq!(Theme::from_setting("", || Some(true)), theme(true, false));
+        assert_eq!(Theme::from_setting("", || Some(false)), Theme::default());
+        assert_eq!(Theme::from_setting("", || None), Theme::default());
+
+        let never = || panic!("asked the terminal");
+        assert_eq!(Theme::from_setting("light", never), theme(true, true));
+        assert_eq!(Theme::from_setting("dark", never), theme(false, true));
     }
 
     #[test]
-    fn foreground_override_only_applies_on_the_default_background() {
-        for mode in ["", "dark", "light"] {
-            let theme = Theme::from_config(&HcomConfig {
-                theme: mode.into(),
-                tui_fg: "#282c43".into(),
-                tui_bg: "#ffffff".into(),
-                ..Default::default()
-            });
-            for fg in [Color::Reset, palette::FG] {
-                let mut buf = Buffer::empty(Rect::new(0, 0, 4, 1));
-                for (cell, bg) in buf.content.iter_mut().zip([
-                    Color::Reset,
-                    palette::SELECTION,
-                    palette::MODE_SEARCH,
-                    palette::TAB_UNREAD,
-                ]) {
-                    cell.set_fg(fg).set_bg(bg);
-                }
-                theme.apply(&mut buf);
+    fn only_a_set_theme_replaces_the_terminals_own_colors() {
+        let draw = |light, paint| {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 2, 1));
+            buf[(1, 0)].set_fg(palette::BLUE).set_bg(palette::SELECTION);
+            Theme { light, paint }.apply(&mut buf);
+            [0, 1].map(|x| (buf[(x, 0)].fg, buf[(x, 0)].bg))
+        };
+        let reset = (Color::Reset, Color::Reset);
+        let selected = (palette::BLUE, palette::SELECTION);
+        let light = |(fg, bg)| (palette::light(fg), palette::light(bg));
 
-                assert_eq!(buf[(0, 0)].fg, Color::Rgb(40, 44, 67));
-                let expected = if mode != "dark" {
-                    Color::Rgb(38, 48, 76)
-                } else {
-                    palette::FG
-                };
-                for cell in &buf.content[1..] {
-                    assert_eq!(cell.fg, expected, "{mode} on {:?}", cell.bg);
-                    assert_ne!(cell.fg, cell.bg);
-                }
-            }
-        }
+        assert_eq!(draw(false, false), [reset, selected]);
+        assert_eq!(draw(true, false), [reset, light(selected)]);
+        assert_eq!(draw(false, true), [(palette::FG, palette::BG), selected]);
+        assert_eq!(
+            draw(true, true),
+            [light((palette::FG, palette::BG)), light(selected)]
+        );
     }
 }

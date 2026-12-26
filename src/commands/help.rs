@@ -676,8 +676,10 @@ const CONFIG_KEYS_HELP: &[HelpEntry] = &[
         "  title_mode",
         "Terminal/tab title: combined, label, or off",
     ),
-    ("  theme", "TUI dashboard theme (dark or light)"),
-    ("  tui_fg / tui_bg", "TUI foreground / background (#RRGGBB)"),
+    (
+        "  theme",
+        "Dashboard colors: dark or light (default: match the terminal)",
+    ),
 ];
 
 /// Registry keys left out of help: relay keys are managed by `hcom relay`;
