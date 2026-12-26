@@ -2022,8 +2022,13 @@ fn warp_launch_config_dir(home: &Path) -> PathBuf {
 }
 
 /// Build YAML body for a one-pane Warp launch config that runs `bash <script>`.
-fn build_warp_launch_yaml(config_name: &str, cwd: &str, script: &str) -> String {
-    let exec_str = format!("bash {}", shell_quote(script));
+fn build_warp_launch_yaml(
+    config_name: &str,
+    cwd: &str,
+    script: &str,
+    close_on_exit: bool,
+) -> String {
+    let exec_str = pane_shell_command(script, close_on_exit);
     format!(
         "name: {name}\nwindows:\n  - tabs:\n      - layout:\n          cwd: {cwd}\n          commands:\n            - exec: {exec}\n",
         name = yaml_double_quote(config_name),
@@ -2084,9 +2089,14 @@ fn sweep_stale_warp_configs(dir: &Path, older_than: std::time::Duration) {
 /// Warp has no CLI inject; the only way to launch a command is via
 /// `warp://launch/<config_name>` which reads a YAML from the channel-specific
 /// `launch_configurations/` dir. Returns the path written.
-fn write_warp_launch_config(process_id: &str, cwd: Option<&str>, script: &str) -> Result<PathBuf> {
+fn write_warp_launch_config(
+    process_id: &str,
+    cwd: Option<&str>,
+    script: &str,
+    close_on_exit: bool,
+) -> Result<PathBuf> {
     let home = std::env::var("HOME").context("HOME not set")?;
-    write_warp_launch_config_at(Path::new(&home), process_id, cwd, script)
+    write_warp_launch_config_at(Path::new(&home), process_id, cwd, script, close_on_exit)
 }
 
 fn write_warp_launch_config_at(
@@ -2094,6 +2104,7 @@ fn write_warp_launch_config_at(
     process_id: &str,
     cwd: Option<&str>,
     script: &str,
+    close_on_exit: bool,
 ) -> Result<PathBuf> {
     let dir = warp_launch_config_dir(home);
     fs::create_dir_all(&dir).context("Failed to create Warp launch_configurations dir")?;
@@ -2101,7 +2112,7 @@ fn write_warp_launch_config_at(
 
     let config_name = format!("hcom-{}", process_id);
     let resolved_cwd = resolve_warp_cwd(cwd, home);
-    let yaml = build_warp_launch_yaml(&config_name, &resolved_cwd, script);
+    let yaml = build_warp_launch_yaml(&config_name, &resolved_cwd, script, close_on_exit);
     let yaml_path = dir.join(format!("{}.yaml", config_name));
     fs::write(&yaml_path, &yaml).context("Failed to write Warp launch config")?;
     Ok(yaml_path)
@@ -2637,7 +2648,8 @@ fn parse_herdr_pane_id(captured: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn herdr_pane_command(script: &str, close_on_exit: bool) -> String {
+/// Command to run the launch script from a shell the terminal started itself.
+fn pane_shell_command(script: &str, close_on_exit: bool) -> String {
     // Replace the pane shell too, so no prompt remains after the runner exits.
     let launcher = if close_on_exit { "exec bash" } else { "bash" };
     format!("{launcher} {}", shell_quote(script))
@@ -2676,7 +2688,7 @@ fn launch_herdr_two_step(
         "pane".to_string(),
         "run".to_string(),
         pane_id.clone(),
-        herdr_pane_command(ctx.script, close_on_exit),
+        pane_shell_command(ctx.script, close_on_exit),
     ];
     // Don't `?`-propagate a step-2 failure directly: step 1 already opened the
     // pane, so bailing here would orphan an empty pane that looks like a live
@@ -2962,7 +2974,7 @@ pub fn launch_terminal(
         if process_id.is_empty() {
             bail!("warp preset requires HCOM_PROCESS_ID to name the launch config");
         }
-        write_warp_launch_config(process_id, cwd, &script_str)?;
+        write_warp_launch_config(process_id, cwd, &script_str, close_on_exit)?;
         let final_argv = vec![
             "open".to_string(),
             format!("warp://launch/hcom-{}", process_id),
@@ -3752,10 +3764,12 @@ mod tests {
 
     #[test]
     fn test_build_warp_launch_yaml_shape() {
-        let yaml = build_warp_launch_yaml("hcom-pid", "/some/dir", "/tmp/script.sh");
+        let yaml = build_warp_launch_yaml("hcom-pid", "/some/dir", "/tmp/script.sh", false);
         assert!(yaml.contains("name: \"hcom-pid\""));
         assert!(yaml.contains("cwd: \"/some/dir\""));
         assert!(yaml.contains("exec: \"bash /tmp/script.sh\""));
+        let closing = build_warp_launch_yaml("hcom-pid", "/some/dir", "/tmp/script.sh", true);
+        assert!(closing.contains("exec: \"exec bash /tmp/script.sh\""));
     }
 
     #[test]
@@ -3774,6 +3788,7 @@ mod tests {
             "test-pid",
             Some("/some/dir"),
             "/tmp/script.sh",
+            false,
         )
         .unwrap();
         assert!(written.ends_with(".warp/launch_configurations/hcom-test-pid.yaml"));
@@ -3809,9 +3824,9 @@ mod tests {
     #[test]
     fn herdr_replaces_the_pane_shell_only_for_auto_close() {
         let path = "/tmp/my launch.sh";
-        assert_eq!(herdr_pane_command(path, false), "bash '/tmp/my launch.sh'");
+        assert_eq!(pane_shell_command(path, false), "bash '/tmp/my launch.sh'");
         assert_eq!(
-            herdr_pane_command(path, true),
+            pane_shell_command(path, true),
             "exec bash '/tmp/my launch.sh'"
         );
     }
@@ -4903,7 +4918,7 @@ binary = "wezterm"
             },
         )
         .unwrap();
-        assert_eq!(out, vec!["wsh", "run", "--", "bash", "/tmp/test.sh"]);
+        assert_eq!(out, vec!["wsh", "run", "-X", "--", "bash", "/tmp/test.sh"]);
     }
 
     #[test]

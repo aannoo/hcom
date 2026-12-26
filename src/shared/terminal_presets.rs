@@ -454,7 +454,16 @@ pub static TERMINAL_PRESETS: LazyLock<Vec<(&'static str, TerminalPreset)>> = Laz
                 Some("zellij"),
                 None,
                 argv_win(
-                    &["zellij", "action", "new-pane", "--", "bash", "{script}"],
+                    // Without the flag the pane stays open once bash exits.
+                    &[
+                        "zellij",
+                        "action",
+                        "new-pane",
+                        "--close-on-exit",
+                        "--",
+                        "bash",
+                        "{script}",
+                    ],
                     &[
                         "zellij",
                         "action",
@@ -478,7 +487,8 @@ pub static TERMINAL_PRESETS: LazyLock<Vec<(&'static str, TerminalPreset)>> = Laz
             p(
                 Some("wsh"),
                 None,
-                argv(&["wsh", "run", "--", "bash", "{script}"]),
+                // -X closes the block once bash exits.
+                argv(&["wsh", "run", "-X", "--", "bash", "{script}"]),
                 argv(&["wsh", "deleteblock", "-b", "{pane_id}"]),
                 Some("WAVETERM_BLOCKID"),
                 DL,
