@@ -1587,6 +1587,7 @@ fn resolve_explicit_name_conflict(db: &HcomDb, name: &str) -> Result<()> {
 ///
 /// - grok: adds `--trust`, which saves the folder to `~/.grok/trusted_folders.toml`
 /// - vibe: adds `--trust`, which lasts for the launch
+/// - antigravity: adds `--settings`, whose values last for the launch
 ///
 /// When `auto_trust` is false, returns immediately without modifying args.
 /// Idempotent: no-op if the relevant flag is already present.
@@ -1641,8 +1642,26 @@ pub(crate) fn inject_workspace_trust_args(
         {
             crate::hooks::runtime::insert_before_separator(args, ["--trust".to_string()]);
         }
+        // A caller's own `--settings` replaces this one, so leave it alone.
+        Tool::Antigravity if !has_antigravity_settings(args) => {
+            let settings = serde_json::json!({
+                "trustedWorkspaces": [canonical_dir.to_string_lossy()],
+            });
+            crate::hooks::runtime::insert_before_separator(
+                args,
+                ["--settings".to_string(), settings.to_string()],
+            );
+        }
         _ => {}
     }
+}
+
+/// Whether the caller passes agy's `--settings` (Go `flag`: one dash or two).
+fn has_antigravity_settings(args: &[String]) -> bool {
+    args.iter().take_while(|arg| *arg != "--").any(|arg| {
+        let name = arg.split('=').next().unwrap_or(arg);
+        matches!(name, "--settings" | "-settings")
+    })
 }
 
 fn validate_launch_count(tool: &LaunchTool, count: usize) -> Result<()> {
@@ -1979,6 +1998,14 @@ pub fn launch(db: &HcomDb, mut params: LaunchParams) -> Result<LaunchResult> {
             &params.args,
             &base_env,
         )?;
+    }
+    const KIMI_TRUST: &str = "KIMI_CODE_TRUST_WORKSPACE";
+    if hcom_config.auto_trust_workspace
+        && normalized.tool() == Tool::Kimi
+        && effective_env_value(&base_env, KIMI_TRUST, cfg!(windows)).is_none()
+    {
+        // Trusts the project for this process only; an explicit value wins.
+        base_env.insert(KIMI_TRUST.to_string(), "1".to_string());
     }
 
     // Capture the persistable args BEFORE any hcom launch injection below.
@@ -4143,6 +4170,26 @@ mod tests {
             true,
         );
         assert!(args.contains(&"--skip-trust".to_string()));
+    }
+
+    #[test]
+    fn test_antigravity_trusts_workspace_for_the_session() {
+        let tool = LaunchTool::from(crate::tool::Tool::Antigravity);
+        let dir = std::path::Path::new("/some/workspace");
+        let inject = |args: &[&str]| {
+            let mut args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            inject_workspace_trust_args(&tool, dir, &mut args, true);
+            args
+        };
+        let settings = r#"{"trustedWorkspaces":["/some/workspace"]}"#;
+        assert_eq!(
+            inject(&["--model", "m", "--", "x"]),
+            ["--model", "m", "--settings", settings, "--", "x"]
+        );
+        // agy takes one `--settings`; the caller's wins, in either spelling.
+        for own in [&["--settings", "{}"][..], &["-settings={}"][..]] {
+            assert_eq!(inject(own), own);
+        }
     }
 
     #[test]

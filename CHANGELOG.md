@@ -28,6 +28,7 @@ UTC release dates from [PyPI](https://pypi.org/project/hcom/#history).
 
 ### Fixed
 
+- Fixed Antigravity and Kimi asking whether to trust the folder with `auto_trust_workspace` on.
 - Fixed agents that were killed or crashed leaving the terminal in alternate screen, mouse reporting, bracketed paste, kitty keyboard or other modes they had switched on.
 - Fixed `hcom kill` reporting a failed close for agents launched in the current terminal when the configured terminal preset wasn't the one they ran in.
 - Fixed Ghostty launches on Linux, and auto-detection rejecting Ghostty when it has no usable launcher.
