@@ -3897,8 +3897,10 @@ binary = "wezterm"
         assert!(!content.contains("exec bash"));
     }
 
+    // Serial: other tests empty PATH, and this one needs bash on it.
     #[cfg(unix)]
     #[test]
+    #[serial]
     fn closing_window_preserves_tool_status_and_removes_script() {
         let tmp = tempfile::tempdir().unwrap();
         let script = tmp.path().join("launch with spaces.sh");
