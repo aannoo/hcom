@@ -1476,6 +1476,35 @@ Notes:
   - The same setting can be provided with HCOM_TITLE_MODE in the environment.",
         ),
 
+        "HCOM_THEME" => Some(
+            "\
+HCOM_THEME - TUI dashboard theme
+
+  hcom config theme light
+  hcom config theme dark
+  hcom config theme --unset    # dark palette on the terminal's background (default)
+  HCOM_THEME=light hcom        # one launch
+
+The dashboard reads the theme at startup. Both dark and light set a background.
+Custom tui_fg and tui_bg colors override the theme until you clear them with --unset.",
+        ),
+
+        "HCOM_TUI_FG" => Some(
+            "\
+HCOM_TUI_FG - Override the TUI foreground color (#RRGGBB)
+
+  hcom config tui_fg \"#000000\"
+  hcom config tui_fg --unset   # use the theme's foreground",
+        ),
+
+        "HCOM_TUI_BG" => Some(
+            "\
+HCOM_TUI_BG - Override the TUI background color (#RRGGBB)
+
+  hcom config tui_bg \"#ffffff\"
+  hcom config tui_bg --unset   # use the theme's background",
+        ),
+
         "HCOM_NAME_EXPORT" => Some(
             "\
 HCOM_NAME_EXPORT - Export instance name to custom env var
@@ -2637,6 +2666,24 @@ mod tests {
     }
 
     #[test]
+    fn config_set_and_unset_tui_colors_preserve_the_theme() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let read = || -> toml::Table { std::fs::read_to_string(&path).unwrap().parse().unwrap() };
+
+        config_set_at_path(&path, "theme", Some("light")).unwrap();
+        config_set_at_path(&path, "tui_fg", Some("#000000")).unwrap();
+        config_set_at_path(&path, "tui_bg", Some("#ffffff")).unwrap();
+        assert_eq!(read()["tui"]["fg"].as_str(), Some("#000000"));
+
+        config_set_at_path(&path, "tui_fg", None).unwrap();
+        let t = read();
+        assert!(t["tui"].get("fg").is_none());
+        assert_eq!(t["tui"]["theme"].as_str(), Some("light"));
+        assert_eq!(t["tui"]["bg"].as_str(), Some("#ffffff"));
+    }
+
+    #[test]
     fn config_set_refuses_what_the_loader_would_reject() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -2648,6 +2695,9 @@ mod tests {
             ("HCOM_AUTO_APPROVE", "maybe"),
             ("HCOM_AUTO_SUBSCRIBE", "a b"),
             ("HCOM_TITLE_MODE", "loud"),
+            ("HCOM_THEME", "unknown"),
+            ("HCOM_TUI_FG", "#12xz56"),
+            ("HCOM_TUI_BG", "#ffffff\x1b[0m"),
             ("HCOM_TERMINAL", "kitty; rm -rf ~"),
             ("HCOM_RELAY_PSK", "secret"),
             ("HCOM_NOT_A_KEY", "1"),

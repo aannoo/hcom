@@ -140,6 +140,8 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     if let Some(ref relay) = app.ui.relay_popup {
         render_relay_popup(frame, relay);
     }
+
+    app.theme.apply(frame.buffer_mut());
 }
 
 fn render_main(frame: &mut Frame, app: &mut App) {

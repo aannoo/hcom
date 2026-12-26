@@ -212,6 +212,9 @@ pub(crate) static FIELDS: LazyLock<Vec<ConfigField>> = LazyLock::new(|| {
     let mut fields = vec![
     f("terminal", "HCOM_TERMINAL", "terminal.active", Str, "Terminal preset for spawning agent panes"),
     f("title_mode", "HCOM_TITLE_MODE", "terminal.title_mode", Str, "Terminal title mode (combined | label | off)"),
+    f("theme", "HCOM_THEME", "tui.theme", Str, "TUI theme (dark | light)"),
+    f("tui_fg", "HCOM_TUI_FG", "tui.fg", Str, "TUI foreground color (#RRGGBB)"),
+    f("tui_bg", "HCOM_TUI_BG", "tui.bg", Str, "TUI background color (#RRGGBB)"),
     f("tag", "HCOM_TAG", "launch.tag", Str, "Group tag for launched instances"),
     f("hints", "HCOM_HINTS", "launch.hints", Str, "Text injected with all messages"),
     f("notes", "HCOM_NOTES", "launch.notes", Str, "One-time notes appended at bootstrap"),
@@ -277,6 +280,16 @@ use crate::shared::terminal_presets::TERMINAL_PRESETS;
 pub const DELIVERY_MODES: &[&str] = &["native", "inject"];
 pub const DEFAULT_DELIVERY: &str = "native";
 
+/// Parse a TUI color override in #RRGGBB format.
+pub(crate) fn parse_tui_color(value: &str) -> Option<(u8, u8, u8)> {
+    let hex = value.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let [_, r, g, b] = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
+    Some((r, g, b))
+}
+
 /// TOML file header comment.
 const TOML_HEADER: &str = "\
 # hcom configuration
@@ -329,6 +342,10 @@ pub struct HcomConfig {
     /// `{icon} name [tool]` only, `"off"` leaves the tool's own title untouched.
     /// See [`crate::shared::TitleMode`].
     pub title_mode: String,
+    /// Empty keeps the original dark palette on the terminal's background.
+    pub theme: String,
+    pub tui_fg: String,
+    pub tui_bg: String,
 }
 
 impl Default for HcomConfig {
@@ -356,6 +373,9 @@ impl Default for HcomConfig {
             auto_trust_workspace: true,
             copilot_delivery: DEFAULT_DELIVERY.to_string(),
             title_mode: "combined".to_string(),
+            theme: String::new(),
+            tui_fg: String::new(),
+            tui_bg: String::new(),
         }
     }
 }
@@ -466,6 +486,15 @@ impl HcomConfig {
             );
         }
 
+        if !matches!(self.theme.as_str(), "" | "dark" | "light") {
+            errors.insert("theme".into(), "theme must be dark or light".into());
+        }
+        for (field, color) in [("tui_fg", &self.tui_fg), ("tui_bg", &self.tui_bg)] {
+            if !color.is_empty() && parse_tui_color(color).is_none() {
+                errors.insert(field.into(), format!("{field} must be a #RRGGBB color"));
+            }
+        }
+
         // Validate shell-quoted args fields
         for spec in crate::integration_spec::ALL
             .iter()
@@ -538,6 +567,9 @@ impl HcomConfig {
             }
             "copilot_delivery" => Some(self.copilot_delivery.clone()),
             "title_mode" => Some(self.title_mode.clone()),
+            "theme" => Some(self.theme.clone()),
+            "tui_fg" => Some(self.tui_fg.clone()),
+            "tui_bg" => Some(self.tui_bg.clone()),
             _ => None,
         }
     }
@@ -583,6 +615,9 @@ impl HcomConfig {
             "copilot_delivery" => self.copilot_delivery = value.to_string(),
             // Validated in `collect_errors`, like the other enum-like fields.
             "title_mode" => self.title_mode = value.to_string(),
+            "theme" => self.theme = value.to_string(),
+            "tui_fg" => self.tui_fg = value.to_string(),
+            "tui_bg" => self.tui_bg = value.to_string(),
             _ => return Err(format!("unknown field: {field}")),
         }
         Ok(())
@@ -2017,6 +2052,28 @@ mod tests {
     }
 
     #[test]
+    fn tui_colors_require_six_hex_digits() {
+        assert_eq!(parse_tui_color("#01aBfF"), Some((1, 171, 255)));
+        for invalid in ["", "123456", "#fff", "#abcdef00", "#+12345", "#aé123"] {
+            assert_eq!(parse_tui_color(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn invalid_tui_settings_fall_back_independently() {
+        let (values, errors) =
+            toml_values_from_str("[tui]\ntheme = 'light'\nfg = '#zzzzzz'\nbg = '#ffffff'\n");
+        assert!(errors.is_empty());
+        let env = HashMap::from([("HCOM_THEME".to_string(), "unknown".to_string())]);
+        let (config, errors) = HcomConfig::load_from_sources(&values, Some(&env));
+        assert!(errors["theme"].contains("HCOM_THEME"));
+        assert!(errors["tui_fg"].contains("tui.fg"));
+        assert!(config.theme.is_empty());
+        assert!(config.tui_fg.is_empty());
+        assert_eq!(config.tui_bg, "#ffffff");
+    }
+
+    #[test]
     fn test_load_from_sources_copilot_delivery() {
         let none = HashMap::new();
         let config = HcomConfig::load_from_sources(&none, Some(&HashMap::new())).0;
@@ -2307,6 +2364,8 @@ auto_approve = false
             (FieldKind::Bool, _) => "0",
             (_, "terminal") => "print",
             (_, "title_mode") => "label",
+            (_, "theme") => "light",
+            (_, "tui_fg" | "tui_bg") => "#12aBcD",
             (_, name) if name.ends_with("_delivery") => "inject",
             (_, "auto_subscribe") => "sample",
             (_, "bootstrap_exclude") => "rules",

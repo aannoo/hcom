@@ -1,10 +1,14 @@
-use ratatui::style::{Modifier, Style};
+use ratatui::buffer::Buffer;
+use ratatui::style::{Color, Modifier, Style};
+
+use crate::config::{HcomConfig, parse_tui_color};
 
 /// Tokyo Night inspired palette
 pub mod palette {
     use ratatui::style::Color;
 
     // Base
+    pub const BG: Color = Color::Rgb(26, 27, 38);
     pub const FG: Color = Color::Rgb(192, 202, 245);
     pub const FG_MID: Color = Color::Rgb(140, 148, 190);
     pub const FG_DIM: Color = Color::Rgb(86, 95, 137);
@@ -23,6 +27,10 @@ pub mod palette {
     // Surface
     pub const SELECTION: Color = Color::Rgb(40, 44, 67);
     pub const SEARCH_BG: Color = Color::Rgb(60, 55, 30);
+    pub const TAB_CURSOR_SELECTED: Color = Color::Rgb(55, 70, 135);
+    pub const TAB_SELECTED: Color = Color::Rgb(45, 60, 120);
+    pub const TAB_MENTION: Color = Color::Rgb(48, 28, 8);
+    pub const TAB_UNREAD: Color = Color::Rgb(46, 42, 14);
 
     // Mode-tinted input backgrounds
     pub const MODE_SEARCH: Color = Color::Rgb(45, 42, 25);
@@ -34,9 +42,51 @@ pub mod palette {
     pub const MODE_RESUME: Color = Color::Rgb(34, 52, 39);
 }
 
-pub struct Theme;
+#[derive(Default)]
+pub struct Theme {
+    light: bool,
+    fg: Option<Color>,
+    bg: Option<Color>,
+}
 
 impl Theme {
+    pub fn from_config(config: &HcomConfig) -> Self {
+        let color = |s: &str| parse_tui_color(s).map(|(r, g, b)| Color::Rgb(r, g, b));
+        let (fg, bg) = match config.theme.as_str() {
+            "light" => (
+                Some(Color::Rgb(38, 48, 76)),
+                Some(Color::Rgb(247, 248, 252)),
+            ),
+            "dark" => (Some(palette::FG), Some(palette::BG)),
+            _ => (None, None),
+        };
+        Self {
+            light: config.theme == "light",
+            fg: color(&config.tui_fg).or(fg),
+            bg: color(&config.tui_bg).or(bg),
+        }
+    }
+
+    /// Resolve the palette once widgets (including Clear) have finished painting.
+    /// Inline scrollback is a separate buffer and uses the same mapping.
+    pub fn apply(&self, buffer: &mut Buffer) {
+        if self.fg.is_none() && self.bg.is_none() {
+            return;
+        }
+        for cell in &mut buffer.content {
+            cell.fg = match cell.fg {
+                Color::Reset | palette::FG => self.fg.unwrap_or(cell.fg),
+                fg if self.light => light_foreground(fg),
+                fg => fg,
+            };
+            cell.bg = match cell.bg {
+                Color::Reset => self.bg.unwrap_or(Color::Reset),
+                bg if self.light => light_background(bg),
+                bg => bg,
+            };
+        }
+    }
+
     // Status
     pub fn active() -> Style {
         Style::default().fg(palette::GREEN)
@@ -127,5 +177,43 @@ impl Theme {
     }
     pub fn launch_arrow() -> Style {
         Style::default().fg(palette::FG_DIM)
+    }
+}
+
+fn light_foreground(color: Color) -> Color {
+    use Color::Rgb;
+    match color {
+        palette::FG_MID => Rgb(69, 80, 111),
+        palette::FG_DIM => Rgb(85, 97, 124),
+        palette::FG_DARK => Rgb(101, 112, 137),
+        palette::BLUE => Rgb(26, 76, 167),
+        palette::CYAN => Rgb(0, 94, 132),
+        palette::GREEN => Rgb(47, 103, 34),
+        palette::TEAL => Rgb(0, 100, 86),
+        palette::RED => Rgb(170, 37, 65),
+        palette::YELLOW => Rgb(122, 83, 0),
+        palette::ORANGE => Rgb(152, 62, 4),
+        palette::MAGENTA => Rgb(111, 52, 161),
+        other => other,
+    }
+}
+
+fn light_background(color: Color) -> Color {
+    use Color::Rgb;
+    match color {
+        palette::SELECTION => Rgb(222, 230, 248),
+        palette::SEARCH_BG => Rgb(255, 230, 142),
+        palette::TAB_CURSOR_SELECTED => Rgb(179, 204, 250),
+        palette::TAB_SELECTED => Rgb(201, 219, 253),
+        palette::TAB_MENTION => Rgb(255, 227, 201),
+        palette::TAB_UNREAD => Rgb(255, 242, 194),
+        palette::MODE_SEARCH => Rgb(252, 244, 209),
+        palette::MODE_CMD => Rgb(239, 230, 252),
+        palette::MODE_TAG => Rgb(255, 235, 216),
+        palette::MODE_COMPOSE => Rgb(228, 233, 247),
+        palette::MODE_KILL => Rgb(255, 226, 232),
+        palette::MODE_FORK => Rgb(223, 236, 255),
+        palette::MODE_RESUME => Rgb(224, 244, 226),
+        other => other,
     }
 }

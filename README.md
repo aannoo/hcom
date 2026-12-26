@@ -298,10 +298,24 @@ hcom config -i <name> <key> <value>   # per-agent override at runtime
 | `auto_subscribe` | Event subscription presets: `collision`, `created`, `stopped`, `blocked` |
 | `name_export` | Export instance name to a custom env var |
 | `title_mode` | Terminal/tab title behavior: `combined` (default), `label`, or `off` |
+| `theme` | TUI palette and background: `dark` or `light`. Unset keeps the dark palette on your terminal's background. |
+| `tui_fg` / `tui_bg` | Override the TUI's main text and background colors with `#RRGGBB` values |
 | `terminal` | Where new agent windows open (`hcom config terminal --info`) |
 | `timeout` | Idle timeout for headless Claude (seconds) |
 | `subagent_timeout` | Keep-alive for Claude subagents (seconds) |
 | `claude_args` / `gemini_args` / `codex_args` / `opencode_args` / `kilo_args` / `pi_args` / `omp_args` / `cursor_args` / `kimi_args` / `copilot_args` / `qoder_args` / `vibe_args` / `grok_args` / `hermes_args` | Default args passed to the tool |
+
+#### TUI colors
+
+The dashboard reads colors at startup. Choose a theme, then optionally override either color. Status colors, selections, and search highlights follow the theme.
+
+```bash
+hcom config theme light
+hcom config tui_fg "#000000"
+hcom config tui_bg "#ffffff"
+```
+
+Overrides persist when switching themes. Run `hcom config tui_fg --unset` and `hcom config tui_bg --unset` to use the theme's colors again. For a single launch, set `HCOM_THEME`, `HCOM_TUI_FG`, or `HCOM_TUI_BG`.
 
 #### Scope
 
