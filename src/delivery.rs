@@ -1877,7 +1877,7 @@ enum State {
 
 /// A running `hcom listen` is a quiet tool call, not a missed turn end; it
 /// delivers itself, so stability-based status recovery must leave it alone.
-fn in_listen(db: &HcomDb, name: &str) -> bool {
+pub(crate) fn in_listen(db: &HcomDb, name: &str) -> bool {
     db.has_notify_endpoint_kind(name, "listen")
         || db.has_notify_endpoint_kind(name, "listen_filter")
 }

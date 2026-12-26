@@ -290,7 +290,7 @@ pub(crate) fn handle_stop(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload)
     };
     let instance_name = &instance.name;
 
-    if let Some(prepared) = common::prepare_pending_messages(db, instance_name) {
+    if let Some(prepared) = common::prepare_waking_messages(db, instance_name) {
         // Defer ack to dispatch after Block stdout succeeds. Leave status
         // active — listening only on empty Stop (or PTY recovery). Stop Block
         // model visibility is the same delivery class as before; UPS remains

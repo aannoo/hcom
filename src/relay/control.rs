@@ -938,6 +938,9 @@ fn handle_remote_config_set(
         return Err("relay_enabled is not remotely settable; use relay off".to_string());
     }
     crate::commands::config::config_set_and_apply(&normalized, value)?;
+    if normalized == "HCOM_WAKE" {
+        crate::commands::config::apply_wake(db);
+    }
     Ok(json!({"field": field, "value": value}))
 }
 

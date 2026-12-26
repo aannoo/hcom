@@ -17,11 +17,20 @@ fn shorten_dir(path: &str) -> String {
     path.to_string()
 }
 
+/// Yellow for unread mail on its way, dim when all of it is held.
+fn unread_style(agent: &Agent) -> Style {
+    if agent.has_waking_unread() {
+        Style::default().fg(palette::YELLOW)
+    } else {
+        Theme::dim()
+    }
+}
+
 /// Indicator color for tab strip entries (blocked > unread > none).
 fn tab_indicator_color(agent: &Agent) -> Option<ratatui::style::Color> {
     if agent.is_pty_blocked() {
         Some(palette::ORANGE)
-    } else if agent.unread > 0 {
+    } else if agent.has_waking_unread() {
         Some(palette::YELLOW)
     } else {
         None
@@ -301,10 +310,7 @@ fn detail_line_info(agent: &Agent, width: u16) -> Line<'static> {
     }
     if agent.unread > 0 {
         parts.push(Span::styled(" \u{00b7} ", Theme::separator()));
-        parts.push(Span::styled(
-            format!("{} unread", agent.unread),
-            Style::default().fg(palette::YELLOW),
-        ));
+        parts.push(Span::styled(agent.unread_label(), unread_style(agent)));
     }
     if let Some(ref sid) = agent.session_id {
         parts.push(Span::styled(" \u{00b7} ", Theme::separator()));
@@ -602,7 +608,7 @@ fn compact_agent_line(
     if agent.unread > 0 {
         right_spans.push(Span::styled(
             format!("{:>2}", agent.unread),
-            Style::default().fg(palette::YELLOW),
+            unread_style(agent),
         ));
     } else {
         right_spans.push(Span::raw("  "));
@@ -1051,10 +1057,7 @@ fn build_agent_detail(agent: &Agent, app: &App, lines: &mut Vec<Line<'static>>, 
     }
     if agent.unread > 0 {
         info.push(Span::styled(" \u{00b7} ", Theme::separator()));
-        info.push(Span::styled(
-            format!("{} unread", agent.unread),
-            Style::default().fg(palette::YELLOW),
-        ));
+        info.push(Span::styled(agent.unread_label(), unread_style(agent)));
     }
     finalize_detail_spans(&mut info, w);
     lines.push(Line::from(info));

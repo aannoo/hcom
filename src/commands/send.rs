@@ -92,6 +92,10 @@ pub struct SendArgs {
     #[arg(long)]
     pub thread: Option<String>,
 
+    /// Don't wake idle agents: they read it on their next turn or tool call
+    #[arg(long)]
+    pub no_wake: bool,
+
     // ── Sender ──
     /// External sender identity
     #[arg(long)]
@@ -220,8 +224,14 @@ impl SendArgs {
 
 /// Get formatted recipient feedback showing who received the message.
 ///
-/// `thread` is set when delivery was limited to that thread's members.
-fn get_recipient_feedback(db: &HcomDb, delivered_to: &[String], thread: Option<&str>) -> String {
+/// `thread` is set when delivery was limited to that thread's members, `held_by`
+/// names the idle recipients the message did not wake.
+fn get_recipient_feedback(
+    db: &HcomDb,
+    delivered_to: &[String],
+    thread: Option<&str>,
+    held_by: &[String],
+) -> String {
     if delivered_to.is_empty() {
         return match thread {
             Some(thread) => {
@@ -231,7 +241,11 @@ fn get_recipient_feedback(db: &HcomDb, delivered_to: &[String], thread: Option<&
         };
     }
     if delivered_to.len() > 10 {
-        return format!("Sent to {} agents", delivered_to.len());
+        let held = match held_by.len() {
+            0 => String::new(),
+            n => format!(" ({n} idle, not woken: will read it on their next turn or tool call)"),
+        };
+        return format!("Sent to {} agents{held}", delivered_to.len());
     }
 
     let mut parts = Vec::new();
@@ -239,12 +253,38 @@ fn get_recipient_feedback(db: &HcomDb, delivered_to: &[String], thread: Option<&
         if let Ok(Some(data)) = db.get_instance_full(name) {
             let icon = status_icon(&data.status);
             let display = identity::get_display_name(db, name);
-            parts.push(format!("{icon} {display}"));
+            let held = if held_by.contains(name) {
+                " (idle, not woken: will read it on its next turn or tool call)"
+            } else {
+                ""
+            };
+            parts.push(format!("{icon} {display}{held}"));
         } else {
             parts.push(format!("◌ {name}"));
         }
     }
     format!("Sent to: {}", parts.join(", "))
+}
+
+/// Idle recipients this message does not wake: sent with `--no-wake`, or held by
+/// `hcom config wake`. One inside `hcom listen` is waiting and returns with any
+/// message, so it does not count. Remote agents follow their own device's config.
+fn held_recipients(
+    db: &HcomDb,
+    delivered_to: &[String],
+    no_wake: bool,
+    config_wakes: bool,
+) -> Vec<String> {
+    let is_local = |name: &str| matches!(db.get_instance_full(name), Ok(Some(row)) if !crate::instances::is_remote_instance(&row));
+    delivered_to
+        .iter()
+        .filter(|name| {
+            (no_wake || (!config_wakes && is_local(name)))
+                && db.is_idle(name)
+                && !crate::delivery::in_listen(db, name)
+        })
+        .cloned()
+        .collect()
 }
 
 struct ResolvedDelivery {
@@ -448,6 +488,9 @@ pub fn send_message(
         }
         if let Some(bundle_id) = &env.bundle_id {
             data["bundle_id"] = serde_json::json!(bundle_id);
+        }
+        if env.no_wake {
+            data["wake"] = serde_json::json!(false);
         }
     }
 
@@ -868,6 +911,8 @@ pub fn cmd_send(db: &HcomDb, args: &SendArgs, ctx: Option<&CommandContext>) -> i
         return 1;
     }
 
+    envelope.no_wake = args.no_wake;
+
     if let Some(ref reply_to) = envelope.reply_to {
         if let Some(local_id) = resolve_reply_to_local(db, reply_to) {
             // Refuse before any inline bundle is created; send_message repeats this check for its direct callers.
@@ -1148,7 +1193,8 @@ pub fn cmd_send(db: &HcomDb, args: &SendArgs, ctx: Option<&CommandContext>) -> i
     let has_envelope = envelope.intent.is_some()
         || envelope.reply_to.is_some()
         || envelope.thread.is_some()
-        || envelope.bundle_id.is_some();
+        || envelope.bundle_id.is_some()
+        || envelope.no_wake;
 
     let (event_id, delivered_to) = match send_message(
         db,
@@ -1168,11 +1214,17 @@ pub fn cmd_send(db: &HcomDb, args: &SendArgs, ctx: Option<&CommandContext>) -> i
     // that failed earlier leaves it to the router.
     crate::cli_context::claim_inline_delivery();
 
+    // Read before any recipient's status can change under the feedback below.
+    let wake = crate::config::WakePolicy::load();
+    let intent = envelope.intent.as_ref().map(|i| i.as_str());
+    let held_by = held_recipients(db, &delivered_to, envelope.no_wake, wake.wakes(intent));
+
     // ── Feedback ──
     if args.json {
         let out = serde_json::json!({
             "event_id": event_id,
             "delivered_to": delivered_to,
+            "held_by": held_by,
         });
         println!("{}", serde_json::to_string(&out).unwrap());
         crate::relay::worker::try_spawn_worker();
@@ -1191,8 +1243,8 @@ pub fn cmd_send(db: &HcomDb, args: &SendArgs, ctx: Option<&CommandContext>) -> i
             .thread
             .as_deref()
             .filter(|_| preview_delivery.is_thread_resolved),
+        &held_by,
     );
-
     // Use the same adhoc-only receive policy as other commands. With --from,
     // the invoking instance receives while the outgoing author stays external.
     let receiver = ctx
@@ -2112,6 +2164,72 @@ mod tests {
         assert_eq!(reply_to.as_deref(), Some("42:BOXE"));
         assert_eq!(reply_to_local, Some(100));
         assert_eq!(thread.as_deref(), Some("thread-remote-99"));
+
+        cleanup_test_db(path);
+    }
+
+    #[test]
+    #[serial]
+    fn no_wake_marks_the_message_and_reports_who_was_not_woken() {
+        let (db, path, _env) = setup_test_db();
+        db.conn()
+            .execute(
+                "INSERT INTO instances (name, status, created_at) VALUES
+                 ('sender', 'active', 1000.0), ('idle', 'listening', 1000.0),
+                 ('busy', 'active', 1000.0), ('waiter', 'listening', 1000.0)",
+                [],
+            )
+            .unwrap();
+        db.upsert_notify_endpoint("waiter", "listen", 1).unwrap();
+        let send = |flags: &[&str]| {
+            let mut argv = vec!["send", "@idle", "@busy", "@waiter", "--from", "sender"];
+            argv.extend(flags);
+            argv.extend(["--", "fyi"]);
+            let mut args = SendArgs::try_parse_from(argv).unwrap();
+            args.had_separator = true;
+            cmd_send(&db, &args, None)
+        };
+        let last = || -> (i64, serde_json::Value) {
+            db.conn()
+                .query_row(
+                    "SELECT id, data FROM events WHERE type = 'message' ORDER BY id DESC LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get::<_, String>(1)?)),
+                )
+                .map(|(id, raw)| (id, serde_json::from_str(&raw).unwrap()))
+                .unwrap()
+        };
+
+        assert_eq!(send(&[]), 0);
+        let (id, data) = last();
+        assert!(data.get("wake").is_none());
+
+        let reply_to = id.to_string();
+        for flags in [
+            &["--intent", "inform"][..],
+            &["--intent", "request"],
+            &["--intent", "ack", "--reply-to", &reply_to],
+        ] {
+            assert_eq!(send(&[&["--no-wake"], flags].concat()), 0, "{flags:?}");
+            assert_eq!(last().1["wake"], false, "{flags:?}");
+        }
+
+        let to = ["idle", "busy", "waiter"].map(String::from);
+        let held = held_recipients(&db, &to, true, true);
+        assert_eq!(held, ["idle"], "`hcom listen` returns with any message");
+        let feedback = get_recipient_feedback(&db, &to, None, &held);
+        assert_eq!(feedback.matches("not woken").count(), 1);
+
+        // An ordinary message, held only by `hcom config wake`.
+        assert!(held_recipients(&db, &to, false, true).is_empty());
+        assert_eq!(held_recipients(&db, &to, false, false), ["idle"]);
+        db.conn()
+            .execute(
+                "UPDATE instances SET origin_device_id = 'other' WHERE name = 'idle'",
+                [],
+            )
+            .unwrap();
+        assert!(held_recipients(&db, &to, false, false).is_empty());
 
         cleanup_test_db(path);
     }

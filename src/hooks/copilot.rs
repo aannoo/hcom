@@ -588,7 +588,9 @@ fn handle_agentstop(
     if from_subagent_session(payload, &instance) {
         return (json!({ "decision": "allow" }), None);
     }
-    if let Some(prepared) = hook_pending_messages(db, &instance) {
+    if db.has_pending(&instance.name)
+        && let Some(prepared) = hook_pending_messages(db, &instance)
+    {
         return (
             json!({ "decision": "block", "reason": prepared.formatted }),
             Some(prepared.ack),
@@ -831,7 +833,7 @@ fn handle_ext_poll(db: &HcomDb, ctx: &HcomContext, argv: &[String]) -> Value {
     if let Some(inflight) = ExtInflight::live(db, &instance, flag(argv, "--session-id")) {
         return json!({ "name": name, "inflight": inflight.last_event_id });
     }
-    let Some(prepared) = common::prepare_pending_messages(db, name) else {
+    let Some(prepared) = common::prepare_waking_messages(db, name) else {
         return json!({ "name": name });
     };
     let inflight = ExtInflight {

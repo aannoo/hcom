@@ -216,6 +216,25 @@ pub fn config_set_and_apply(key: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Put a changed `wake` setting into effect. Returns the idle agents that waiting
+/// mail now wakes.
+pub(crate) fn apply_wake(db: &HcomDb) -> Vec<String> {
+    let woken = db
+        .iter_instances_full()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|inst| {
+            !crate::instances::is_remote_instance(inst)
+                && inst.status == crate::shared::ST_LISTENING
+                && !crate::delivery::in_listen(db, &inst.name)
+                && db.has_pending(&inst.name)
+        })
+        .map(|inst| crate::identity::get_full_name(&inst))
+        .collect();
+    crate::notify::wake_all(db);
+    woken
+}
+
 /// `value` as `hcom config` prints it. Config output ends up in scrollback, logs
 /// and agent transcripts, so the relay broker password never does.
 fn display_value(key: &str, value: String) -> String {
@@ -227,7 +246,7 @@ fn display_value(key: &str, value: String) -> String {
 }
 
 /// Get a config value and its source: env var, config.toml, or default.
-/// Relay fields skip the env var: the loader reads them from config.toml only.
+/// File-only fields skip the env var, as the loader does.
 /// Keys that are not config fields (e.g. HCOM_DIR) are read from env only.
 pub fn config_get(key: &str) -> (String, &'static str) {
     let Some(field) = crate::config::user_field(key) else {
@@ -236,7 +255,7 @@ pub fn config_get(key: &str) -> (String, &'static str) {
             Err(_) => (String::new(), "default"),
         };
     };
-    if !field.is_relay()
+    if !field.is_file_only()
         && let Ok(val) = std::env::var(field.env)
     {
         return (val, "env");
@@ -894,7 +913,10 @@ pub fn cmd_config(db: &HcomDb, args: &ConfigArgs, ctx: Option<&CommandContext>) 
             .unwrap_or_else(|_| "vim".to_string());
         let status = std::process::Command::new(&editor).arg(&path).status();
         match status {
-            Ok(s) if s.success() => return 0,
+            Ok(s) if s.success() => {
+                apply_wake(db);
+                return 0;
+            }
             Ok(s) => {
                 eprintln!("Editor exited with {s}");
                 return 1;
@@ -908,7 +930,9 @@ pub fn cmd_config(db: &HcomDb, args: &ConfigArgs, ctx: Option<&CommandContext>) 
 
     // Reset mode — delegate to reset.rs for proper timestamped archiving + env file
     if reset_mode {
-        return super::reset_ops::reset_config();
+        let rc = super::reset_ops::reset_config();
+        apply_wake(db);
+        return rc;
     }
 
     // No args: show all config
@@ -1033,6 +1057,13 @@ pub fn cmd_config(db: &HcomDb, args: &ConfigArgs, ctx: Option<&CommandContext>) 
             println!("Unset {key}");
         } else {
             println!("Set {key} = {value}");
+        }
+        if key == "HCOM_WAKE" {
+            let woken = apply_wake(db);
+            if !woken.is_empty() {
+                println!("Waking for unread messages: {}", woken.join(", "));
+            }
+            return 0;
         }
         note_env_override(&key);
         if key == "HCOM_AUTO_APPROVE" && !update_auto_approve_permissions() {
@@ -1326,6 +1357,28 @@ How it works:
 Usage (if needed):
   hcom config HCOM_TIMEOUT 3600   # 1 hour
   export HCOM_TIMEOUT=3600        # via environment",
+        ),
+
+        "HCOM_WAKE" => Some(
+            "\
+HCOM_WAKE - Which messages wake an idle agent
+
+  hcom config wake on             # all of them (default)
+  hcom config wake off            # none
+  hcom config wake request,ack    # these intents (request, inform, ack)
+
+Messages that don't wake an agent stay unread until its next turn or tool call,
+and are then delivered in order. They never extend a turn. `hcom listen` still
+returns every message.
+
+With a list of intents, messages sent without an intent still wake: yours, and
+the event notifications an agent subscribed to.
+
+Applies at once to running agents on this device. If a change allows messages
+that are already waiting, it wakes the agents they were sent to. Set in
+config.toml only; an HCOM_WAKE environment variable has no effect.
+
+For a single message: hcom send --no-wake",
         ),
 
         "HCOM_SUBAGENT_TIMEOUT" => Some(

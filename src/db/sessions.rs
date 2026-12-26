@@ -1,5 +1,6 @@
 //! Session and process binding helpers.
 
+use crate::config::WakePolicy;
 use anyhow::{Result, bail};
 use rusqlite::{OptionalExtension, Transaction, params};
 
@@ -242,11 +243,18 @@ impl HcomDb {
         }
     }
 
-    /// Check if there are pending (unread) messages for an instance.
+    /// Whether an instance has unread mail that may start a turn.
+    ///
+    /// False when none of it may wake an agent: sent with `--no-wake`, or held by
+    /// `hcom config wake`. That mail still goes out, in order, with the next batch ([`Self::get_unread_messages`]).
     ///
     /// Lightweight check — parses only the JSON `data` column (skipping full
     /// Message construction) and returns on the first matching row.
     pub fn has_pending(&self, name: &str) -> bool {
+        self.has_pending_under(name, WakePolicy::load)
+    }
+
+    fn has_pending_under(&self, name: &str, policy: impl FnOnce() -> WakePolicy) -> bool {
         let last_event_id = match self.get_instance_status(name) {
             Ok(Some(status)) => status.last_event_id,
             // No instance row (e.g. a launch placeholder deleted after restore_stopped
@@ -279,9 +287,12 @@ impl HcomDb {
             }
         };
 
+        // Read only once there is mail to decide on: this is polled.
+        let policy = std::cell::LazyCell::new(policy);
         for data in rows.flatten() {
             if let Ok(json) = serde_json::from_str::<serde_json::Value>(&data)
                 && Self::should_deliver_to(&json, name)
+                && Self::may_wake(&json, &policy)
             {
                 return true;
             }
@@ -715,6 +726,73 @@ mod tests {
             )
             .unwrap();
         assert!(db.has_pending("real"));
+
+        cleanup_test_db(db_path);
+    }
+
+    #[test]
+    fn config_wake_decides_which_mail_is_pending() {
+        let (db, db_path) = setup_full_test_db();
+        db.conn
+            .execute(
+                "INSERT INTO instances (name, created_at, last_event_id) VALUES ('luna', 1.0, 0)",
+                [],
+            )
+            .unwrap();
+        let send = |intent: &str| {
+            let data = serde_json::json!({
+                "from": "nova", "scope": "mentions", "mentions": ["luna"],
+                "text": "hi", "intent": intent,
+            });
+            db.log_event("message", "nova", &data).unwrap();
+        };
+        // Passed in: config.toml is shared with tests running in parallel.
+        let pending = |policy: &str| db.has_pending_under("luna", || policy.parse().unwrap());
+
+        send("inform");
+        assert!(pending("on"));
+        assert!(!pending("request,ack"));
+        assert_eq!(db.get_unread_messages("luna").len(), 1, "still unread");
+        send("request");
+        assert!(pending("request,ack"));
+        assert!(!pending("off"));
+        assert!(pending("on"), "a change releases the mail");
+
+        cleanup_test_db(db_path);
+    }
+
+    #[test]
+    fn no_wake_mail_is_pending_only_alongside_waking_mail() {
+        let (db, db_path) = setup_full_test_db();
+        db.conn
+            .execute(
+                "INSERT INTO instances (name, created_at, last_event_id) VALUES ('luna', 1.0, 0)",
+                [],
+            )
+            .unwrap();
+        let send = |text: &str, extra: serde_json::Value| {
+            let mut data = serde_json::json!({
+                "from": "nova", "scope": "mentions", "mentions": ["luna"], "text": text,
+            });
+            data.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            db.log_event("message", "nova", &data).unwrap();
+        };
+        let unread = || -> Vec<String> {
+            db.get_unread_messages("luna")
+                .into_iter()
+                .map(|m| m.text)
+                .collect()
+        };
+
+        send("held", serde_json::json!({"wake": false}));
+        assert!(!db.has_pending("luna"));
+        assert_eq!(unread(), ["held"], "still unread");
+
+        send("waking", serde_json::json!({}));
+        assert!(db.has_pending("luna"));
+        assert_eq!(unread(), ["held", "waking"], "both go out, in order");
 
         cleanup_test_db(db_path);
     }

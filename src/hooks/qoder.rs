@@ -388,7 +388,7 @@ fn handle_stop(
     let Some(instance) = resolved_instance(db, ctx, payload) else {
         return (json!({}), None);
     };
-    if let Some(prepared) = common::prepare_pending_messages(db, &instance.name) {
+    if let Some(prepared) = common::prepare_waking_messages(db, &instance.name) {
         // Status stays active; it goes `listening` on an empty Stop.
         return (
             json!({ "decision": "block", "reason": prepared.formatted }),
@@ -950,6 +950,42 @@ mod tests {
             db.get_instance_full("memo").unwrap().unwrap().status,
             "listening"
         );
+    }
+
+    #[test]
+    fn no_wake_mail_joins_a_running_turn_but_never_extends_it() {
+        let (dir, db) = db_with_instance("own-sid");
+        let ctx = hook_ctx(dir.path());
+        let send = |text: &str, wake: bool| {
+            db.log_event(
+                "message",
+                "luna",
+                &json!({
+                    "from": "luna", "scope": "mentions", "mentions": ["memo"],
+                    "delivered_to": ["memo"], "text": text, "wake": wake,
+                }),
+            )
+            .unwrap();
+        };
+        let payload = |event: &str| {
+            HookPayload::from_qoder(event, json!({"session_id": "own-sid", "tool_name": "Bash"}))
+        };
+        send("HELD-MAIL", false);
+
+        let (out, ack) = handle_stop(&db, &ctx, &payload("Stop"));
+        assert_eq!(out, json!({}), "the turn ends");
+        assert!(ack.is_none());
+
+        let (out, ack) = handle_posttooluse(&db, &ctx, &payload("PostToolUse"));
+        assert!(out.to_string().contains("HELD-MAIL"), "{out}");
+        assert!(ack.is_some());
+
+        // Not acknowledged above, so a waking message brings it along.
+        send("WAKING-MAIL", true);
+        let (out, _) = handle_stop(&db, &ctx, &payload("Stop"));
+        assert_eq!(out["decision"], "block");
+        let reason = out["reason"].as_str().unwrap();
+        assert!(reason.contains("HELD-MAIL") && reason.contains("WAKING-MAIL"));
     }
 
     #[test]

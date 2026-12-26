@@ -484,6 +484,7 @@ fn load_instances(conn: &Connection, device_uuid: &str, now: f64) -> (Vec<Agent>
             directory,
             tag: tag.unwrap_or_default(),
             unread: 0, // computed separately
+            held: 0,
             last_event_id: last_event_id.map(|id| id as u64),
             device_name,
             sync_age,
@@ -564,11 +565,10 @@ fn compute_unread_batch(conn: &Connection, agents: &mut [Agent]) {
         .map(|rows| rows.flatten().collect())
         .unwrap_or_default();
 
-    let mut broadcast_ids: Vec<u64> = Vec::new();
-    let mut broadcast_by_sender: std::collections::HashMap<String, Vec<u64>> =
-        std::collections::HashMap::new();
-    let mut mentions_by_recipient: std::collections::HashMap<String, Vec<u64>> =
-        std::collections::HashMap::new();
+    let mut all = MessageIndex::default();
+    let mut held = MessageIndex::default();
+    // Read only once there is mail to decide on.
+    let policy = std::cell::LazyCell::new(crate::config::WakePolicy::load);
 
     for (event_id, data) in &msgs {
         let json = match serde_json::from_str::<serde_json::Value>(data) {
@@ -581,16 +581,36 @@ fn compute_unread_batch(conn: &Connection, agents: &mut [Agent]) {
             continue;
         }
 
-        let from = json_str(&json, "from", "");
-        let scope = json_str(&json, "scope", "broadcast");
+        all.add(*event_id, &json);
+        if !crate::db::HcomDb::may_wake(&json, &policy) {
+            held.add(*event_id, &json);
+        }
+    }
 
-        match scope {
+    for agent in agents.iter_mut() {
+        agent.unread = all.count(agent);
+        agent.held = held.count(agent);
+    }
+}
+
+/// Message ids, ascending, by who receives them.
+#[derive(Default)]
+struct MessageIndex {
+    broadcast_ids: Vec<u64>,
+    broadcast_by_sender: std::collections::HashMap<String, Vec<u64>>,
+    mentions_by_recipient: std::collections::HashMap<String, Vec<u64>>,
+}
+
+impl MessageIndex {
+    fn add(&mut self, event_id: u64, json: &serde_json::Value) {
+        let from = json_str(json, "from", "");
+        match json_str(json, "scope", "broadcast") {
             "broadcast" => {
-                broadcast_ids.push(*event_id);
-                broadcast_by_sender
+                self.broadcast_ids.push(event_id);
+                self.broadcast_by_sender
                     .entry(from.to_string())
                     .or_default()
-                    .push(*event_id);
+                    .push(event_id);
             }
             "mentions" => {
                 if let Some(arr) = json.get("mentions").and_then(|m| m.as_array()) {
@@ -598,10 +618,10 @@ fn compute_unread_batch(conn: &Connection, agents: &mut [Agent]) {
                         if recipient == from {
                             continue;
                         }
-                        mentions_by_recipient
+                        self.mentions_by_recipient
                             .entry(recipient.to_string())
                             .or_default()
-                            .push(*event_id);
+                            .push(event_id);
                     }
                 }
             }
@@ -609,16 +629,17 @@ fn compute_unread_batch(conn: &Connection, agents: &mut [Agent]) {
         }
     }
 
-    for agent in agents.iter_mut() {
+    /// How many the agent has not read yet.
+    fn count(&self, agent: &Agent) -> usize {
         let waterline = agent.last_event_id.unwrap_or(0);
-        let mut count = count_gt(&broadcast_ids, waterline);
-        if let Some(self_sent) = broadcast_by_sender.get(&agent.name) {
+        let mut count = count_gt(&self.broadcast_ids, waterline);
+        if let Some(self_sent) = self.broadcast_by_sender.get(&agent.name) {
             count = count.saturating_sub(count_gt(self_sent, waterline));
         }
-        if let Some(mentions) = mentions_by_recipient.get(&agent.name) {
+        if let Some(mentions) = self.mentions_by_recipient.get(&agent.name) {
             count += count_gt(mentions, waterline);
         }
-        agent.unread = count;
+        count
     }
 }
 
@@ -722,6 +743,7 @@ fn load_stopped(conn: &Connection, now: f64, max_age_secs: Option<f64>) -> Vec<A
             directory: directory.to_string(),
             tag: tag.to_string(),
             unread: 0,
+            held: 0,
             last_event_id: None,
             device_name: None,
             sync_age: None,
@@ -1470,6 +1492,7 @@ mod tests {
             directory: String::new(),
             tag: String::new(),
             unread: 0,
+            held: 0,
             last_event_id: Some(last_event_id),
             device_name: None,
             sync_age: None,
@@ -1573,7 +1596,7 @@ mod tests {
         conn.execute(
             "INSERT INTO events (id, type, data) VALUES (3, 'message', ?)",
             rusqlite::params![
-                r#"{"from":"cone","scope":"mentions","mentions":["aone","btwo"],"sender_kind":"agent"}"#
+                r#"{"from":"cone","scope":"mentions","mentions":["aone","btwo"],"sender_kind":"agent","wake":false}"#
             ],
         )
         .unwrap();
@@ -1590,6 +1613,16 @@ mod tests {
         assert_eq!(
             agents[1].unread, 1,
             "btwo: mention(3), self broadcast(4) ignored"
+        );
+        assert_eq!(
+            agents[0].unread_label(),
+            "2 unread",
+            "broadcast(4) wakes it"
+        );
+        assert_eq!(
+            agents[1].unread_label(),
+            "1 held",
+            "mention(3) is --no-wake"
         );
     }
 

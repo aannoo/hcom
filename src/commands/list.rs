@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+use crate::config::WakePolicy;
 use crate::db::{HcomDb, InstanceRow};
 use crate::identity;
 use crate::identity::{get_full_name, resolve_display_name};
@@ -145,20 +146,60 @@ fn read_usage(
         .usage
 }
 
+/// Unread messages, and how many of them are held: sent with `--no-wake`, or
+/// kept from waking idle agents by `hcom config wake`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Unread {
+    count: i64,
+    held: i64,
+}
+
+impl Unread {
+    /// Everything unread waits for the next turn, so nothing is stuck. One waking
+    /// message brings the rest along.
+    fn all_held(self) -> bool {
+        self.count > 0 && self.held == self.count
+    }
+
+    fn add(&mut self, held: bool) {
+        self.count += 1;
+        self.held += i64::from(held);
+    }
+
+    /// ` +2`, or ` +2 held`; empty when nothing is unread.
+    fn badge(self) -> String {
+        match self.count {
+            0 => String::new(),
+            n if self.all_held() => format!(" +{n} held"),
+            n => format!(" +{n}"),
+        }
+    }
+}
+
 /// Get unread message count for a single instance.
-fn get_unread_count(db: &HcomDb, name: &str, last_event_id: i64) -> i64 {
-    db.conn()
-        .query_row(
-            "SELECT COUNT(*) FROM events WHERE id > ? AND type = 'message'
-             AND EXISTS (SELECT 1 FROM json_each(json_extract(data, '$.delivered_to')) WHERE value = ?)",
-            rusqlite::params![last_event_id, name],
-            |row| row.get(0),
-        )
-        .unwrap_or(0)
+fn get_unread_count(db: &HcomDb, name: &str, last_event_id: i64) -> Unread {
+    let policy = WakePolicy::load();
+    let mut unread = Unread::default();
+    let Ok(mut stmt) = db.conn().prepare(
+        "SELECT COALESCE(json_extract(data, '$.wake') = 0, 0), json_extract(data, '$.intent')
+         FROM events WHERE id > ? AND type = 'message'
+         AND EXISTS (SELECT 1 FROM json_each(json_extract(data, '$.delivered_to')) WHERE value = ?)",
+    ) else {
+        return unread;
+    };
+    let Ok(rows) = stmt.query_map(rusqlite::params![last_event_id, name], |row| {
+        Ok((row.get::<_, bool>(0)?, row.get::<_, Option<String>>(1)?))
+    }) else {
+        return unread;
+    };
+    for (no_wake, intent) in rows.flatten() {
+        unread.add(no_wake || !policy.wakes(intent.as_deref()));
+    }
+    unread
 }
 
 /// Get unread counts for all instances in batch.
-fn get_unread_counts_batch(db: &HcomDb, instances: &[InstanceRow]) -> HashMap<String, i64> {
+fn get_unread_counts_batch(db: &HcomDb, instances: &[InstanceRow]) -> HashMap<String, Unread> {
     let recipients: HashMap<&str, i64> = instances
         .iter()
         .filter(|inst| !is_remote_instance(inst))
@@ -169,22 +210,29 @@ fn get_unread_counts_batch(db: &HcomDb, instances: &[InstanceRow]) -> HashMap<St
     };
     let Ok(mut stmt) = db
         .conn()
-        .prepare("SELECT id, json_extract(data, '$.delivered_to') FROM events WHERE type = 'message' AND id > ? ORDER BY id")
+        .prepare("SELECT id, json_extract(data, '$.delivered_to'), COALESCE(json_extract(data, '$.wake') = 0, 0), json_extract(data, '$.intent') FROM events WHERE type = 'message' AND id > ? ORDER BY id")
     else {
         return HashMap::new();
     };
     let Ok(rows) = stmt.query_map([min_cursor], |row| {
-        Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, bool>(2)?,
+            row.get::<_, Option<String>>(3)?,
+        ))
     }) else {
         return HashMap::new();
     };
-    let mut counts = HashMap::new();
+    let policy = WakePolicy::load();
+    let mut counts: HashMap<String, Unread> = HashMap::new();
     // Scan the unread tail once. Joining json_each recipients in SQL otherwise
     // makes SQLite re-scan messages per agent, even inside a single statement.
     for row in rows {
-        let Ok((id, Some(data))) = row else {
+        let Ok((id, Some(data), no_wake, intent)) = row else {
             continue;
         };
+        let held = no_wake || !policy.wakes(intent.as_deref());
         let Ok(data) = serde_json::from_str::<serde_json::Value>(&data) else {
             continue;
         };
@@ -197,7 +245,7 @@ fn get_unread_counts_batch(db: &HcomDb, instances: &[InstanceRow]) -> HashMap<St
                 && id > *cursor
                 && seen.insert(name)
             {
-                *counts.entry(name.to_owned()).or_insert(0) += 1;
+                counts.entry(name.to_owned()).or_default().add(held);
             }
         }
     }
@@ -379,6 +427,7 @@ pub fn cmd_list(db: &HcomDb, args: &ListArgs, ctx: Option<&CommandContext>) -> i
                 .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or(serde_json::json!({}));
 
+            let unread = unread_counts.get(&data.name).copied().unwrap_or_default();
             let payload = serde_json::json!({
                 "name": full_name,
                 "status": status,
@@ -386,7 +435,8 @@ pub fn cmd_list(db: &HcomDb, args: &ListArgs, ctx: Option<&CommandContext>) -> i
                 "status_detail": data.status_detail,
                 "status_age_seconds": age_seconds,
                 "description": description,
-                "unread_count": unread_counts.get(&data.name).copied().unwrap_or(0),
+                "unread_count": unread.count,
+                "held_count": unread.held,
                 "headless": data.background != 0,
                 "session_id": data.session_id.as_deref().unwrap_or(""),
                 "directory": data.directory,
@@ -470,6 +520,15 @@ pub fn cmd_list(db: &HcomDb, args: &ListArgs, ctx: Option<&CommandContext>) -> i
     } else {
         println!("Your name: (not participating)");
     }
+    match WakePolicy::load() {
+        WakePolicy::On => {}
+        WakePolicy::Off => {
+            println!("Wake: off (messages wait for an idle agent's next turn or tool call)")
+        }
+        policy => println!(
+            "Wake: {policy} (other intents wait for an idle agent's next turn or tool call)"
+        ),
+    }
     println!();
 
     // Check if multiple tool types exist
@@ -497,10 +556,12 @@ pub fn cmd_list(db: &HcomDb, args: &ListArgs, ctx: Option<&CommandContext>) -> i
         if is_remote_instance(data) {
             n += 9; // " [remote]"
         }
-        let uc = unread_counts.get(&data.name).copied().unwrap_or(0);
-        if uc > 0 {
-            n += format!(" +{uc}").len();
-        }
+        n += unread_counts
+            .get(&data.name)
+            .copied()
+            .unwrap_or_default()
+            .badge()
+            .len();
         max_name_len = max_name_len.max(n);
     }
     let name_col_width = (max_name_len + 2).max(14);
@@ -549,12 +610,11 @@ pub fn cmd_list(db: &HcomDb, args: &ListArgs, ctx: Option<&CommandContext>) -> i
         };
 
         // Unread
-        let unread = unread_counts.get(&data.name).copied().unwrap_or(0);
-        let unread_str = if unread > 0 {
-            format!(" +{unread}")
-        } else {
-            String::new()
-        };
+        let unread_str = unread_counts
+            .get(&data.name)
+            .copied()
+            .unwrap_or_default()
+            .badge();
 
         // Listening-since suffix: show idle duration for listening agents idle >= 60s
         let listening_since = if status == ST_LISTENING && cs.age_seconds >= 60 {
@@ -798,9 +858,14 @@ fn print_instance_details(
 
     // Unread Count
     let unread = get_unread_count(db, &data.name, data.last_event_id);
-    if unread > 0 {
-        let s = if unread == 1 { "" } else { "s" };
-        println!("  Unread:      {unread} message{s}");
+    if unread.count > 0 {
+        let s = if unread.count == 1 { "" } else { "s" };
+        let held = if unread.all_held() {
+            " (held until its next turn or tool call)"
+        } else {
+            ""
+        };
+        println!("  Unread:      {} message{s}{held}", unread.count);
     }
 
     // Bindings
@@ -1227,7 +1292,7 @@ mod tests {
         db.log_event(
             "message",
             "sender",
-            &serde_json::json!({"delivered_to": ["full", "full", "pend", "remo"]}),
+            &serde_json::json!({"delivered_to": ["full", "full", "pend", "remo"], "wake": false}),
         )
         .unwrap();
         db.log_event("message", "sender", &serde_json::json!({}))
@@ -1247,11 +1312,13 @@ mod tests {
         let instances = db.iter_instances_full().unwrap();
         let counts = get_unread_counts_batch(&db, &instances);
         assert_eq!(counts.len(), 2);
-        assert_eq!(counts["full"], 1);
-        assert_eq!(counts["pend"], 2);
+        assert_eq!(counts["full"], Unread { count: 1, held: 1 });
+        assert_eq!(counts["pend"], Unread { count: 2, held: 1 });
+        assert_eq!(counts["full"].badge(), " +1 held");
+        assert_eq!(counts["pend"].badge(), " +2", "the first one wakes it");
         for inst in instances.iter().filter(|inst| !is_remote_instance(inst)) {
             assert_eq!(
-                counts.get(&inst.name).copied().unwrap_or(0),
+                counts.get(&inst.name).copied().unwrap_or_default(),
                 get_unread_count(&db, &inst.name, inst.last_event_id)
             );
         }
@@ -1315,7 +1382,7 @@ mod tests {
                 .iter()
                 .filter_map(|inst| {
                     let count = get_unread_count(&db, &inst.name, inst.last_event_id);
-                    (count > 0).then(|| (inst.name.clone(), count))
+                    (count.count > 0).then(|| (inst.name.clone(), count))
                 })
                 .collect();
             let old_time = start.elapsed();

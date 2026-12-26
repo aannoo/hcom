@@ -109,8 +109,9 @@ async function rpc(args: string[], instance: string | null, onDetached?: () => v
 type Batch = { messages: any[]; ackId: number; hasMore: boolean };
 
 // The oldest unread messages (hcom bounds the batch), or null when the read failed.
-async function readBatch(instance: string, onDetached: () => void): Promise<Batch | null> {
-	const reply = await rpc(["omp-read", "--name", instance], instance, onDetached);
+// Mail sent with --no-wake comes along with other mail, or alone if `held` is set.
+async function readBatch(instance: string, onDetached: () => void, held = false): Promise<Batch | null> {
+	const reply = await rpc(["omp-read", "--name", instance, ...(held ? ["--held"] : [])], instance, onDetached);
 	if (!reply) return null;
 	const messages = reply.messages;
 	const valid =
@@ -306,7 +307,9 @@ export default function hcomExtension(pi: ExtensionAPI) {
 		}
 	}
 
-	async function deliverPending(ctx: ExtensionContext): Promise<void> {
+	// `held`: also deliver mail sent with --no-wake. Only where the turn is sure to
+	// continue, since any other delivery starts or extends one.
+	async function deliverPending(ctx: ExtensionContext, held = false): Promise<void> {
 		currentCtx = ctx;
 		await bindIdentity(ctx);
 		const name = instanceName;
@@ -325,7 +328,7 @@ export default function hcomExtension(pi: ExtensionAPI) {
 		}
 		deliveryInFlight = true;
 		try {
-			const batch = await readBatch(name, onDetached);
+			const batch = await readBatch(name, onDetached, held);
 			if (gen !== generation) return;
 			if (!batch) {
 				lastPendingPollAt = 0; // failed read: the next reconcile retries
@@ -634,7 +637,7 @@ export default function hcomExtension(pi: ExtensionAPI) {
 
 	pi.on("tool_result", async (_event, ctx) => {
 		if (ctx.agent.kind !== "main") return;
-		await deliverPending(ctx);
+		await deliverPending(ctx, true);
 	});
 
 	pi.on("turn_end", async (_event, ctx) => {

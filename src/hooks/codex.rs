@@ -901,9 +901,12 @@ fn handle_userpromptsubmit(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
+    // The user's own prompt takes unread mail along, as in Claude.
     if prompt.trim() != HCOM_TRIGGER {
-        set_prompt_active(db, &instance.name);
-        return hook_noop();
+        return prepare_codex_delivery(db, &instance.name).unwrap_or_else(|| {
+            set_prompt_active(db, &instance.name);
+            hook_noop()
+        });
     }
 
     // Another wake or a tool hook can deliver the batch while this one waits in
@@ -2399,6 +2402,51 @@ mod tests {
         let user = rollout("user.jsonl", "user");
         assert!(!is_side_chat(&user));
         assert!(!is_side_chat("/missing.jsonl"));
+    }
+
+    #[test]
+    #[serial]
+    fn a_typed_prompt_takes_unread_mail_along() {
+        let (_env_dir, _hcom_dir, _home, _guard) = isolated_test_env();
+        let (_dir, db, ctx) = db_with_listening_codex();
+        let payload = HookPayload::from_codex_native(
+            "UserPromptSubmit",
+            serde_json::json!({
+                "session_id": "main-sid", "transcript_path": "/rollout-main.jsonl",
+                "cwd": "/work", "prompt": "fix the bug",
+            }),
+        );
+        assert!(matches!(
+            handle_userpromptsubmit(&db, &ctx, &payload),
+            HookResult::Allow {
+                additional_context: None,
+                ..
+            }
+        ));
+        let row = db.get_instance_full("luna").unwrap().unwrap();
+        assert_eq!(
+            (row.status.as_str(), row.status_context.as_str()),
+            ("active", "prompt")
+        );
+
+        db.log_event(
+            "message",
+            "nova",
+            &serde_json::json!({
+                "from": "nova", "scope": "mentions", "mentions": ["luna"],
+                "text": "HELD-MAIL", "wake": false,
+            }),
+        )
+        .unwrap();
+        let HookResult::Allow {
+            additional_context: Some(context),
+            delivery_ack: Some(_),
+            ..
+        } = handle_userpromptsubmit(&db, &ctx, &payload)
+        else {
+            panic!("mail not delivered with the prompt");
+        };
+        assert!(context.contains("HELD-MAIL"));
     }
 
     #[test]

@@ -12,7 +12,7 @@ use std::sync::{LazyLock, Mutex};
 static RE_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9-]+$").unwrap());
 static RE_PRESET_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9_]+$").unwrap());
 
-use crate::{paths, tool::Tool};
+use crate::{messages::MessageIntent, paths, tool::Tool};
 
 /// Global configuration instance, lazily initialized and resettable for tests.
 static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
@@ -158,8 +158,15 @@ pub(crate) struct ConfigField {
 
 impl ConfigField {
     /// Relay fields are file-only and managed by `hcom relay`.
-    pub(crate) fn is_relay(&self) -> bool {
+    fn is_relay(&self) -> bool {
         self.name.starts_with("relay")
+    }
+
+    /// Read from config.toml alone and never exported to agents. Launched agents
+    /// carry every other setting in env as of their launch; `wake` has to reach
+    /// the ones already running.
+    pub(crate) fn is_file_only(&self) -> bool {
+        self.is_relay() || self.name == "wake"
     }
 }
 
@@ -240,6 +247,7 @@ pub(crate) static FIELDS: LazyLock<Vec<ConfigField>> = LazyLock::new(|| {
     f("codex_system_prompt", "HCOM_CODEX_SYSTEM_PROMPT", "launch.codex.system_prompt", Str, "System prompt for codex on launch"),
     f("timeout", "HCOM_TIMEOUT", "preferences.timeout", Int, "Idle timeout in seconds (default: 86400)"),
     f("auto_approve", "HCOM_AUTO_APPROVE", "preferences.auto_approve", Bool, "Auto-approve safe hcom commands"),
+    f("wake", "HCOM_WAKE", "preferences.wake", Str, "Which messages wake an idle agent (on | off | intents, e.g. request,ack)"),
     f("name_export", "HCOM_NAME_EXPORT", "preferences.name_export", Str, "Export instance name to custom env var"),
     f("relay", "HCOM_RELAY", "relay.url", Str, "Relay MQTT broker URL (managed by hcom relay)"),
     f("relay_id", "HCOM_RELAY_ID", "relay.id", Str, "Relay group identifier (managed by hcom relay)"),
@@ -346,6 +354,77 @@ pub struct HcomConfig {
     pub theme: String,
     pub tui_fg: String,
     pub tui_bg: String,
+    /// Which messages wake an idle agent; parsed by [`WakePolicy`].
+    pub wake: String,
+}
+
+/// The `wake` setting: which messages may start or extend a turn. The others stay
+/// unread until the agent's next turn, as if sent with `--no-wake`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WakePolicy {
+    On,
+    Off,
+    /// Only these intents. A message without one still wakes: it is a person's, or
+    /// a notification the agent subscribed to.
+    Intents(Vec<MessageIntent>),
+}
+
+impl WakePolicy {
+    /// The current setting, read from config.toml so that running agents follow a
+    /// change. An invalid value counts as `on`; `hcom config` reports it.
+    pub fn load() -> Self {
+        let (values, _) = read_toml_values(&ensure_config_file());
+        values
+            .get("wake")
+            .and_then(|v| v.as_string().parse().ok())
+            .unwrap_or(Self::On)
+    }
+
+    pub fn wakes(&self, intent: Option<&str>) -> bool {
+        match (self, intent) {
+            (Self::On, _) => true,
+            (Self::Off, _) => false,
+            (Self::Intents(_), None) => true,
+            (Self::Intents(intents), Some(intent)) => intents.iter().any(|i| i.as_str() == intent),
+        }
+    }
+}
+
+impl std::str::FromStr for WakePolicy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "on" => return Ok(Self::On),
+            "off" => return Ok(Self::Off),
+            _ => {}
+        }
+        s.split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|part| !part.is_empty())
+            .map(str::parse)
+            .collect::<Result<Vec<_>, _>>()
+            .ok()
+            .filter(|intents| !intents.is_empty())
+            .map(Self::Intents)
+            .ok_or_else(|| {
+                format!(
+                    "wake must be on, off, or intents that wake (request, inform, ack). Got '{s}'"
+                )
+            })
+    }
+}
+
+impl std::fmt::Display for WakePolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::On => f.write_str("on"),
+            Self::Off => f.write_str("off"),
+            Self::Intents(intents) => {
+                let names: Vec<_> = intents.iter().map(MessageIntent::as_str).collect();
+                f.write_str(&names.join(","))
+            }
+        }
+    }
 }
 
 impl Default for HcomConfig {
@@ -376,6 +455,7 @@ impl Default for HcomConfig {
             theme: String::new(),
             tui_fg: String::new(),
             tui_bg: String::new(),
+            wake: "on".to_string(),
         }
     }
 }
@@ -495,6 +575,10 @@ impl HcomConfig {
             }
         }
 
+        if let Err(e) = self.wake.parse::<WakePolicy>() {
+            errors.insert("wake".into(), e);
+        }
+
         // Validate shell-quoted args fields
         for spec in crate::integration_spec::ALL
             .iter()
@@ -570,6 +654,7 @@ impl HcomConfig {
             "theme" => Some(self.theme.clone()),
             "tui_fg" => Some(self.tui_fg.clone()),
             "tui_bg" => Some(self.tui_bg.clone()),
+            "wake" => Some(self.wake.clone()),
             _ => None,
         }
     }
@@ -618,6 +703,7 @@ impl HcomConfig {
             "theme" => self.theme = value.to_string(),
             "tui_fg" => self.tui_fg = value.to_string(),
             "tui_bg" => self.tui_bg = value.to_string(),
+            "wake" => self.wake = value.to_string(),
             _ => return Err(format!("unknown field: {field}")),
         }
         Ok(())
@@ -703,24 +789,24 @@ impl HcomConfig {
         (config, errors)
     }
 
-    /// HCOM_* env for launched agents. Relay fields are file-only on load, and
-    /// the PSK must never cross a process boundary, so none are exported.
+    /// HCOM_* env for launched agents, without the file-only fields. The relay
+    /// PSK must never cross a process boundary.
     pub fn to_env_dict(&self) -> HashMap<String, String> {
         FIELDS
             .iter()
-            .filter(|f| !f.is_relay())
+            .filter(|f| !f.is_file_only())
             .filter_map(|f| Some((f.env.to_string(), self.get_field(f.name)?)))
             .collect()
     }
 }
 
-/// `field`'s env var, from `env_override` or the process env. Relay fields
-/// are file-only (no env override).
+/// `field`'s env var, from `env_override` or the process env. None for
+/// file-only fields.
 fn env_value(
     field: &ConfigField,
     env_override: Option<&HashMap<String, String>>,
 ) -> Option<String> {
-    if field.is_relay() {
+    if field.is_file_only() {
         None
     } else if let Some(overrides) = env_override {
         overrides.get(field.env).cloned()
@@ -1982,6 +2068,24 @@ mod tests {
     }
 
     #[test]
+    fn wake_policy_parses_and_decides_by_intent() {
+        let wakes = |policy: &str| {
+            let policy: WakePolicy = policy.parse().unwrap();
+            [Some("request"), Some("inform"), Some("ack"), None].map(|i| policy.wakes(i))
+        };
+        assert_eq!(wakes("on"), [true; 4]);
+        assert_eq!(wakes("off"), [false; 4]);
+        assert_eq!(wakes("request"), [true, false, false, true]);
+        assert_eq!(wakes("request, ack"), [true, false, true, true]);
+        assert_eq!(wakes("inform ack"), [false, true, true, true]);
+        for bad in ["", ",", "maybe", "on,request", "requests"] {
+            assert!(bad.parse::<WakePolicy>().is_err(), "{bad:?}");
+        }
+        let shown = "request, ack".parse::<WakePolicy>().unwrap().to_string();
+        assert_eq!(shown, "request,ack");
+    }
+
+    #[test]
     fn test_to_env_dict_roundtrip() {
         let config = HcomConfig::default();
         let dict = config.to_env_dict();
@@ -1991,6 +2095,8 @@ mod tests {
         assert_eq!(dict.get("HCOM_AUTO_APPROVE"), Some(&"1".to_string()));
         // Relay fields are file-only; exporting them would only leak them.
         assert!(dict.keys().all(|k| !k.starts_with("HCOM_RELAY")));
+        // An exported copy would keep agents on the value from their launch.
+        assert!(!dict.contains_key("HCOM_WAKE"));
 
         let (roundtrip, errors) = HcomConfig::load_from_sources(&HashMap::new(), Some(&dict));
         assert!(errors.is_empty(), "{errors:?}");
@@ -2370,6 +2476,7 @@ auto_approve = false
             (_, "title_mode") => "label",
             (_, "theme") => "light",
             (_, "tui_fg" | "tui_bg") => "#12aBcD",
+            (_, "wake") => "request,ack",
             (_, name) if name.ends_with("_delivery") => "inject",
             (_, "auto_subscribe") => "sample",
             (_, "bootstrap_exclude") => "rules",
@@ -2405,7 +2512,7 @@ auto_approve = false
             let env = HashMap::from([(field.env.to_string(), expected.to_string())]);
             let (config, _) = HcomConfig::load_from_sources(&HashMap::new(), Some(&env));
             let loaded = config.get_field(field.name).unwrap();
-            if field.is_relay() {
+            if field.is_file_only() {
                 assert_ne!(loaded, expected, "{} must not load from env", field.name);
             } else {
                 assert_eq!(

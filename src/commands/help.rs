@@ -318,6 +318,10 @@ const SEND_HELP: &[HelpEntry] = &[
     ("", "  request: expect a response"),
     ("", "  inform: FYI, no response needed"),
     ("", "  ack: replying to a request (requires --reply-to)"),
+    (
+        "  --no-wake",
+        "Don't wake idle agents: they read it on their next turn or tool call",
+    ),
     ("  --reply-to <id>", "Link to event ID (42 or 42:BOXE)"),
     (
         "  --thread <name>",
@@ -637,6 +641,10 @@ const CONFIG_KEYS_HELP: &[HelpEntry] = &[
     ("  terminal", "Where new agent windows open"),
     ("  hints", "Text appended to all messages agent receives"),
     ("  notes", "Notes appended to agent bootstrap"),
+    (
+        "  wake",
+        "Messages that wake idle agents: on | off | intents (request,ack)",
+    ),
     (
         "  bootstrap_exclude",
         "Bootstrap parts to leave out (see config bootstrap show)",

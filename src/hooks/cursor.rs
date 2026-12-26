@@ -601,7 +601,7 @@ fn handle_stop(
     if payload.raw.get("status").and_then(Value::as_str) != Some("completed") {
         return (json!({}), None);
     }
-    match common::prepare_pending_messages(db, &instance.name) {
+    match common::prepare_waking_messages(db, &instance.name) {
         Some(prepared) => (
             json!({ "followup_message": prepared.formatted }),
             Some(prepared.ack),

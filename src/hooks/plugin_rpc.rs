@@ -139,6 +139,10 @@ pub(crate) fn handle_status(db: &HcomDb, argv: &[String]) -> (i32, String) {
 /// `<tool>-read --name N` returns `{"messages": [...], "has_more": bool}`: the
 /// oldest unread messages, at most one delivery's worth, in event order.
 ///
+/// If all of them were sent with `--no-wake` the batch is empty and `"held": true`
+/// is set, since delivering would start or extend a turn. A plugin passes `--held`
+/// to get them where a turn is certain to continue, such as after a tool call.
+///
 /// `<tool>-read --name N --check` prints `true`/`false` (diagnostics, tests).
 ///
 /// `<tool>-read --name N --ack --up-to ID` advances the cursor to ID, never
@@ -169,6 +173,9 @@ pub(crate) fn handle_read(db: &HcomDb, argv: &[String]) -> (i32, String) {
     };
     if has_flag(argv, "--check") {
         return ok(json!(!unread.is_empty()));
+    }
+    if !unread.is_empty() && !has_flag(argv, "--held") && !db.has_pending(&name) {
+        return ok(json!({ "messages": [], "has_more": false, "held": true }));
     }
     let messages: Vec<Value> = unread.iter().map(common::message_to_value).collect();
     let batch = common::limit_delivery_messages(&messages);
@@ -361,6 +368,34 @@ mod tests {
         let out = reply(&handle_read(&db, &sv(&["--name", "luna"])));
         assert_eq!(out["messages"].as_array().unwrap().len(), 3);
         assert_eq!(out["has_more"], false);
+    }
+
+    #[test]
+    fn read_keeps_back_no_wake_mail_unless_asked() {
+        let (_dir, db) = test_db();
+        save_instance(&db, "luna", 0);
+        let held = db
+            .log_event(
+                "message",
+                "nova",
+                &json!({
+                    "from": "nova", "scope": "mentions", "mentions": ["luna"],
+                    "text": "fyi", "wake": false,
+                }),
+            )
+            .unwrap();
+        let read = |args: &[&str]| reply(&handle_read(&db, &sv(args)));
+
+        let idle = read(&["--name", "luna"]);
+        assert_eq!(idle["messages"], json!([]));
+        assert_eq!(idle["held"], true);
+        let in_turn = read(&["--name", "luna", "--held"]);
+        assert_eq!(in_turn["messages"][0]["event_id"], held);
+        assert!(in_turn.get("held").is_none());
+
+        send(&db, "luna", "wake up");
+        let idle = read(&["--name", "luna"]);
+        assert_eq!(idle["messages"].as_array().unwrap().len(), 2);
     }
 
     #[test]

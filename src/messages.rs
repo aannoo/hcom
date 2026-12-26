@@ -76,6 +76,8 @@ pub struct MessageEnvelope {
     pub reply_to: Option<String>,
     pub thread: Option<String>,
     pub bundle_id: Option<String>,
+    /// Sent with `--no-wake`: never starts or extends a recipient's turn.
+    pub no_wake: bool,
 }
 
 /// Relay metadata for cross-device messages.

@@ -110,11 +110,13 @@ async function rpc(args: string[], instance: string | null, onDetached?: () => v
   return reply as RpcReply
 }
 
-type Batch = { messages: any[]; ackId: number; hasMore: boolean }
+type Batch = { messages: any[]; ackId: number; hasMore: boolean; held: boolean }
 
 // The oldest unread messages (hcom bounds the batch), or null when the read failed.
-async function readBatch(instance: string, onDetached: () => void): Promise<Batch | null> {
-  const reply = await rpc(["opencode-read", "--name", instance], instance, onDetached)
+// Mail sent with --no-wake comes along with other mail, or alone if `held` is set;
+// otherwise the reply only says it is there.
+async function readBatch(instance: string, onDetached: () => void, held = false): Promise<Batch | null> {
+  const reply = await rpc(["opencode-read", "--name", instance, ...(held ? ["--held"] : [])], instance, onDetached)
   if (!reply) return null
   const messages = reply.messages
   const valid =
@@ -124,7 +126,7 @@ async function readBatch(instance: string, onDetached: () => void): Promise<Batc
     log("WARN", "plugin.rpc_failed", instance, { command: "opencode-read", error: "malformed batch" })
     return null
   }
-  return { messages, ackId: messages.at(-1)?.event_id ?? 0, hasMore: reply.has_more === true }
+  return { messages, ackId: messages.at(-1)?.event_id ?? 0, hasMore: reply.has_more === true, held: reply.held === true }
 }
 
 function formatMessagesForInjection(messages: any[], recipientName: string): string {
@@ -374,6 +376,7 @@ function createCore(transport: Transport) {
   let delivery: Delivery | null = null
   let deliveryInFlight = false   // reading a batch / handing it to OpenCode
   let deliveryPending = false    // a wake arrived while delivery was gated; replay it once clear
+  let heldMail = false           // unread mail may be waiting for a turn; the next tool call takes it
   let deliveryRetryScheduled = false
   let unadmittedRetries = 0
   let ackInFlight: Promise<void> | null = null
@@ -488,6 +491,7 @@ function createCore(transport: Transport) {
     delivery = null
     deliveryInFlight = false
     deliveryPending = false
+    heldMail = false
     deliveryRetryScheduled = false
     unadmittedRetries = 0
     ackInFlight = null
@@ -573,6 +577,9 @@ function createCore(transport: Transport) {
         currentModel = launchedModel
         // opencode-start leaves the instance listening.
         lastReportedStatusKey = statusKey("listening")
+        // Held mail may predate the bind, and a first prompt starts a turn before
+        // any read could say so.
+        heldMail = true
         startReconcileTimer()
         log("INFO", "plugin.bound", instanceName, {
           session_id: sessionId,
@@ -636,7 +643,9 @@ function createCore(transport: Transport) {
     })
   }
 
-  async function deliverPending(reason: string): Promise<void> {
+  // `held`: also deliver mail sent with --no-wake. Only where the turn is sure to
+  // continue, since any other delivery starts or extends one.
+  async function deliverPending(reason: string, held = false): Promise<void> {
     const name = instanceName
     const sid = sessionId
     const gen = generation
@@ -653,8 +662,10 @@ function createCore(transport: Transport) {
     }
     deliveryInFlight = true
     try {
-      const batch = await readBatch(name, onDetached)
-      if (gen !== generation || disposed || !batch || batch.messages.length === 0) return
+      const batch = await readBatch(name, onDetached, held)
+      if (gen !== generation || disposed || !batch) return
+      heldMail = batch.held
+      if (batch.messages.length === 0) return
       const sent: Delivery = {
         text: formatMessagesForInjection(batch.messages, name),
         ackId: batch.ackId,
@@ -1108,6 +1119,10 @@ function createCore(transport: Transport) {
       guarded("plugin.tool_status_error", async () => {
         if (instanceName && isBoundSession(sid)) await reportTool(tool, input)
       }),
+    toolAfter: (sid: unknown) =>
+      guarded("plugin.held_delivery_error", async () => {
+        if (heldMail && instanceName && isBoundSession(sid)) await deliverPending("tool_after", true)
+      }),
     messagesTransform: (messages: any[]) => guarded("plugin.transform_error", () => onMessagesTransform(messages)),
     prompt: async (sid: string, messageID: string, text: string) => {
       try {
@@ -1200,6 +1215,7 @@ export const HcomPlugin = async ({ client }: { client: OpenCode1Client }) => {
     event: async ({ event }: { event: any }) => core.event(event),
     "chat.message": async (input: any) => core.chatMessage(input),
     "tool.execute.before": async (input: any, output: any) => core.toolBefore(input.sessionID, input.tool, output.args),
+    "tool.execute.after": async (input: any) => core.toolAfter(input.sessionID),
     "experimental.chat.messages.transform": async (_input: any, output: any) => core.messagesTransform(output.messages ?? []),
     "experimental.session.compacting": async (input: any, output: any) => {
       const context = core.compactionContext(input.sessionID)
@@ -1312,6 +1328,7 @@ async function setupOpenCode2(ctx: Plugin2.Context) {
       if (bootstrap) draft.system.push({ type: "text", text: bootstrap })
     }))
     registrations.push(await ctx.tool.hook("execute.before", (event) => core.toolBefore(event.sessionID, event.tool, event.input)))
+    registrations.push(await ctx.tool.hook("execute.after", (event) => core.toolAfter(event.sessionID)))
     registrations.push(await ctx.session.hook("compaction", (draft) => {
       const context = core.compactionContext(draft.sessionID)
       if (context) draft.system.push({ type: "text", text: context })

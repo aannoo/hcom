@@ -199,7 +199,7 @@ fn reqwatch_reply_exists(db: &HcomDb, request_id: i64, target: &str, sub_caller:
         .query_row(
             "SELECT 1 FROM events_v WHERE id > ? AND type = 'message' \
              AND msg_from = ? AND (\
-               (msg_scope = 'mentions' AND EXISTS (\
+               (msg_scope = 'mentions' AND COALESCE(json_extract(data, '$.wake'), 1) != 0 AND EXISTS (\
                   SELECT 1 FROM json_each(msg_delivered_to) WHERE value = ?\
                 )) \
                OR json_extract(data, '$.reply_to_local') = ? \
@@ -289,7 +289,8 @@ fn sweep_expired_reqwatch_graces(db: &HcomDb, now: f64) {
                        SELECT 1 FROM events_v
                        WHERE id > ?4 AND type = 'message' AND msg_from = ?3
                          AND (
-                             (msg_scope = 'mentions' AND EXISTS (
+                             (msg_scope = 'mentions'
+                              AND COALESCE(json_extract(data, '$.wake'), 1) != 0 AND EXISTS (
                                  SELECT 1 FROM json_each(msg_delivered_to) WHERE value = ?5
                              ))
                              OR json_extract(data, '$.reply_to_local') = ?4
@@ -713,9 +714,11 @@ fn apply_request_watch_transitions(
     data: &serde_json::Value,
     only: Option<&HashSet<String>>,
 ) {
-    if event_type == "message" {
+    let reply_to_id = data.get("reply_to_local").and_then(|v| v.as_i64());
+    // An idle requester sleeps through a `--no-wake` message, so one that doesn't
+    // name the request is no answer: the watch still reports the target going idle.
+    if event_type == "message" && (reply_to_id.is_some() || !HcomDb::is_held(data)) {
         let msg_sender = data.get("from").and_then(|v| v.as_str()).unwrap_or("");
-        let reply_to_id = data.get("reply_to_local").and_then(|v| v.as_i64());
 
         if let Some("mentions") = data.get("scope").and_then(|v| v.as_str()) {
             let msg_delivered_to: Vec<String> = data
@@ -1655,6 +1658,35 @@ mod tests {
         cleanup_test_db(db_path);
     }
 
+    /// An idle requester sleeps through a `--no-wake` message, so it must still
+    /// hear that the target went idle, unless the message replies to the request.
+    #[test]
+    fn a_no_wake_message_answers_a_request_only_as_a_reply() {
+        for (wake, reply, notified) in [(false, false, 1), (false, true, 0), (true, false, 0)] {
+            let (db, db_path) = setup_full_test_db();
+            let request_id = setup_reqwatch_pair(&db, "gora", "nova", "claude");
+            let before = count_reqwatch_without_reply_notifications(&db, "gora");
+            db.log_event(
+                "message",
+                "nova",
+                &serde_json::json!({
+                    "from": "nova", "sender_kind": "instance", "scope": "mentions",
+                    "mentions": ["gora"], "delivered_to": ["gora"], "text": "fyi", "wake": wake,
+                    "reply_to_local": reply.then_some(request_id),
+                }),
+            )
+            .unwrap();
+            let idle = serde_json::json!({"status": "listening", "context": ""});
+            db.log_event("status", "nova", &idle).unwrap();
+            assert_eq!(
+                count_reqwatch_without_reply_notifications(&db, "gora"),
+                before + notified,
+                "wake={wake} reply={reply}"
+            );
+            cleanup_test_db(db_path);
+        }
+    }
+
     #[test]
     fn test_pi_reqwatch_notifies_after_delivery_active_then_listening() {
         let (db, db_path) = setup_full_test_db();
@@ -1754,6 +1786,32 @@ mod tests {
         assert!(
             db.kv_get(&sub_key).unwrap().is_none(),
             "one-shot reqwatch should be claimed and removed"
+        );
+        cleanup_test_db(db_path);
+    }
+
+    #[test]
+    fn a_no_wake_message_during_agy_grace_still_reports_the_idle_target() {
+        let (db, db_path) = setup_full_test_db();
+        setup_reqwatch_pair(&db, "gora", "nabe", "antigravity");
+        let before = count_reqwatch_without_reply_notifications(&db, "gora");
+        db.set_status("nabe", "listening", "").unwrap();
+        let idle = serde_json::json!({"status": "listening", "context": ""});
+        db.log_event("status", "nabe", &idle).unwrap();
+        db.log_event(
+            "message",
+            "nabe",
+            &serde_json::json!({
+                "from": "nabe", "sender_kind": "instance", "scope": "mentions",
+                "mentions": ["gora"], "delivered_to": ["gora"], "text": "fyi", "wake": false,
+            }),
+        )
+        .unwrap();
+
+        sweep_expired_reqwatch_graces(&db, f64::MAX);
+        assert_eq!(
+            count_reqwatch_without_reply_notifications(&db, "gora"),
+            before + 1
         );
         cleanup_test_db(db_path);
     }

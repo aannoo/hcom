@@ -1,5 +1,6 @@
 //! Event append/read methods and message delivery queries.
 
+use crate::config::WakePolicy;
 use anyhow::Result;
 use rusqlite::params;
 
@@ -57,6 +58,17 @@ impl HcomDb {
         }
     }
 
+    /// Whether a message was sent with `--no-wake`: it is delivered with whatever
+    /// turn runs next, but never starts or extends one.
+    pub(crate) fn is_held(json: &serde_json::Value) -> bool {
+        json.get("wake") == Some(&serde_json::Value::Bool(false))
+    }
+
+    /// Whether a message may start or extend a turn under `hcom config wake`.
+    pub(crate) fn may_wake(json: &serde_json::Value, policy: &WakePolicy) -> bool {
+        !Self::is_held(json) && policy.wakes(json.get("intent").and_then(|i| i.as_str()))
+    }
+
     /// Readdress the unread messages that name `old` to `new`, with the watches
     /// on requests among them and its place in their threads. For a launch name that gives way to the name of
     /// the conversation the user picked: whoever wrote to it meant this agent.
@@ -101,7 +113,8 @@ impl HcomDb {
 
     /// Returns true iff there is at least one unread message that names this
     /// instance directly (`scope='mentions'` and the recipient is in the
-    /// `mentions` array). Broadcasts are ignored.
+    /// `mentions` array). Broadcasts are ignored, and so are messages
+    /// that may not wake an agent ([`Self::may_wake`]).
     ///
     /// Used to gate dormant subagent activation: a SubagentStart-allocated
     /// row is in the broadcast recipient set, but we don't want a passing
@@ -123,6 +136,8 @@ impl HcomDb {
             Ok(r) => r,
             Err(_) => return false,
         };
+        // Read only once there is mail to decide on.
+        let policy = std::cell::LazyCell::new(WakePolicy::load);
         for data in rows.flatten() {
             let Ok(json) = serde_json::from_str::<serde_json::Value>(&data) else {
                 continue;
@@ -134,7 +149,7 @@ impl HcomDb {
             if scope != "mentions" {
                 continue;
             }
-            if Self::should_deliver_to(&json, name) {
+            if Self::should_deliver_to(&json, name) && Self::may_wake(&json, &policy) {
                 return true;
             }
         }
@@ -819,6 +834,13 @@ mod tests {
         )
         .unwrap();
         assert!(db.has_direct_unread("luna_reviewer_1"));
+        db.conn
+            .execute(
+                "UPDATE events SET data = json_set(data, '$.wake', json('false'))",
+                [],
+            )
+            .unwrap();
+        assert!(!db.has_direct_unread("luna_reviewer_1"), "sent --no-wake");
         db.conn
             .execute("DELETE FROM instances WHERE name = 'luna_reviewer_1'", [])
             .unwrap();

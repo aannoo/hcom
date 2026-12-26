@@ -1493,7 +1493,7 @@ pub(super) fn run(
             && in_flight.is_none()
             && Instant::now() >= requeue_at
             && !matches!(current_status.as_str(), "stopped" | "inactive")
-            && let Some(prepared) = common::prepare_pending_messages(db, current_name)
+            && let Some(prepared) = next_batch(db, current_name)
         {
             let introduction = introduction(db, current_name);
             let text = match &introduction {
@@ -1556,9 +1556,53 @@ pub(super) fn run(
     drop(client);
 }
 
+/// The unread mail to queue now. During a turn that is all of it: Grok runs it
+/// within the turn or right after. While idle, mail that may not wake the agent waits.
+///
+/// Reads the status itself: the delivery loop's copy predates the events it has
+/// just applied, which may have ended the turn.
+fn next_batch(db: &HcomDb, name: &str) -> Option<common::PreparedDelivery> {
+    if matches!(db.get_status(name), Ok(Some((status, _))) if status == ST_ACTIVE) {
+        common::prepare_pending_messages(db, name)
+    } else {
+        common::prepare_waking_messages(db, name)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_wake_mail_is_queued_only_during_a_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = HcomDb::open_at(&dir.path().join("hcom.db")).unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO instances (name, tool, created_at) VALUES ('nova', 'grok', 1.0)",
+                [],
+            )
+            .unwrap();
+        let send = |text: &str, wake: bool| {
+            let data = json!({
+                "from": "luna", "scope": "mentions", "mentions": ["nova"],
+                "text": text, "wake": wake,
+            });
+            db.log_event("message", "luna", &data).unwrap();
+        };
+        let queued = |status: &str| {
+            db.set_status("nova", status, "").unwrap();
+            next_batch(&db, "nova").map(|b| b.messages.len())
+        };
+
+        send("held", false);
+        assert_eq!(queued(ST_LISTENING), None);
+        assert_eq!(queued(ST_ACTIVE), Some(1));
+        apply_status(&db, "nova", &Status::Listening(String::new()));
+        assert!(next_batch(&db, "nova").is_none(), "the turn just ended");
+        send("waking", true);
+        assert_eq!(queued(ST_LISTENING), Some(2), "held mail comes along");
+    }
 
     const BATCH: &str = "<hcom>[request #7] luna → nova: hi</hcom>";
 

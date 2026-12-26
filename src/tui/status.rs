@@ -152,6 +152,7 @@ mod tests {
             directory: String::new(),
             tag: String::new(),
             unread: 0,
+            held: 0,
             device_name: None,
             sync_age: None,
             last_event_id: None,

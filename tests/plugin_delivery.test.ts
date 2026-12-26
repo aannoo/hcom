@@ -18,6 +18,11 @@ delete process.env.HCOM_RESUME_SESSION_ID;
 delete process.env.HCOM_PLUGIN_HOST_PID;
 let calls: string[][] = [];
 let pending: any[] = [];
+// hcom's answer to a read while all unread mail was sent with --no-wake.
+const read = (args: string[]) =>
+	pending.length && pending.every(m => m.wake === false) && !args.includes("--held")
+		? { messages: [], has_more: false, held: true }
+		: { messages: pending, has_more: false };
 // The reply to opencode-start for a held session waits until the hold is released.
 const heldStarts = new Map<string, Promise<void>>();
 function hold(sid: string): () => void {
@@ -44,7 +49,7 @@ mock.module("node:child_process", {
 					: args[0].endsWith("-start")
 					? (failedStarts.has(args[args.indexOf("--session-id") + 1]) ? {} : { name: agentName, session_id: args[args.indexOf("--session-id") + 1] })
 					: args.includes("--ack") ? { acked_to: Number(args[args.indexOf("--up-to") + 1]) }
-					: args[0].endsWith("-read") ? { messages: pending, has_more: false }
+					: args[0].endsWith("-read") ? read(args)
 					: args[0].endsWith("-approve") ? { approve: args[args.indexOf("--command") + 1].startsWith("hcom ") } : { ok: true };
 				if (args.includes("--ack") && !refused) pending = [];
 				child.stdout.emit("data", JSON.stringify(reply));
@@ -112,6 +117,20 @@ for (const [tool, factory, mode] of [["pi", pi, "steer"], ["omp", omp, "aside"]]
 		await r.emit("message_end", receipt);
 		await drain();
 		assert.equal((calls.filter(c => c[0] === `${tool}-read` && c.includes("--ack"))).length, 1);
+	});
+}
+
+for (const [tool, factory] of [["pi", pi], ["omp", omp]] as const) {
+	test(`${tool} delivers --no-wake mail after a tool call, not at the end of a turn or while idle`, async () => {
+		const r = runtime(factory);
+		await r.emit("session_start");
+		pending = [{ event_id: 51, from: "luna", message: "HELD-MAIL", wake: false }];
+		await r.emit("turn_end");
+		await r.emit("agent_settled", {}, r.ctx("main", "parent", true));
+		await drain();
+		assert.equal(r.sent.length, 0);
+		await r.emit("tool_result");
+		assert.ok(r.sent[0].text.includes("HELD-MAIL"));
 	});
 }
 
@@ -188,6 +207,34 @@ test("OpenCode acks mail only when its own session's request carries it", async 
 	await oc.hooks["experimental.chat.messages.transform"]({}, { messages: [oc.userMessage("parent", text)] });
 	await settle(() => acks().length === 1);
 	assert.deepEqual(acks(), [5]);
+});
+
+test("OpenCode delivers --no-wake mail after a tool call, not while idle", async () => {
+	const oc = await openCode1();
+	const after = (sessionID: string) => oc.hooks["tool.execute.after"]({ sessionID, tool: "bash", callID: "c", args: {} }, {});
+	const reads = () => calls.filter(c => c[0] === "opencode-read").length;
+	pending = [{ event_id: 51, from: "luna", message: "BEFORE-BIND", wake: false }];
+	await after("parent");
+	assert.ok(oc.prompts[0].body.parts[0].text.includes("BEFORE-BIND"), "mail held since before the first prompt");
+	await oc.hooks["experimental.chat.messages.transform"]({}, { messages: [oc.userMessage("parent", oc.prompts[0].body.parts[0].text)] });
+	await settle(() => acks().length === 1);
+	pending = [];
+	await oc.event("session.status", { sessionID: "parent", status: { type: "idle" } });
+	await drain();
+	calls.length = 0;
+	oc.prompts.length = 0;
+	await after("parent");
+	assert.equal(reads(), 0, "no RPC per tool call without held mail");
+	pending = [{ event_id: 52, from: "luna", message: "HELD-MAIL", wake: false }];
+	await oc.event("session.status", { sessionID: "parent", status: { type: "idle" } });
+	await settle(() => reads() === 1);
+	await drain();
+	assert.equal(oc.prompts.length, 0);
+	await oc.event("session.status", { sessionID: "parent", status: { type: "busy" } });
+	await after("child");
+	assert.equal(oc.prompts.length, 0, "a subagent's tool call takes nothing");
+	await after("parent");
+	assert.ok(oc.prompts[0].body.parts[0].text.includes("HELD-MAIL"));
 });
 
 test("OpenCode keeps mail unread when promptAsync resolves with an error", async () => {
@@ -294,7 +341,7 @@ function openCode2(directory = `/project/${++openCode2Locations}`, workspaceID?:
 			switchModel: async () => {},
 			get: async ({ sessionID }: any) => ({ id: sessionID, parentID: sessionID.startsWith("old-sub") ? "old-main" : undefined }),
 		},
-		tool: { hook: async () => registration },
+		tool: { hook: async (name: string, cb: any) => ((hooks[name] = cb), registration) },
 		event: {
 			async *subscribe({ signal }: { signal: AbortSignal }) {
 				while (!signal.aborted) {
@@ -332,6 +379,20 @@ test("OpenCode 2 steers mail, acks on inbox delivery, and fills a wake in the pr
 	assert.equal(acks().length, 1);
 	push("session.inbox.delivered", { sessionID: "s2", inboxID: "msg_typed" });
 	await settle(() => acks().length === 2);
+});
+
+test("OpenCode 2 delivers --no-wake mail after a tool call", async () => {
+	const { ctx, hooks, prompts, push } = openCode2();
+	openCodeCleanups.push(await opencodeModule.setup(ctx));
+	push("session.created", { sessionID: "s3" });
+	await settle(() => calls.some(c => c[0] === "opencode-start"));
+	pending = [{ event_id: 53, from: "luna", message: "HELD-MAIL", wake: false }];
+	push("session.execution.succeeded", { sessionID: "s3" });
+	await settle(() => calls.some(c => c[0] === "opencode-read"));
+	await drain();
+	assert.equal(prompts.length, 0);
+	await hooks["execute.after"]({ sessionID: "s3", tool: "bash" });
+	assert.ok(prompts[0].text.includes("HELD-MAIL"));
 });
 
 const starts = () => calls.filter(c => c[0] === "opencode-start").map(c => c[c.indexOf("--session-id") + 1]);

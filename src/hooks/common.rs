@@ -310,6 +310,14 @@ pub fn prepare_pending_messages(db: &HcomDb, instance_name: &str) -> Option<Prep
     prepare_raw_messages(db, instance_name, raw_messages)
 }
 
+/// [`prepare_pending_messages`] for the points where a delivery starts or
+/// extends a turn: nothing while all unread mail was sent with `--no-wake`.
+pub fn prepare_waking_messages(db: &HcomDb, instance_name: &str) -> Option<PreparedDelivery> {
+    db.has_pending(instance_name)
+        .then(|| prepare_pending_messages(db, instance_name))
+        .flatten()
+}
+
 /// Commit a deferred delivery ack — advance cursor and set status.
 pub fn commit_delivery_ack(db: &HcomDb, ack: &super::DeliveryAck) {
     // Forward-only: a delayed ack must not rewind a newer concurrent delivery.
@@ -539,7 +547,12 @@ fn poll_loop(
     let mut waited = false;
     while start.elapsed() < timeout {
         // Poll for messages BEFORE select to catch transition gap
-        let raw_messages = db.get_unread_messages(instance_name);
+        // Delivering here extends the turn, so `--no-wake` mail alone keeps waiting.
+        let raw_messages = if db.has_pending(instance_name) {
+            db.get_unread_messages(instance_name)
+        } else {
+            vec![]
+        };
 
         // Stopped (row deleted) or stopped and resumed (row recreated): the
         // waiting process no longer speaks for this name. Checked after the

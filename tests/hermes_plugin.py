@@ -79,6 +79,7 @@ class FakeHcom:
         self.next_id = 100
         self.on_read = None
         self.names = ["kiri"]  # hermes-start answers these in turn, then the last
+        self.held = set()  # event ids sent with --no-wake
         self.lose_ack_replies = 0  # acks that commit but whose reply is lost
         self.ack_delay = 0.0
         self.lock = threading.Lock()
@@ -117,6 +118,9 @@ class FakeHcom:
                 return {"acked_to": up_to}
             name = args[args.index("--name") + 1]
             batch = self.unread(name)[:2]
+            if batch and "--held" not in args and all(
+                    m[0] in self.held for m in self.unread(name)):
+                return {"messages": [], "has_more": False, "held": True}
             reply = {
                 "messages": [{"event_id": i, "from": s, "message": t} for i, s, t in batch],
                 "has_more": len(self.unread(name)) > len(batch),
@@ -489,6 +493,25 @@ class Delivery(unittest.TestCase):
         self.assertTrue(out.startswith("ok\n\n<hcom>"))
         self.assertEqual(hcom.cursor, second)
         self.assertFalse(p.me.pending)
+
+    def test_no_wake_mail_joins_a_turn_but_never_starts_one(self):
+        for deliver in (
+            lambda p: p.pre_llm_call(session_id="s1", user_message="go")["context"],
+            lambda p: p.transform_tool_result(result="ok", session_id="s1"),
+        ):
+            p, ctx, hcom = make(bind=("s1", "cli"))
+            p.me.bootstrap = None
+            sent = hcom.send("fyi")
+            hcom.held.add(sent)
+            p.me.notify()
+            p.me.tick()
+            self.assertTrue(ctx._manager._cli_ref._pending_input.empty())
+            self.assertEqual(hcom.cursor, 0)
+            reads = len(hcom.commands("hermes-read"))
+            p.me.tick()
+            self.assertEqual(len(hcom.commands("hermes-read")), reads, "held mail is not polled")
+            self.assertIn("luna -> kiri: fyi", deliver(p))
+            self.assertEqual(hcom.cursor, sent)
 
     def test_wake_during_read_is_not_lost(self):
         p, ctx, hcom = make(bind=("s1", "cli"))

@@ -257,6 +257,8 @@ class Participant:
         self.detached = False
         self.busy = False
         self.pending = True  # mail may be waiting at bind
+        # Only --no-wake mail is unread: it joins a turn, but never starts one.
+        self.held_mail = False
         self.delivering = False
         self.out = None  # the Outstanding batch, if any
         self.last_poll = 0.0
@@ -472,11 +474,13 @@ class Participant:
 
     # ── delivery ─────────────────────────────────────────────────────────
 
-    def begin(self):
+    def begin(self, in_turn=False):
         """Claim the delivery slot and consume the wake. Returns the
-        (name, gen, session) the read runs under, or None."""
+        (name, gen, session) the read runs under, or None. Held mail is a
+        reason to read only `in_turn`."""
         with self.lock:
-            if (not self.name or self.inactive() or not self.pending or self.delivering
+            due = self.pending or (in_turn and self.held_mail)
+            if (not self.name or self.inactive() or not due or self.delivering
                     or self.out):
                 return None
             self.pending = False
@@ -493,11 +497,12 @@ class Participant:
             if more:
                 self.pending = True
 
-    def read(self, op, state):
+    def read(self, op, state, in_turn=False):
         """Read the oldest unread batch for `op` and record it as outstanding.
-        Returns the record, None when empty or stale, or False on failure."""
+        Returns the record, None when empty or stale, or False on failure.
+        Outside a turn, hcom keeps back mail that is all --no-wake."""
         name, gen, session = op
-        reply = self.rpc(["hermes-read", "--name", name])
+        reply = self.rpc(["hermes-read", "--name", name] + (["--held"] if in_turn else []))
         if reply is None:
             return False
         messages = reply.get("messages")
@@ -508,6 +513,7 @@ class Participant:
         with self.lock:
             if gen != self.gen or self.inactive():
                 return None
+            self.held_mail = reply.get("held") is True
             if not messages:
                 if has_more:
                     self.pending = True
@@ -548,12 +554,12 @@ class Participant:
     def take_batch(self, source):
         """Offer a batch as hook output. It is confirmed only after Hermes
         selects/applies it, not while this callback is proposing it."""
-        op = self.begin()
+        op = self.begin(in_turn=True)
         if op is None:
             return None
         rec = None
         try:
-            rec = self.read(op, Outstanding.OFFERED)
+            rec = self.read(op, Outstanding.OFFERED, in_turn=True)
             if not rec:
                 return None
             if self.already_run(rec):
@@ -930,7 +936,7 @@ class Host:
 
     def transform_tool_result(self, result=None, session_id=None, **_):
         p = self.route(session_id)
-        if p is None or not p.pending or not isinstance(result, str):
+        if p is None or not (p.pending or p.held_mail) or not isinstance(result, str):
             return None
         text = p.take_batch("tool_result")
         return f"{result}\n\n{text}" if text else None

@@ -9,6 +9,8 @@ UTC release dates from [PyPI](https://pypi.org/project/hcom/#history).
 - Added `rex` and `rex-split` terminal presets for the Rex terminal. Agents open in a new tab of the launcher's Rex session or beside the launcher's pane without taking focus, the preset is auto-detected inside Rex, and `hcom kill` closes the pane. Rex resumes agents with `hcom r <name>` after a restart once it trusts hcom: run `hcom config terminal rex --setup`.
 - Added `ghostty-split`, `ghostty-tab` and `ghostty-window` presets on macOS, driven through Ghostty's scripting API, so `hcom kill` closes the pane. `ghostty` now splits the launcher's tab, or opens a tab from outside Ghostty, instead of starting a new Ghostty instance per agent. If macOS Automation access is refused, the launch falls back to the old behavior and says the window is unmanaged.
 - Added `close_on_exit = true` for terminal presets, so a new window closes when the tool exits instead of leaving a shell.
+- Added `hcom send --no-wake`. An idle agent isn't woken and reads the message on its next turn or tool call; `hcom list` shows it as held [#204](https://github.com/aannoo/hcom/issues/204).
+- Added `hcom config wake on|off|<intents>` to choose which messages wake idle agents, e.g. `hcom config wake request,ack`. The rest wait for the agent's next turn or tool call. A change applies to running agents and wakes those with messages it now allows.
 - Added `hcom send --file -` to read a message from stdin.
 
 ### Changed
@@ -21,6 +23,7 @@ UTC release dates from [PyPI](https://pypi.org/project/hcom/#history).
 - Made `hcom r <name> --terminal <preset>` open a headless agent in that terminal.
 - Made `--terminal <preset>` open that terminal for a single launch too, instead of running in the current one.
 - Made `auto_trust_workspace` cover Grok.
+- Made Codex read unread messages along with a prompt you type, as Claude does.
 - Approved hcom's own Copilot extension at launch, so Copilot no longer asks about it once per repository.
 
 ### Fixed

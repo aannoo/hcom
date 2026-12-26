@@ -163,6 +163,9 @@ pub struct Agent {
     pub directory: String,
     pub tag: String,
     pub unread: usize,
+    /// How many of `unread` don't wake the agent: sent with `--no-wake`, or held by
+    /// `hcom config wake`.
+    pub held: usize,
     pub last_event_id: Option<u64>,
     pub device_name: Option<String>,
     pub sync_age: Option<String>,
@@ -187,6 +190,22 @@ impl Agent {
         } else {
             base
         }
+    }
+
+    /// Unread mail that is about to be delivered. When all of it is held, it waits
+    /// for the agent's next turn and nothing is pending.
+    pub fn has_waking_unread(&self) -> bool {
+        self.unread > self.held
+    }
+
+    /// `2 unread`, or `2 held` when none of it wakes the agent.
+    pub fn unread_label(&self) -> String {
+        let kind = if self.has_waking_unread() {
+            "unread"
+        } else {
+            "held"
+        };
+        format!("{} {kind}", self.unread)
     }
 
     pub fn is_remote(&self) -> bool {
@@ -932,6 +951,7 @@ mod tests {
             directory: String::new(),
             tag: String::new(),
             unread: 0,
+            held: 0,
             last_event_id: None,
             device_name: None,
             sync_age: None,

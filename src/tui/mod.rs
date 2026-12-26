@@ -432,6 +432,7 @@ pub mod test_helpers {
             directory: "/tmp".into(),
             tag: String::new(),
             unread: 0,
+            held: 0,
             last_event_id: None,
             device_name: None,
             sync_age: None,
