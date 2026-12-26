@@ -75,7 +75,7 @@ You run hcom commands on behalf of the human user. The human uses natural langua
 const MESSAGES: &str = r#"## MESSAGES
 
 Sending rules:
-- Use --intent on sends: request (want reply), inform (dont need reply), ack (responding).
+- Use --intent on sends: request (want reply), inform (dont need reply), ack (responding, with --reply-to <id>).
 
 Response rules:
 - From {SENDER} or intent=request → always respond
@@ -281,7 +281,7 @@ Commands:
 
 Rules:
 - Authority: @{SENDER} > others
-- Use --intent on sends: request (want reply), inform (FYI), ack (responding)"#;
+- Use --intent on sends: request (want reply), inform (FYI), ack (responding, with --reply-to <id>)"#;
 
 // HELPERS
 
@@ -859,6 +859,7 @@ mod tests {
         assert!(result.contains("Your name: luna"));
         assert!(result.contains("--name luna"));
         assert!(result.contains("SUBAGENTS"));
+        assert!(result.contains("ack (responding, with --reply-to <id>)"));
         assert!(!result.contains("Headless mode"));
         assert!(!result.contains('{'), "unrendered placeholder: {result}");
         assert!(result.ends_with("</hcom_system_context>"));

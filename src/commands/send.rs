@@ -71,7 +71,7 @@ pub struct SendArgs {
     #[arg(long)]
     pub stdin: bool,
 
-    /// Read message from file
+    /// Read message from file (use - for stdin)
     #[arg(long)]
     pub file: Option<String>,
 
@@ -607,6 +607,9 @@ fn resolve_message(
 
     // 3. --file
     if let Some(ref path) = args.file {
+        if path == "-" {
+            return read_stdin().map(|s| (s, false));
+        }
         let resolved = if std::path::Path::new(path).is_absolute() {
             std::path::PathBuf::from(path)
         } else {

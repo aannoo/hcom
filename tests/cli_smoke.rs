@@ -723,6 +723,42 @@ fn start_send_events_roundtrip() {
 }
 
 #[test]
+fn send_file_dash_reads_stdin_and_regular_file_still_works() {
+    let h = Hcom::new();
+    let sender = h.start();
+    let target = format!("@{}", h.start());
+    let piped = "First line\nSecond line\n";
+    let (code, _, stderr) = h.run_with_stdin(
+        ["send", "--name", &sender, &target, "--file", "-"],
+        piped.as_bytes(),
+    );
+    assert_eq!(code, 0, "{stderr}");
+
+    let file_text = "From a file\n";
+    let file = h.workspace.join("message.txt");
+    std::fs::write(&file, file_text).unwrap();
+    let (code, _, stderr) = h.run([
+        "send",
+        "--name",
+        &sender,
+        &target,
+        "--file",
+        file.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+
+    let (code, out, stderr) = h.run(["events", "--type", "message", "--from", &sender]);
+    assert_eq!(code, 0, "{stderr}");
+    let mut delivered: Vec<String> = out
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .map(|event| event["data"]["text"].as_str().unwrap().to_owned())
+        .collect();
+    delivered.sort();
+    assert_eq!(delivered, [piped, file_text]);
+}
+
+#[test]
 fn intent_and_reply_to_roundtrip() {
     // Wiki contract (messaging.md §Intent + event-model.md `msg_intent`/`reply_to_local`):
     // request → ack with --reply-to flattens through `events_v` so threads/replies

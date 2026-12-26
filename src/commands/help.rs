@@ -291,7 +291,10 @@ const SEND_HELP: &[HelpEntry] = &[
     ("send @name1 @name2 -- message", "Multiple targets"),
     ("send -- message text", "Broadcast to all"),
     ("send @name", "Message from stdin (pipe or heredoc)"),
-    ("send @name --file <path>", "Message from file"),
+    (
+        "send @name --file <path>",
+        "Message from file (use - for stdin)",
+    ),
     (
         "send @name --base64 <encoded>",
         "Message from base64 string",
