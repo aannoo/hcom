@@ -140,10 +140,13 @@ pub fn adapter(tool: Tool) -> Option<&'static PerRunAdapter> {
         // Cursor stays persistent: cursor-agent loads --plugin-dir hooks
         // asynchronously and beforeSubmitPrompt/stop often never fire from them.
         // Hermes has no per-run plugin path; hcom installs into the launch's
-        // profile (`hooks::hermes::ensure_installed`).
+        // profile (`hooks::hermes::ensure_installed`). Vibe has no per-run
+        // hooks flag either; hcom's plugin lives in the launch's `$VIBE_HOME`
+        // and an env var turns it on per launch (`hooks::vibe`).
         Tool::Cursor
         | Tool::Gemini
         | Tool::Kimi
+        | Tool::Vibe
         | Tool::Antigravity
         | Tool::Hermes
         | Tool::Adhoc => None,

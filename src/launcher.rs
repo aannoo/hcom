@@ -26,7 +26,7 @@ use crate::tool::Tool;
 use crate::tools::launch_arg_validation::{
     ANTIGRAVITY_REJECTED_ARGS, GEMINI_REJECTED_ARGS, KILO_REJECTED_ARGS, KIMI_REJECTED_ARGS,
     OMP_REJECTED_ARGS, OPENCODE_REJECTED_ARGS, PI_REJECTED_ARGS, QODER_REJECTED_ARGS,
-    validate_grok_args, validate_rejected_args,
+    VIBE_REJECTED_ARGS, validate_grok_args, validate_rejected_args,
 };
 use crate::tools::{
     codex_preprocessing, copilot_preprocessing, cursor_preprocessing, opencode_preprocessing,
@@ -1586,6 +1586,7 @@ fn resolve_explicit_name_conflict(db: &HcomDb, name: &str) -> Result<()> {
 ///   reject the value as "invalid type: string, expected a map".
 ///
 /// - grok: adds `--trust`, which saves the folder to `~/.grok/trusted_folders.toml`
+/// - vibe: adds `--trust`, which lasts for the launch
 ///
 /// When `auto_trust` is false, returns immediately without modifying args.
 /// Idempotent: no-op if the relevant flag is already present.
@@ -1635,7 +1636,9 @@ pub(crate) fn inject_workspace_trust_args(
                 args.push(trust_override);
             }
         }
-        Tool::Grok if !args.iter().any(|a| a == "--trust" || a == "--trust-folder") => {
+        Tool::Grok | Tool::Vibe
+            if !args.iter().any(|a| a == "--trust" || a == "--trust-folder") =>
+        {
             crate::hooks::runtime::insert_before_separator(args, ["--trust".to_string()]);
         }
         _ => {}
@@ -1899,15 +1902,24 @@ pub fn launch(db: &HcomDb, mut params: LaunchParams) -> Result<LaunchResult> {
             }
             Some(injection)
         }
-        None if normalized.tool() == Tool::Hermes => {
-            // Installed per profile, so it needs the launch's args and env.
-            crate::hooks::hermes::ensure_installed(&crate::hooks::runtime::LaunchCtx {
+        None if matches!(normalized.tool(), Tool::Hermes | Tool::Vibe) => {
+            // Installed where the child looks (Hermes: per profile, Vibe: its
+            // VIBE_HOME), so it needs the launch's args and env.
+            let ctx = crate::hooks::runtime::LaunchCtx {
                 tool: normalized.tool(),
                 env: base_env.clone(),
                 cwd: canonical_dir.clone(),
                 args: params.args.clone(),
                 auto_approve: hcom_config.auto_approve,
-            })?;
+            };
+            if normalized.tool() == Tool::Hermes {
+                crate::hooks::hermes::ensure_installed(&ctx)?;
+            } else {
+                crate::hooks::vibe::ensure_installed(&ctx)?;
+                for (key, value) in crate::hooks::vibe::launch_env(&ctx) {
+                    insert_effective_env(&mut base_env, key, value, cfg!(windows));
+                }
+            }
             None
         }
         None => {
@@ -2458,6 +2470,7 @@ pub(crate) fn validate_tool_args(tool: &LaunchTool, args: &[String]) -> Vec<Stri
         ),
         Tool::Copilot => crate::tools::copilot_preprocessing::validate_copilot_args(args),
         Tool::Qoder => validate_rejected_args("Qoder", "hcom qoder", args, QODER_REJECTED_ARGS),
+        Tool::Vibe => validate_rejected_args("Vibe", "hcom vibe", args, VIBE_REJECTED_ARGS),
         Tool::Grok => {
             let borrowed: Vec<_> = args.iter().map(String::as_str).collect();
             validate_grok_args(&borrowed)
@@ -4292,6 +4305,18 @@ mod tests {
             inject_workspace_trust_args(&tool, dir, &mut args, true);
             assert_eq!(args, ["--model", "x", "--trust", "--"]);
         }
+    }
+
+    #[test]
+    fn vibe_launch_trusts_the_folder_and_keeps_the_prompt_out_of_flags() {
+        let tool = LaunchTool::from(crate::tool::Tool::Vibe);
+        // `--worktree` takes an optional name, which must not eat the prompt.
+        let mut args = vec!["--worktree".to_string()];
+        let dir = std::path::Path::new("/some/workspace");
+        inject_workspace_trust_args(&tool, dir, &mut args, true);
+        inject_workspace_trust_args(&tool, dir, &mut args, true);
+        append_initial_prompt_args(&tool, &mut args, "fix it".to_string()).unwrap();
+        assert_eq!(args, ["--worktree", "--trust", "--", "fix it"]);
     }
 
     #[test]

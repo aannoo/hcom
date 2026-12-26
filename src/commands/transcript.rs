@@ -192,6 +192,35 @@ fn transcript_search_key(path: &str, session_id: Option<&str>) -> String {
     format!("{path}\u{0}{}", session_id.unwrap_or(""))
 }
 
+/// The path hcom records for the transcript a matched file belongs to. Vibe
+/// spreads one session over many files; for other tools it is the file itself.
+fn recorded_transcript_path(file_path: &str) -> String {
+    transcript::vibe::recorded_path(Path::new(file_path))
+        .map_or_else(|| file_path.to_string(), |p| p.to_string_lossy().into())
+}
+
+/// Keep each session's file with the most matches: Vibe repeats a message
+/// across a session's files, and `--limit` counts transcripts.
+fn one_file_per_session(file_counts: Vec<(String, u64)>) -> Vec<(String, u64)> {
+    let mut kept: Vec<(String, u64)> = Vec::new();
+    let mut index = std::collections::HashMap::new();
+    for (path, count) in file_counts {
+        match index.entry(recorded_transcript_path(&path)) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(kept.len());
+                kept.push((path, count));
+            }
+            std::collections::hash_map::Entry::Occupied(slot) => {
+                let best = &mut kept[*slot.get()];
+                if (count, &path) > (best.1, &best.0) {
+                    *best = (path, count);
+                }
+            }
+        }
+    }
+    kept
+}
+
 /// Attribute a `--all` disk match to a canonical tool.
 ///
 /// Content detection wins when it lands on a selected tool: it resolves every
@@ -667,11 +696,10 @@ fn cmd_transcript_search(
         .filter(|(_, tool, _)| agent_filter.is_none_or(|f| f == *tool))
         .collect();
 
-    // A shared database holds every session, so a raw byte match says nothing
-    // about this agent's; only per-session files can be prefiltered.
+    // Only a file that is the transcript can be ruled out by its raw bytes.
     let files: Vec<&str> = resolved
         .iter()
-        .filter(|(_, _, backend)| !backend.is_shared_database())
+        .filter(|(_, _, backend)| backend.is_transcript_file())
         .map(|(t, _, _)| t.path.as_str())
         .collect();
     let candidates = match prefilter_files(&args.pattern, &files) {
@@ -685,7 +713,7 @@ fn cmd_transcript_search(
     let to_parse: Vec<_> = resolved
         .iter()
         .filter(|(source, _, backend)| {
-            backend.is_shared_database()
+            !backend.is_transcript_file()
                 || candidates.as_ref().is_none_or(|c| c.contains(&source.path))
         })
         .collect();
@@ -860,6 +888,8 @@ fn cmd_transcript_search_all(
         }
     };
 
+    let file_counts = one_file_per_session(file_counts);
+
     let mut database_matches = Vec::new();
     for (tool, db_path) in &database_sources {
         if database_matches.len() >= limit {
@@ -891,7 +921,7 @@ fn cmd_transcript_search_all(
     // Correlate transcript paths/session IDs to hcom names via DB.
     let mut targets: Vec<(String, Option<String>)> = file_counts
         .iter()
-        .map(|(path, _)| (path.clone(), None))
+        .map(|(path, _)| (recorded_transcript_path(path), None))
         .collect();
     targets.extend(
         database_matches
@@ -926,7 +956,10 @@ fn cmd_transcript_search_all(
             continue;
         };
         let (line_num, snippet) = parse_match_line(first);
-        let hcom_name = path_to_hcom.get(&transcript_search_key(file_path, None));
+        let hcom_name = path_to_hcom.get(&transcript_search_key(
+            &recorded_transcript_path(file_path),
+            None,
+        ));
         results.push(json!({
             "hcom_name": hcom_name,
             "agent": detected_tool.as_str(),
@@ -1708,6 +1741,10 @@ View transport messages with: hcom events --remote-fetch --device ABCD --partici
                 "/home/user/.grok/sessions/%2Fhome%2Fuser%2Fproj/019f-uuid/updates.jsonl",
                 "grok",
             ),
+            (
+                "/home/user/.vibe/logs/session/unified/0b1c-uuid/meta.json",
+                "vibe",
+            ),
             ("/home/user/.pi/agent/sessions/x/20260603_abc.jsonl", "pi"),
             ("/home/user/.omp/agent/sessions/x/20260603_abc.jsonl", "omp"),
             ("/home/user/.hermes/state.db", "hermes"),
@@ -1786,6 +1823,29 @@ View transport messages with: hcom events --remote-fetch --device ABCD --partici
             detect_agent_type("/home/u/.cursor/projects/repo/agent-transcripts/uuid/uuid.jsonl"),
             "cursor"
         );
+    }
+
+    #[test]
+    fn test_all_search_reports_a_vibe_session_once_under_its_recorded_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("logs/session/unified/ses-1");
+        std::fs::create_dir_all(session.join("chunks")).unwrap();
+        std::fs::write(session.join("CURRENT"), "{}").unwrap();
+        let file = |name: &str| session.join(name).to_string_lossy().into_owned();
+        let kept = one_file_per_session(vec![
+            (file("journal/1.jsonl"), 1),
+            ("/tmp/other.jsonl".to_string(), 1),
+            (file("chunks/a.json"), 3),
+        ]);
+        assert_eq!(
+            kept,
+            [
+                (file("chunks/a.json"), 3),
+                ("/tmp/other.jsonl".to_string(), 1)
+            ]
+        );
+        assert_eq!(recorded_transcript_path(&kept[0].0), file("meta.json"));
+        assert_eq!(recorded_transcript_path(&kept[1].0), kept[1].0);
     }
 
     #[test]
