@@ -441,6 +441,38 @@ fn turn_completed_notification_sets_listening() {
 }
 
 #[test]
+fn a_late_notification_of_the_previous_session_is_ignored() {
+    let (_dir, db) = make_test_db();
+    seed_instance(&db, "vela", "ses-2", "pid-1", ST_LISTENING);
+    for (session, want) in [("ses-1", ST_LISTENING), ("ses-2", ST_BLOCKED)] {
+        handle_notification(
+            &db,
+            &ctx("pid-1", "vibe"),
+            &payload(
+                "notification",
+                json!({"session_id": session, "notification_type": "approval_requested", "tool_name": "file_system.bash"}),
+            ),
+        );
+        assert_eq!(db.get_instance_full("vela").unwrap().unwrap().status, want);
+    }
+    // A parallel call finishing leaves this one waiting for its answer.
+    for (tool, want) in [
+        ("file_system.read_file", ST_BLOCKED),
+        ("file_system.bash", ST_ACTIVE),
+    ] {
+        handle_posttool(
+            &db,
+            &ctx("pid-1", "vibe"),
+            &payload(
+                "post_tool",
+                json!({"session_id": "ses-2", "tool_name": tool, "tool_status": "success"}),
+            ),
+        );
+        assert_eq!(db.get_instance_full("vela").unwrap().unwrap().status, want);
+    }
+}
+
+#[test]
 fn only_hcom_launched_vibe_passes_the_gate() {
     assert!(launched_by_hcom(&ctx("pid-1", "vibe")));
     assert!(!launched_by_hcom(&ctx("pid-1", "kimi")));

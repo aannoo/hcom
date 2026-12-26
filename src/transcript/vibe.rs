@@ -42,6 +42,51 @@ fn session_dir(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// The path hcom records for the session `path` belongs to: its `meta.json`.
+pub(crate) fn recorded_path(path: &Path) -> Option<PathBuf> {
+    let unified = path
+        .ancestors()
+        .any(|dir| dir.ends_with("logs/session/unified"));
+    session_dir(path)
+        .filter(|_| unified)
+        .map(|dir| dir.join("meta.json"))
+}
+
+/// What a tool call returned. Vibe's shell tools keep it in `structured_content`
+/// and leave `content` empty until a hook adds to it, so hcom's own mid-turn
+/// delivery can be the only block there. A call that never ran has only a reason.
+fn tool_output(state: &Value) -> String {
+    let text = |pointer: &str| {
+        state
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .map(str::trim_end)
+            .filter(|text| !text.is_empty())
+    };
+    let shell: Vec<&str> = ["stdout", "stderr"]
+        .iter()
+        .filter_map(|stream| text(&format!("/output/structured_content/{stream}")))
+        .collect();
+    if !shell.is_empty() {
+        return shell.join("\n");
+    }
+    let blocks: Vec<&str> = state
+        .pointer("/output/content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|block| block.get("text").and_then(Value::as_str))
+        .filter(|text| !text.trim_start().starts_with("<hcom>"))
+        .collect();
+    if !blocks.is_empty() {
+        return blocks.join("\n");
+    }
+    text("/error/message")
+        .or_else(|| text("/reason"))
+        .unwrap_or_default()
+        .to_string()
+}
+
 fn read_json(path: &Path) -> Result<Value, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
@@ -143,12 +188,7 @@ impl Turn {
         let input = detail.get("input").cloned().unwrap_or_default();
         let state = entry.get("state").unwrap_or(&Value::Null);
         let is_error = state.pointer("/display/success").and_then(Value::as_bool) == Some(false);
-        // The first block is the tool's own output; later blocks are hook
-        // additions such as hcom's mid-turn deliveries.
-        let output = state
-            .pointer("/output/content/0/text")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let output = tool_output(state);
         let file = tool_input_file(leaf, &input).map(|f| display_path(f, cwd));
         if let Some(file) = &file {
             self.files.push(file.clone());
@@ -156,7 +196,7 @@ impl Turn {
         if is_error {
             self.errors.push(json!({
                 "tool": leaf,
-                "content": truncate_str(output, 300),
+                "content": truncate_str(&output, 300),
             }));
         }
         self.tools.push(ToolUse {
@@ -167,7 +207,7 @@ impl Turn {
                 .get("command")
                 .and_then(Value::as_str)
                 .map(ToString::to_string),
-            output: capture_tool_output(output),
+            output: capture_tool_output(&output),
         });
         self.last_was_error = is_error;
         self.tool_since_text = true;
@@ -185,7 +225,8 @@ pub(crate) fn parse_vibe_session_with_usage(
             .and_then(Value::as_str)
             .map(ToString::to_string)
     });
-    let entries = snapshot_entries(&dir)?;
+    // A running Vibe can collect the snapshot while it is being read.
+    let entries = snapshot_entries(&dir).or_else(|_| snapshot_entries(&dir))?;
 
     let mut exchanges = Vec::new();
     let mut turn = Turn::default();
@@ -219,7 +260,10 @@ pub(crate) fn parse_vibe_session_with_usage(
                 }
             }
             Some("effect")
-                if entry.pointer("/detail/kind").and_then(Value::as_str) == Some("tool") =>
+                if matches!(
+                    entry.pointer("/detail/kind").and_then(Value::as_str),
+                    Some("tool" | "subagent")
+                ) =>
             {
                 turn.add_tool(entry, cwd.as_deref());
             }
@@ -308,6 +352,58 @@ mod tests {
         assert_eq!(ex[1].user, "<hcom>");
         assert!(ex[1].ended_on_error);
         assert_eq!(ex[1].errors.len(), 1);
+    }
+
+    /// Shapes copied from sessions Vibe 3.2.9 wrote, `agents.spawn` from its source.
+    #[test]
+    fn tool_output_comes_from_where_vibe_keeps_it() {
+        let delivery =
+            json!({"type": "text", "text": "<hcom>[1 new message] luna -> vibe: ping</hcom>"});
+        let cases = [
+            (
+                json!({"output": {"content": [], "structured_content":
+                    {"command": "x", "returncode": 1, "stdout": "out\n", "stderr": "warn\n"}}}),
+                "out\nwarn",
+            ),
+            (
+                json!({"output": {"content": [delivery], "structured_content":
+                    {"command": "true", "returncode": 0, "stdout": "", "stderr": ""}}}),
+                "",
+            ),
+            (
+                json!({"output": {"content": [{"type": "text", "text": "header"},
+                    {"type": "text", "text": "result"}, delivery]}}),
+                "header\nresult",
+            ),
+            (
+                json!({"error": {"code": "tool_denied",
+                    "message": "Tool execution denied by approval callback"}}),
+                "Tool execution denied by approval callback",
+            ),
+            (json!({"reason": "turn interrupted"}), "turn interrupted"),
+        ];
+        for (state, want) in cases {
+            assert_eq!(tool_output(&state), want, "{state}");
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let meta = write_session(
+            tmp.path(),
+            json!([{"type": "effect", "detail": {"kind": "subagent", "toolName": "agents.spawn",
+                "input": {"task": "look", "agent": "generic"}},
+                "state": {"display": {"success": true}}}]),
+        );
+        let transcript = parse_vibe_session_with_usage(&meta, false).unwrap();
+        assert_eq!(transcript.exchanges[0].tools.len(), 1);
+    }
+
+    #[test]
+    fn files_of_a_session_map_to_its_recorded_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let meta = write_session(tmp.path(), json!([]));
+        let chunk = meta.with_file_name("chunks").join("abc.json");
+        assert_eq!(recorded_path(&chunk), Some(meta));
+        assert_eq!(recorded_path(&tmp.path().join("other.json")), None);
     }
 
     #[test]

@@ -2326,7 +2326,7 @@ pub static VIBE: IntegrationSpec = IntegrationSpec {
         args_env: Some("HCOM_VIBE_ARGS"),
         // Vibe's data root (config, hooks.toml, sessions, credentials).
         config_dir_env: Some("VIBE_HOME"),
-        initial_prompt: InitialPromptShape::Positional,
+        initial_prompt: InitialPromptShape::DashDashPositional,
         uses_pty_default: true,
         max_launch_count: 10,
         background: BackgroundMode::HeadlessPty,

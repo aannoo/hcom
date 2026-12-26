@@ -1586,6 +1586,7 @@ fn resolve_explicit_name_conflict(db: &HcomDb, name: &str) -> Result<()> {
 ///   reject the value as "invalid type: string, expected a map".
 ///
 /// - grok: adds `--trust`, which saves the folder to `~/.grok/trusted_folders.toml`
+/// - vibe: adds `--trust`, which lasts for the launch
 ///
 /// When `auto_trust` is false, returns immediately without modifying args.
 /// Idempotent: no-op if the relevant flag is already present.
@@ -1635,7 +1636,9 @@ pub(crate) fn inject_workspace_trust_args(
                 args.push(trust_override);
             }
         }
-        Tool::Grok if !args.iter().any(|a| a == "--trust" || a == "--trust-folder") => {
+        Tool::Grok | Tool::Vibe
+            if !args.iter().any(|a| a == "--trust" || a == "--trust-folder") =>
+        {
             crate::hooks::runtime::insert_before_separator(args, ["--trust".to_string()]);
         }
         _ => {}
@@ -4302,6 +4305,18 @@ mod tests {
             inject_workspace_trust_args(&tool, dir, &mut args, true);
             assert_eq!(args, ["--model", "x", "--trust", "--"]);
         }
+    }
+
+    #[test]
+    fn vibe_launch_trusts_the_folder_and_keeps_the_prompt_out_of_flags() {
+        let tool = LaunchTool::from(crate::tool::Tool::Vibe);
+        // `--worktree` takes an optional name, which must not eat the prompt.
+        let mut args = vec!["--worktree".to_string()];
+        let dir = std::path::Path::new("/some/workspace");
+        inject_workspace_trust_args(&tool, dir, &mut args, true);
+        inject_workspace_trust_args(&tool, dir, &mut args, true);
+        append_initial_prompt_args(&tool, &mut args, "fix it".to_string()).unwrap();
+        assert_eq!(args, ["--worktree", "--trust", "--", "fix it"]);
     }
 
     #[test]

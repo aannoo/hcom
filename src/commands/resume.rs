@@ -2481,6 +2481,8 @@ mod tests {
         );
     }
 
+    // Unix-only: Windows ignores the redirected $HOME.
+    #[cfg(unix)]
     #[test]
     #[serial_test::serial]
     fn test_find_session_on_disk_finds_vibe_session_and_its_cwd() {

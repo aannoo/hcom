@@ -56,6 +56,12 @@ impl TranscriptBackend {
     pub fn is_shared_database(self) -> bool {
         matches!(self, Self::OpenCodeSqlite | Self::HermesSqlite)
     }
+
+    /// The recorded path is a file holding the whole conversation, so its raw
+    /// bytes can rule a search out. Vibe's points at a session's metadata.
+    pub fn is_transcript_file(self) -> bool {
+        !self.is_shared_database() && self != Self::VibeSessionStore
+    }
 }
 
 /// Where `transcript search --all` discovers sessions for a tool.

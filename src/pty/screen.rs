@@ -220,7 +220,8 @@ fn is_vibe_activity_line(line: &str) -> bool {
         let after_digits = hint.trim_start_matches(|c: char| c.is_ascii_digit());
         after_digits.len() < hint.len()
             && after_digits.starts_with(['s', 'm', 'h'])
-            && hint.contains("Esc")
+            // Up to the closing parenthesis, which a narrow screen may wrap.
+            && hint.split(')').next().is_some_and(|hint| hint.contains("Esc"))
     })
 }
 
@@ -2717,6 +2718,7 @@ mod tests {
             "  Press Esc to interrupt a running turn.",
             "  Esc (or Ctrl+C) is how you get to interrupt it.",
             "  Wait 5s, then press Esc to interrupt",
+            "  Set a timeout (5s), then press Esc to cancel.",
         ] {
             let t = vibe_screen(&[reply, VIBE_TOP_RULE, ">", QODER_RULE, VIBE_STATUS]);
             assert_eq!(t.get_vibe_input_text().as_deref(), Some(""), "{reply}");

@@ -246,7 +246,9 @@ fn handle_posttool(
     let Some(instance) = resolved_instance(db, ctx, payload) else {
         return (json!({}), None);
     };
-    if instance.status == ST_BLOCKED && instance.status_context == "approval" {
+    // Calls run in parallel: another one finishing answers nothing.
+    let answered = instance.status_detail.is_empty() || instance.status_detail == payload.tool_name;
+    if instance.status == ST_BLOCKED && instance.status_context == "approval" && answered {
         let denied = payload
             .raw
             .get("tool_error")
@@ -273,8 +275,12 @@ fn handle_posttool(
 /// Vibe sends `turn_completed` only once no queued turn, approval or question
 /// is left, so it marks the agent idle; the PTY wake then delivers anything
 /// that arrived after the last tool call.
+///
+/// Vibe does not wait for these hooks, so one can arrive after a session switch.
 fn handle_notification(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) -> Value {
-    let Some(instance) = resolve_instance(db, ctx, payload) else {
+    let Some(instance) = resolve_instance(db, ctx, payload)
+        .filter(|instance| instance.session_id == payload.session_id)
+    else {
         return json!({});
     };
     match payload.notification_type.as_deref() {
@@ -372,7 +378,6 @@ fn launched_by_hcom(ctx: &HcomContext) -> bool {
 }
 
 pub fn dispatch_vibe_hook(hook_name: &str) -> i32 {
-    let mut ctx = HcomContext::from_os();
     let raw: Value = match serde_json::from_reader(std::io::stdin().lock()) {
         Ok(value) => value,
         Err(err) => {
@@ -384,13 +389,14 @@ pub fn dispatch_vibe_hook(hook_name: &str) -> i32 {
             return 0;
         }
     };
+    // Vibe runs a plugin's hooks in the plugin's directory; the payload has the
+    // session's. Moving there also makes the recorded git branch the session's.
+    if let Some(cwd) = raw.get("cwd").and_then(Value::as_str) {
+        let _ = std::env::set_current_dir(cwd);
+    }
+    let ctx = HcomContext::from_os();
     if !launched_by_hcom(&ctx) {
         return 0;
-    }
-    // Vibe runs a plugin's hooks in the plugin's directory; the payload has the
-    // session's.
-    if let Some(cwd) = raw.get("cwd").and_then(Value::as_str) {
-        ctx.cwd = cwd.into();
     }
     let db = match HcomDb::open() {
         Ok(db) => db,
