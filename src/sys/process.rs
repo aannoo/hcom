@@ -3,7 +3,8 @@
 //! Unix uses `libc`/`nix` signals and `setsid`; Windows uses the Win32 process
 //! and job-object APIs. See the module-level docs in [`crate::sys`].
 
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// Stable identity for one PID incarnation.
 ///
@@ -186,6 +187,53 @@ fn process_identity_platform(pid: u32) -> Option<String> {
     let started = String::from_utf8(output.stdout).ok()?;
     let started = started.trim();
     (!started.is_empty()).then(|| format!("unix:{started}"))
+}
+
+/// Run a helper command that must not touch the terminal, for at most
+/// `timeout`. The error carries what it wrote to stderr.
+pub fn run_quietly(mut command: Command, timeout: Duration) -> anyhow::Result<()> {
+    use anyhow::{Context, bail};
+    use std::io::Read;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let mut child = command.spawn().context("could not start")?;
+    let mut stderr = child.stderr.take().context("no stderr")?;
+    // Read on a thread, so a full pipe cannot keep the child from exiting. A
+    // process the child left behind can hold the pipe open: never join it.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr.read_to_end(&mut bytes);
+        let _ = tx.send(String::from_utf8_lossy(&bytes).trim().to_string());
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if status.success() {
+                return Ok(());
+            }
+            let detail: String = rx
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap_or_default()
+                .chars()
+                .take(300)
+                .collect();
+            bail!("{status}: {detail}");
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("no answer after {} s", timeout.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 /// Whether `pid` still names the same process incarnation as `identity`.
@@ -915,5 +963,24 @@ mod tests {
             !child_link_is_plausible(claimed_parent, bystander),
             "a process that predates the PID claiming it must not join the kill tree"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quiet_command_reports_why_it_failed() {
+        let run = |script: &str, ms: u64| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]);
+            run_quietly(command, Duration::from_millis(ms)).map_err(|e| e.to_string())
+        };
+        assert!(run("exit 0", 5000).is_ok());
+        let error = run("echo \"unrecognized subcommand 'queue'\" >&2; exit 2", 5000).unwrap_err();
+        assert!(error.contains("unrecognized subcommand"), "{error}");
+        let error = run("exec sleep 30", 100).unwrap_err();
+        assert!(error.contains("no answer"), "{error}");
+        // A process it left behind keeps stderr open.
+        let started = Instant::now();
+        assert!(run("sleep 30 & exit 3", 5000).is_err());
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 }

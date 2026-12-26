@@ -957,6 +957,11 @@ fn kill_instance(
     is_headless: bool,
     initiator: &str,
 ) -> (terminal::KillResult, bool, Option<String>, String, String) {
+    // Read before signalling: the agent's own cleanup clears it.
+    let background = instance
+        .session_id
+        .as_deref()
+        .and_then(|session| crate::hooks::claude::background_job(db, session));
     // The PTY cleanup thread may run as soon as the signal lands. Record the
     // requested reason and initiator first so it cannot turn an explicit kill
     // into a stopped snapshot with reason "closed" or by "pty".
@@ -990,6 +995,7 @@ fn kill_instance(
             terminal::kill_process(pid, &terminal::TerminalInfo::default());
         let result = normalize_kill_result(name, pid, result, pane_closed);
         restore_failed_kill_status(db, instance, initiator, result);
+        stop_claude_background(name, background, result);
         log_info(
             "kill",
             "lifecycle.kill",
@@ -1015,6 +1021,7 @@ fn kill_instance(
     let (result, pane_closed, pane_retry_command) = terminal::kill_process(pid, &ti);
     let result = normalize_kill_result(name, pid, result, pane_closed);
     restore_failed_kill_status(db, instance, initiator, result);
+    stop_claude_background(name, background, result);
 
     log_info(
         "kill",
@@ -1032,6 +1039,23 @@ fn kill_instance(
         ti.preset_name.clone(),
         ti.pane_id.clone(),
     )
+}
+
+fn stop_claude_background(
+    name: &str,
+    job: Option<crate::hooks::claude::BackgroundJob>,
+    result: terminal::KillResult,
+) {
+    if result != terminal::KillResult::PermissionDenied
+        && let Some(Err(error)) = job.map(|job| job.stop())
+    {
+        eprintln!("'{name}' was killed, but {error}");
+        log_info(
+            "kill",
+            "lifecycle.kill_background",
+            &format!("name={name} {error}"),
+        );
+    }
 }
 
 #[cfg(test)]

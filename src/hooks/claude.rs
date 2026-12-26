@@ -962,9 +962,39 @@ fn bind_sessionstart(
         ),
     );
 
+    // `/branch` ends the old conversation before it starts the new one. A fork
+    // that starts while this process's conversation is still live runs in a
+    // background process: that conversation, moved there, or a `/fork` copy.
+    let background_fork = source == "fork"
+        && evidence.session_owner.is_none()
+        && evidence.process_owner.is_some()
+        && !fresh_process_placeholder;
+    let moved_owner = background_fork
+        .then(|| moved_to_background(db, &evidence, session_id))
+        .flatten();
+    if background_fork && moved_owner.is_none() {
+        // The copy's transcript names the same ancestor, but the original is
+        // still on screen and keeps its name.
+        log::log_info(
+            "hooks",
+            "sessionstart.background_copy",
+            &format!(
+                "session_id={session_id} process_owner={:?} mutated=false",
+                evidence.process_owner
+            ),
+        );
+        return (0, String::new());
+    }
+
     // Resolve the selected owner and log vocabulary first; the mutation and
     // bootstrap workflow below is intentionally shared by cache and lineage.
-    let selected_owner = if let Some(owner) = evidence.validated_session_owner.as_deref() {
+    let selected_owner = if let Some(owner) = moved_owner {
+        Some((
+            owner,
+            "sessionstart.background_bind_failed",
+            "sessionstart.moved_to_background",
+        ))
+    } else if let Some(owner) = evidence.validated_session_owner.as_deref() {
         Some((
             owner,
             "sessionstart.validated_bind_failed",
@@ -1057,6 +1087,9 @@ fn bind_sessionstart(
             );
             return (0, String::new());
         }
+        if moved_owner.is_some() {
+            remember_background_job(db, ctx, session_id);
+        }
         log::log_info(
             "hooks",
             selected_event,
@@ -1093,6 +1126,109 @@ fn bind_sessionstart(
         .map(|value| serde_json::to_string(&value).unwrap_or_default())
         .unwrap_or_default();
     (0, stdout)
+}
+
+/// The owner of this process, when Claude moved its conversation to `session_id`.
+///
+/// `←` and `/background` continue the conversation in a background process under
+/// a new session id. That process inherits our environment and reports a fork,
+/// as a `/fork` copy does; only a move is recorded in the old transcript.
+fn moved_to_background<'a>(
+    db: &HcomDb,
+    evidence: &'a common::ClaudeIdentityEvidence,
+    session_id: &str,
+) -> Option<&'a str> {
+    let owner = evidence.process_owner.as_deref()?;
+    let old_session = evidence.process_session_id.as_deref()?;
+    let row = db.get_instance_full(owner).ok()??;
+    (row.session_id.as_deref() == Some(old_session)
+        && transcript_continues_in(&row.transcript_path, session_id))
+    .then_some(owner)
+}
+
+/// How to stop the background process that a conversation moved to.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct BackgroundJob {
+    id: String,
+    /// `CLAUDE_CONFIG_DIR`, when the agent runs with one.
+    config_dir: Option<String>,
+}
+
+pub(super) fn background_job_key(session_id: &str) -> String {
+    format!("claude_background:{session_id}")
+}
+
+/// Claude names each background session's own directory in `CLAUDE_JOB_DIR`; its
+/// last part is the id `claude stop` takes. Only called for a move: an agent
+/// launched from inside a background session inherits its launcher's value.
+fn remember_background_job(db: &HcomDb, ctx: &HcomContext, session_id: &str) {
+    let Some(id) = ctx
+        .raw_env
+        .get("CLAUDE_JOB_DIR")
+        .and_then(|dir| std::path::Path::new(dir).file_name()?.to_str())
+    else {
+        return;
+    };
+    let job = BackgroundJob {
+        id: id.to_string(),
+        config_dir: ctx.raw_env.get("CLAUDE_CONFIG_DIR").cloned(),
+    };
+    if let Ok(json) = serde_json::to_string(&job)
+        && let Err(error) = db.kv_set(&background_job_key(session_id), Some(&json))
+    {
+        log::log_warn("hooks", "claude.background_job", &error.to_string());
+    }
+}
+
+pub(crate) fn background_job(db: &HcomDb, session_id: &str) -> Option<BackgroundJob> {
+    let json = db.kv_get(&background_job_key(session_id)).ok()??;
+    serde_json::from_str(&json).ok()
+}
+
+impl BackgroundJob {
+    /// Stop the process. It belongs to Claude's supervisor, so ending the agent's
+    /// terminal leaves it running. The error says what is left to do.
+    pub(crate) fn stop(&self) -> Result<(), String> {
+        let program = crate::terminal::which_bin("claude").unwrap_or_else(|| "claude".into());
+        let mut command = std::process::Command::new(program);
+        command.args(["stop", &self.id]);
+        if let Some(dir) = &self.config_dir {
+            command.env("CLAUDE_CONFIG_DIR", dir);
+        }
+        crate::sys::process::run_quietly(command, std::time::Duration::from_secs(15)).map_err(
+            |error| {
+                format!(
+                    "its Claude background session may still be running ({error:#}). Stop it with: claude stop {}",
+                    self.id
+                )
+            },
+        )
+    }
+}
+
+/// Whether the end of a Claude transcript says it continues in `session_id`.
+fn transcript_continues_in(transcript_path: &str, session_id: &str) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    const TAIL: u64 = 256 * 1024;
+    let read_tail = || -> std::io::Result<Vec<u8>> {
+        let mut file = std::fs::File::open(transcript_path)?;
+        let len = file.metadata()?.len();
+        file.seek(SeekFrom::Start(len.saturating_sub(TAIL)))?;
+        let mut tail = Vec::new();
+        file.take(TAIL).read_to_end(&mut tail)?;
+        Ok(tail)
+    };
+    let Ok(tail) = read_tail() else {
+        return false;
+    };
+    // The newest record decides: a conversation can move more than once.
+    String::from_utf8_lossy(&tail)
+        .lines()
+        .rev()
+        .filter(|line| line.contains("continued-in"))
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|record| record["type"] == "continued-in")
+        .is_some_and(|record| record["continuedInSessionId"] == session_id)
 }
 
 fn bind_lineage_owner(
@@ -7601,6 +7737,71 @@ mod tests {
             .unwrap(),
             Some("1".to_string()),
             "a different session's stop-claim keys must survive"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn a_conversation_moved_to_the_background_keeps_its_name() {
+        crate::config::Config::init();
+        let (_dir, hcom_dir, _test_home, _guard) = isolated_test_env();
+        let db = HcomDb::open_raw(&hcom_dir.join("test.db")).unwrap();
+        db.init_db().unwrap();
+        let transcript = hcom_dir.join("sess-1.jsonl");
+        db.conn()
+            .execute(
+                "INSERT INTO instances
+                 (name, session_id, tool, status, status_context, status_time, created_at, transcript_path)
+                 VALUES ('nora', 'sess-1', 'claude', 'listening', '', 0, 0, ?1)",
+                [transcript.to_str().unwrap()],
+            )
+            .unwrap();
+        bind_validated_session(&db, "sess-1", "nora");
+        db.set_process_binding("process-nora", "sess-1", "nora")
+            .unwrap();
+        let env = [
+            ("HCOM_PROCESS_ID", "process-nora".to_string()),
+            ("HCOM_LAUNCHED", "1".to_string()),
+            ("HCOM_DIR", hcom_dir.to_string_lossy().to_string()),
+            ("CLAUDE_JOB_DIR", "/home/.claude/jobs/5e55".to_string()),
+        ]
+        .map(|(key, value)| (key.to_string(), value))
+        .into_iter()
+        .collect();
+        let ctx = HcomContext::from_env(&env, PathBuf::from("/tmp"));
+        let fork = |session: &str| {
+            let raw = serde_json::json!({"source": "fork", "session_id": session});
+            // Both kinds start with the old conversation's history.
+            let history = hcom_dir.join(format!("{session}.jsonl"));
+            std::fs::write(&history, "{\"sessionId\":\"sess-1\"}\n").unwrap();
+            handle_sessionstart(&db, &ctx, session, history.to_str(), &raw);
+            db.get_instance_full("nora").unwrap().unwrap().session_id
+        };
+        let moved = |session: &str| {
+            format!(
+                "{{\"type\":\"continued-in\",\"sessionId\":\"sess-1\",\"continuedInSessionId\":\"{session}\"}}\n{{\"type\":\"last-prompt\"}}\n"
+            )
+        };
+
+        // `/fork` starts a copy and leaves no record.
+        std::fs::write(&transcript, "{\"type\":\"user\"}\n").unwrap();
+        assert_eq!(fork("sess-copy").as_deref(), Some("sess-1"));
+        // An earlier move, then a copy.
+        std::fs::write(&transcript, moved("sess-earlier")).unwrap();
+        assert_eq!(fork("sess-copy").as_deref(), Some("sess-1"));
+
+        let job = |session: &str| db.kv_get(&background_job_key(session)).unwrap();
+        assert!(
+            job("sess-copy").is_none(),
+            "killing nora must not stop a copy"
+        );
+
+        std::fs::write(&transcript, moved("sess-2")).unwrap();
+        assert_eq!(fork("sess-2").as_deref(), Some("sess-2"));
+        assert!(job("sess-2").unwrap().contains(r#""id":"5e55""#));
+        assert_eq!(
+            db.get_process_binding_full("process-nora").unwrap(),
+            Some((Some("sess-2".to_string()), "nora".to_string()))
         );
     }
 }

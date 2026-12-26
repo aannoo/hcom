@@ -18,9 +18,8 @@ const MAX_WAIT: Duration = Duration::from_secs(60);
 /// Wait for a mod that passes no `--wait`: one loaded before an hcom upgrade
 /// still stops its polls after 30 s.
 const DEFAULT_WAIT: Duration = Duration::from_secs(10);
-/// How long an ownerless poll holds its process, so a session hcom does not own
-/// is not re-polled on every 250 ms tick.
-const UNOWNED_WAIT: Duration = Duration::from_secs(2);
+/// How often an ownerless poll looks for an owner.
+const UNOWNED_CHECK: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 2 });
 // Allow `MAX_WAIT`, SQLite contention, and process startup to complete.
 const HEALTH_TIMEOUT: f64 = 100.0;
 /// Time after SessionStart binds the session for the mod to load and first poll.
@@ -287,9 +286,38 @@ fn poll(args: &[String]) -> Result<serde_json::Value> {
         .find(|pair| pair[0] == "--wait")
         .and_then(|pair| pair[1].parse().ok())
         .map_or(DEFAULT_WAIT, |secs| Duration::from_secs(secs).min(MAX_WAIT));
-    poll_cycle(&mut db, session, process, observe, |notify, owned| {
-        notify.wait(if owned { wait } else { UNOWNED_WAIT });
+    if !wait_for_owner(&mut db, session, process, wait)? {
+        return Ok(serde_json::json!({"wake": false}));
+    }
+    poll_cycle(&mut db, session, process, observe, |notify| {
+        notify.wait(wait);
     })
+}
+
+/// Returns at once when hcom owns the session. Otherwise nothing can notify this
+/// poll, so it watches for a binding and returns false when one appears or
+/// `wait` ends. A background copy or a killed agent's session stays unowned for
+/// good, and starting a process for each look would never stop.
+fn wait_for_owner(db: &mut HcomDb, session: &str, process: &str, wait: Duration) -> Result<bool> {
+    if validated_owner(db, session, process)?.is_some() {
+        return Ok(true);
+    }
+    // The mod asks for one session: after /clear or /resume it must ask again.
+    let binding = db.get_process_binding_full(process)?;
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Ok(false);
+        }
+        std::thread::sleep(left.min(UNOWNED_CHECK));
+        db.reconnect_if_stale();
+        if db.get_process_binding_full(process)? != binding
+            || validated_owner(db, session, process)?.is_some()
+        {
+            return Ok(false);
+        }
+    }
 }
 
 /// Wake the mod's poll when it has a wake to claim. The delivery loop calls this
@@ -311,14 +339,13 @@ pub fn wake_if_due(db: &HcomDb, process: &str, name: &str) -> Result<()> {
 
 /// One poll cycle with two write locks: lock 1 loads the state, refreshes the
 /// heartbeat and registers the plugin endpoint; lock 2 drops the endpoint and
-/// completes the cycle in `finish`. Never hold a lock across `wait`, which is
-/// told whether hcom owns the session.
+/// completes the cycle in `finish`. Never hold a lock across `wait`.
 fn poll_cycle(
     db: &mut HcomDb,
     session: &str,
     process: &str,
     observe: bool,
-    wait: impl FnOnce(&crate::notify::NotifyServer, bool),
+    wait: impl FnOnce(&crate::notify::NotifyServer),
 ) -> Result<serde_json::Value> {
     let notify = crate::notify::NotifyServer::new()?;
     let Some(current) = db.with_write_scope(|| {
@@ -330,7 +357,6 @@ fn poll_cycle(
         Ok(Some(current))
     })?
     else {
-        wait(&notify, false);
         return Ok(serde_json::json!({"wake": false}));
     };
     // The first cycle, and the first one after a failed poll, finish at once so
@@ -338,7 +364,7 @@ fn poll_cycle(
     let settled =
         current.checked_at > 0.0 && (current.error.is_none() || current.submission_failed);
     if observe || (settled && !wake_due(db, &current.name, &current)) {
-        wait(&notify, true);
+        wait(&notify);
     }
     db.reconnect_if_stale();
     let finished = db.with_write_scope(|| {
@@ -918,7 +944,7 @@ mod tests {
         ).unwrap();
         let n = db.count_commits();
         // Mail pending and the instance idle: a wake is due, so no wait.
-        let out = poll_cycle(&mut db, "session-1", "process-1", false, |_, _| {}).unwrap();
+        let out = poll_cycle(&mut db, "session-1", "process-1", false, |_| {}).unwrap();
         assert_eq!(commits(&n), 2);
         assert_eq!(out, serde_json::json!({"wake": true}));
         assert!(!db.has_notify_endpoint_kind("nova", "plugin"));
@@ -933,31 +959,64 @@ mod tests {
     #[test]
     fn poll_waits_only_when_there_is_nothing_to_report() {
         let (_dir, mut db) = database();
-        let waits = std::cell::RefCell::new(Vec::new());
         let cycle = |db: &mut HcomDb, session: &str| {
-            poll_cycle(db, session, "process-1", false, |_, owned| {
-                waits.borrow_mut().push(owned)
-            })
-            .unwrap();
-            waits.take()
+            let mut waited = false;
+            poll_cycle(db, session, "process-1", false, |_| waited = true).unwrap();
+            waited
         };
-        // Not validated by a root hook yet, or another session: throttled.
-        assert_eq!(cycle(&mut db, "session-1"), [false]);
         db.mark_claude_session_validated("session-1", "nova")
             .unwrap();
-        assert_eq!(cycle(&mut db, "session-2"), [false]);
-
-        assert!(cycle(&mut db, "session-1").is_empty(), "first cycle");
-        assert_eq!(cycle(&mut db, "session-1"), [true]);
+        assert!(!cycle(&mut db, "session-1"), "first cycle");
+        assert!(cycle(&mut db, "session-1"));
 
         // A poll failure clears on the next cycle, without a wait.
         record_report(&db, "session-1", "process-1", "poll-failed", "x").unwrap();
-        assert!(cycle(&mut db, "session-1").is_empty());
-        assert_eq!(cycle(&mut db, "session-1"), [true]);
+        assert!(!cycle(&mut db, "session-1"));
+        assert!(cycle(&mut db, "session-1"));
 
         // A submission failure stays until hook progress, so it must not spin.
         record_report(&db, "session-1", "process-1", "submission-failed", "x").unwrap();
-        assert_eq!(cycle(&mut db, "session-1"), [true]);
+        assert!(cycle(&mut db, "session-1"));
+    }
+
+    #[test]
+    fn ownerless_poll_waits_until_a_session_is_bound() {
+        let (dir, mut db) = database();
+        let path = dir.path().join("hcom.db");
+        let owner = |db: &mut HcomDb, session: &str, wait_ms: u64| {
+            let started = std::time::Instant::now();
+            let owned =
+                wait_for_owner(db, session, "process-1", Duration::from_millis(wait_ms)).unwrap();
+            (owned, started.elapsed())
+        };
+        // Not validated by a root hook yet: holds its process for the whole wait.
+        let (owned, took) = owner(&mut db, "session-1", 100);
+        assert!(!owned && took >= Duration::from_millis(100));
+
+        let later = |change: fn(&HcomDb)| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                change(&HcomDb::open_raw(&path).unwrap());
+            })
+        };
+        let bind = later(|db| {
+            db.mark_claude_session_validated("session-1", "nova")
+                .unwrap();
+        });
+        let (owned, took) = owner(&mut db, "session-1", 20_000);
+        bind.join().unwrap();
+        assert!(!owned && took < Duration::from_secs(10));
+        assert!(owner(&mut db, "session-1", 20_000).0, "owned: no wait");
+
+        // The process moved on to another session: this poll asks for a stale one.
+        let switch = later(|db| {
+            db.set_process_binding("process-1", "session-3", "nova")
+                .unwrap();
+        });
+        let (owned, took) = owner(&mut db, "session-2", 20_000);
+        switch.join().unwrap();
+        assert!(!owned && took < Duration::from_secs(10));
     }
 
     #[test]
@@ -992,7 +1051,7 @@ mod tests {
             .unwrap();
         let state_key = key("session-1", "process-1");
         let path = dir.path().join("hcom.db");
-        let result = poll_cycle(&mut db, "session-1", "process-1", true, |_, _| {
+        let result = poll_cycle(&mut db, "session-1", "process-1", true, |_| {
             let other = HcomDb::open_raw(&path).unwrap();
             other
                 .conn()

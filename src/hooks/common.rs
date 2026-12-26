@@ -1547,6 +1547,7 @@ fn stop_instance_inner(
         let _ = db.kv_delete_prefix(&format!("subagent_stop_inflight:{session_id}:"));
         if instance_data.parent_name.is_none() {
             let _ = db.kv_delete_prefix(&super::claude_mod::session_prefix(session_id));
+            let _ = db.kv_set(&super::claude::background_job_key(session_id), None);
         }
     }
 
