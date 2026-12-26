@@ -2145,6 +2145,11 @@ fn list_stopped_json_handles_empty_and_populated_results() {
         serde_json::from_str::<serde_json::Value>(&stdout).unwrap(),
         serde_json::json!({"name": "nosuch", "stopped": false}),
     );
+    // A script reading one field must not get a sentence.
+    for (field, value) in [("stopped", "0\n"), ("directory", "\n")] {
+        let (code, stdout, stderr) = h.run(["list", "--stopped", "nosuch", field]);
+        assert_eq!((code, stdout.as_str()), (0, value), "{field}: {stderr}");
+    }
 
     let (code, stdout, stderr) = h.run(["list", "--stopped", "--json"]);
     assert_eq!(code, 0, "{stderr}");
@@ -2164,6 +2169,7 @@ fn list_stopped_json_handles_empty_and_populated_results() {
     assert_eq!(code, 0, "{stderr}");
     let details: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(details["name"], name);
+    assert_eq!(details["stopped"], true);
     assert_eq!(details["tool"], "adhoc");
 
     let (code, stdout, stderr) = h.run(["list", "--stopped", "--last", "1", "--json"]);
@@ -2186,6 +2192,26 @@ fn list_stopped_json_handles_empty_and_populated_results() {
     let (code, stdout, stderr) = h.run(["list", "--stopped", "--last", "1"]);
     assert_eq!(code, 0, "{stderr}");
     assert!(stdout.starts_with("Stopped agents (last 1):"));
+
+    // Back under its old name: the last stop is still shown, but it isn't stopped.
+    let (code, _, stderr) = h.run(["start", "--as", &name]);
+    assert_eq!(code, 0, "{stderr}");
+    let (code, stdout, stderr) = h.run(["list", "--stopped", &name, "--json"]);
+    assert_eq!(code, 0, "{stderr}");
+    let details: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(details["stopped"], false, "{details}");
+
+    // `/new` keeps the old conversation's row, marked as ended.
+    rusqlite::Connection::open(h.hcom_dir.join("hcom.db"))
+        .unwrap()
+        .execute(
+            "UPDATE instances SET status = 'inactive', status_context = 'exit:session_switch'
+             WHERE name = ?1",
+            [&name],
+        )
+        .unwrap();
+    let (code, stdout, stderr) = h.run(["list", "--stopped", &name, "stopped"]);
+    assert_eq!((code, stdout.as_str()), (0, "1\n"), "{stderr}");
 }
 
 #[test]

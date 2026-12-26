@@ -955,9 +955,13 @@ fn cmd_list_stopped(db: &HcomDb, args: &ListArgs) -> i32 {
     .collect();
 
     if entries.is_empty() {
-        match (args.json, filter_name) {
+        match (args.json || args.field.is_some(), filter_name) {
             (true, Some(name)) => {
-                println!("{}", serde_json::json!({"name": name, "stopped": false}));
+                let payload = serde_json::json!({"name": name, "stopped": false});
+                match &args.field {
+                    Some(field) => println!("{}", extract_field_value(&payload, field)),
+                    None => println!("{payload}"),
+                }
             }
             (true, None) => println!("[]"),
             (false, Some(name)) => println!("No stopped events found for '{name}'"),
@@ -982,6 +986,13 @@ fn cmd_list_stopped(db: &HcomDb, args: &ListArgs) -> i32 {
                 payload = serde_json::json!({});
             }
             payload["name"] = serde_json::json!(entry.instance);
+            // The stop can be an old one: the agent may have been resumed since.
+            // A row can also outlive a stop, as after `/new`.
+            let running = matches!(
+                db.get_instance_full(&entry.instance),
+                Ok(Some(row)) if !row.status_context.starts_with("exit:")
+            );
+            payload["stopped"] = serde_json::json!(!running);
             payload["usage"] = serde_json::to_value(&usage).unwrap_or(serde_json::Value::Null);
             if let Some(field) = &args.field {
                 println!("{}", extract_field_value(&payload, field));
