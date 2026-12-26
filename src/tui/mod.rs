@@ -173,6 +173,17 @@ fn run_app(app: &mut App, viewport_height: u16, in_alt_screen: &mut bool) -> Res
     Ok(())
 }
 
+fn start_dashboard() -> App {
+    let mut app = App::new();
+    // Neither theme loading nor the relay check should initialize missing
+    // config files. Doing so can overwrite an existing agent env file.
+    let (values, _) = crate::config::read_toml_values(&crate::paths::config_toml_path());
+    let (config, _) = crate::config::HcomConfig::load_from_sources(&values, None);
+    app.theme = theme::Theme::from_config(&config);
+    crate::relay::worker::try_spawn_worker_with_config(|| config);
+    app
+}
+
 /// Inner TUI lifecycle — everything after raw mode is enabled.
 fn run_inner(viewport_height: u16) -> Result<()> {
     execute!(stdout(), EnableBracketedPaste)?;
@@ -184,10 +195,7 @@ fn run_inner(viewport_height: u16) -> Result<()> {
         let _ = out.flush();
     }
 
-    let mut app = App::new();
-
-    // Auto-spawn relay-worker if relay is configured
-    crate::relay::worker::try_spawn_worker();
+    let mut app = start_dashboard();
 
     // HCOM_TUI_FULLSCREEN=1 starts directly in alternate screen (fullscreen) mode,
     // bypassing inline viewport which requires cursor position queries.
@@ -278,7 +286,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn tui_theme_load_leaves_existing_env_untouched() {
+    fn tui_startup_leaves_existing_env_untouched() {
         use crate::hooks::test_helpers::{EnvVarGuard, isolated_test_env};
 
         let (_dir, hcom_dir, _home, _guard) = isolated_test_env();
@@ -287,7 +295,7 @@ mod tests {
         std::fs::write(&env, original).unwrap();
         let _fg = EnvVarGuard::set("HCOM_TUI_FG", "#123456");
 
-        let mut app = App::new();
+        let mut app = start_dashboard();
         assert_eq!(std::fs::read_to_string(&env).unwrap(), original);
         assert!(!hcom_dir.join("config.toml").exists());
         let frame = render_once(&mut app);
