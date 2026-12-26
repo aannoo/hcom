@@ -90,7 +90,7 @@ static WAKE_STATE: Mutex<WakeState> = Mutex::new(WakeState {
 
 /// Clear the process-local wake state so a test can drive the first-call path.
 #[cfg(test)]
-fn reset_wake_state_for_test() {
+pub(crate) fn reset_wake_state_for_test() {
     if let Ok(mut state) = WAKE_STATE.lock() {
         state.last_mono = None;
         state.last_wall = 0.0;

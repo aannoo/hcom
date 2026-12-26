@@ -185,6 +185,13 @@ pub fn report_health(db: &HcomDb, process: &str, name: &str) -> Result<()> {
         ),
         Some(_) => ("", String::new()),
     };
+    // These verdicts compare wall-clock times, which run on while the machine
+    // sleeps. After a wake, keep the last verdict until the mod had time to poll.
+    if matches!(context, "tui:mod-unavailable" | "tui:mod-unacknowledged")
+        && crate::instance_lifecycle::is_in_wake_grace_shared(db)
+    {
+        return Ok(());
+    }
     let detail = detail.as_str();
     if context.is_empty() && !row.status_context.starts_with("tui:mod-") {
         return Ok(());
@@ -359,10 +366,10 @@ fn poll_cycle(
     else {
         return Ok(serde_json::json!({"wake": false}));
     };
-    // The first cycle, and the first one after a failed poll, finish at once so
-    // health does not take a whole wait to turn good.
-    let settled =
-        current.checked_at > 0.0 && (current.error.is_none() || current.submission_failed);
+    // The first cycle, and the first one after a failed poll or a system sleep,
+    // finish at once so health does not take a whole wait to turn good.
+    let settled = current.checked_at + HEALTH_TIMEOUT >= now_epoch_f64()
+        && (current.error.is_none() || current.submission_failed);
     if observe || (settled && !wake_due(db, &current.name, &current)) {
         wait(&notify);
     }
@@ -800,6 +807,7 @@ mod tests {
 
     #[test]
     fn a_newly_bound_session_gets_the_connect_grace() {
+        let _guard = crate::instance_lifecycle::tests::wake_test_guard();
         let (_dir, db) = database();
         report_health(&db, "process-1", "nova").unwrap();
         assert_eq!(
@@ -822,6 +830,7 @@ mod tests {
 
     #[test]
     fn unavailable_mod_is_visible_without_changing_status_or_cursor() {
+        let _guard = crate::instance_lifecycle::tests::wake_test_guard();
         let (_dir, db) = database();
         age_process_binding(&db);
         report_health(&db, "process-1", "nova").unwrap();
@@ -845,6 +854,7 @@ mod tests {
 
     #[test]
     fn a_new_session_gets_one_wait_before_it_is_reported_unavailable() {
+        let _guard = crate::instance_lifecycle::tests::wake_test_guard();
         let (_dir, db) = database();
         db.mark_claude_session_validated("session-1", "nova")
             .unwrap();
@@ -867,6 +877,53 @@ mod tests {
         let row = db.get_instance_full("nova").unwrap().unwrap();
         assert_eq!(row.status_context, "tui:mod-unavailable");
         assert!(row.status_detail.contains("has not completed a poll"));
+    }
+
+    #[test]
+    fn a_system_sleep_is_not_reported_as_a_dead_mod() {
+        let _guard = crate::instance_lifecycle::tests::wake_test_guard();
+        let (_dir, mut db) = database();
+        db.mark_claude_session_validated("session-1", "nova")
+            .unwrap();
+        finish(&db, "session-1", "process-1", false).unwrap();
+        let mut current = state(&db, "session-1", "process-1").unwrap().unwrap();
+        current.checked_at -= 3600.0;
+        db.kv_set(
+            &key("session-1", "process-1"),
+            Some(&serde_json::to_string(&current).unwrap()),
+        )
+        .unwrap();
+        let context = |db: &HcomDb| {
+            db.get_instance_full("nova")
+                .unwrap()
+                .unwrap()
+                .status_context
+        };
+        let wake_window = |db: &HcomDb, end: f64| {
+            db.kv_set("_wake_grace_until", Some(&end.to_string()))
+                .unwrap();
+        };
+
+        wake_window(&db, now_epoch_f64() + 60.0);
+        report_health(&db, "process-1", "nova").unwrap();
+        assert_eq!(context(&db), "", "just woke");
+
+        // Still silent once the grace is over: the mod really is gone.
+        crate::instance_lifecycle::reset_wake_state_for_test();
+        wake_window(&db, now_epoch_f64() - 1.0);
+        report_health(&db, "process-1", "nova").unwrap();
+        assert_eq!(context(&db), "tui:mod-unavailable");
+
+        // Another sleep neither clears nor repeats a standing verdict.
+        wake_window(&db, now_epoch_f64() + 60.0);
+        report_health(&db, "process-1", "nova").unwrap();
+        assert_eq!(context(&db), "tui:mod-unavailable");
+
+        // The first poll after the gap reports back without waiting.
+        let mut waited = false;
+        poll_cycle(&mut db, "session-1", "process-1", false, |_| waited = true).unwrap();
+        assert!(!waited);
+        assert_eq!(context(&db), "");
     }
 
     #[test]
