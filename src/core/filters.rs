@@ -447,12 +447,14 @@ pub fn build_sql_from_flags(filters: &FilterMap) -> Result<String, String> {
     // Time range filters
     if let Some(values) = filters.get("after") {
         for ts in values {
+            let ts = ts.strip_suffix('Z').unwrap_or(ts);
             clauses.push(format!("timestamp >= '{}'", escape_sql(ts)));
         }
     }
 
     if let Some(values) = filters.get("before") {
         for ts in values {
+            let ts = ts.strip_suffix('Z').unwrap_or(ts);
             clauses.push(format!("timestamp < '{}'", escape_sql(ts)));
         }
     }
@@ -786,8 +788,8 @@ mod tests {
         filters.insert("after".into(), vec!["2024-01-01T00:00:00Z".into()]);
         filters.insert("before".into(), vec!["2024-12-31T23:59:59Z".into()]);
         let sql = build_sql_from_flags(&filters).unwrap();
-        assert!(sql.contains("timestamp >= '2024-01-01T00:00:00Z'"));
-        assert!(sql.contains("timestamp < '2024-12-31T23:59:59Z'"));
+        assert!(sql.contains("timestamp >= '2024-01-01T00:00:00'"));
+        assert!(sql.contains("timestamp < '2024-12-31T23:59:59'"));
     }
 
     #[test]
@@ -1076,6 +1078,29 @@ mod tests {
             ..Default::default()
         };
         assert!(args.has_filters());
+    }
+
+    #[test]
+    fn test_time_range_includes_fractional_seconds_on_boundary() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE events_v (timestamp TEXT);
+             INSERT INTO events_v VALUES ('2024-01-01T00:00:00.500000+00:00');",
+        )
+        .unwrap();
+        let count = |key: &str| -> i64 {
+            let mut filters = FilterMap::new();
+            filters.insert(key.into(), vec!["2024-01-01T00:00:00Z".into()]);
+            let sql = build_sql_from_flags(&filters).unwrap();
+            conn.query_row(
+                &format!("SELECT COUNT(*) FROM events_v WHERE {sql}"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count("after"), 1);
+        assert_eq!(count("before"), 0);
     }
 
     #[test]
