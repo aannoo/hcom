@@ -2100,6 +2100,59 @@ fn events_wait_cli_arriving_unread_then_matching_status_exits_zero() {
 }
 
 #[test]
+fn list_stopped_json_handles_empty_and_populated_results() {
+    let h = Hcom::new();
+
+    let (code, stdout, stderr) = h.run(["list", "--stopped", "nosuch", "--json"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stdout).unwrap(),
+        serde_json::json!({"name": "nosuch", "stopped": false}),
+    );
+
+    let (code, stdout, stderr) = h.run(["list", "--stopped", "--json"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stdout).unwrap(),
+        serde_json::json!([]),
+    );
+
+    let name = h.start();
+    let latest = h.start();
+    let (code, _, stderr) = h.run(["stop", &name]);
+    assert_eq!(code, 0, "{stderr}");
+    let (code, _, stderr) = h.run(["stop", &latest]);
+    assert_eq!(code, 0, "{stderr}");
+
+    let (code, stdout, stderr) = h.run(["list", "--stopped", &name, "--json"]);
+    assert_eq!(code, 0, "{stderr}");
+    let details: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(details["name"], name);
+    assert_eq!(details["tool"], "adhoc");
+
+    let (code, stdout, stderr) = h.run(["list", "--stopped", "--last", "1", "--json"]);
+    assert_eq!(code, 0, "{stderr}");
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["name"], latest);
+    assert_eq!(rows[0]["tool"], "adhoc");
+    for field in ["timestamp", "reason", "by", "directory", "tag"] {
+        assert!(rows[0][field].is_string(), "{field}: {rows:?}");
+    }
+
+    let (code, stdout, stderr) = h.run(["list", "--stopped", "--all", "--json"]);
+    assert_eq!(code, 0, "{stderr}");
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["name"], latest);
+    assert_eq!(rows[1]["name"], name);
+
+    let (code, stdout, stderr) = h.run(["list", "--stopped", "--last", "1"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.starts_with("Stopped agents (last 1):"));
+}
+
+#[test]
 fn commands_on_stopped_agent_explain_when_and_how_to_resume() {
     let h = Hcom::new();
     let me = h.start();
