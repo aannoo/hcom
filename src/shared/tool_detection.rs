@@ -46,19 +46,21 @@ impl EnvPredicate {
 /// Antigravity sets Gemini's markers too, and Hermes terminals pass theirs to
 /// every agent started in them. Each tool's markers live in its spec.
 pub static NATIVE_PRECEDENCE: &[Tool] = &[
+    // OMP sets CLAUDECODE=1 in its shells as well as its own marker.
+    Tool::Omp,
     Tool::Claude,
     Tool::Antigravity,
     Tool::Gemini,
     Tool::Codex,
-    Tool::OpenCode,
+    // Kilo is an OpenCode fork and sets OPENCODE=1 as well as its own marker.
     Tool::Kilo,
+    Tool::OpenCode,
     Tool::Cursor,
     Tool::Kimi,
     Tool::Qoder,
     Tool::Vibe,
     Tool::Grok,
     Tool::Pi,
-    Tool::Omp,
     Tool::Hermes,
 ];
 
@@ -146,6 +148,22 @@ mod tests {
             detect_tool(&env(&[("ANTIGRAVITY_AGENT", "1"), ("GEMINI_CLI", "1")])),
             Tool::Antigravity
         );
+    }
+
+    #[test]
+    fn kilo_is_not_taken_for_the_opencode_it_forks() {
+        let kilo = env(&[("OPENCODE", "1"), ("KILO", "1")]);
+        assert_eq!(detect_tool(&kilo), Tool::Kilo);
+        assert_eq!(detect_tool(&env(&[("OPENCODE", "1")])), Tool::OpenCode);
+    }
+
+    #[test]
+    fn omp_is_not_taken_for_claude() {
+        for marker in ["OMPCODE", "HCOM_OMP"] {
+            let omp = env(&[("CLAUDECODE", "1"), (marker, "1")]);
+            assert_eq!(detect_tool(&omp), Tool::Omp, "{marker}");
+        }
+        assert_eq!(detect_tool(&env(&[("CLAUDECODE", "1")])), Tool::Claude);
     }
 
     #[test]

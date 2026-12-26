@@ -328,6 +328,16 @@ fn add(db: &HcomDb, argv: &[String]) -> (i32, String) {
     }
     // One write scope from the per-chat check to the save: concurrent starts
     // in a chat converge on one bridge, and a name is taken once.
+    // Generated names take the file lock before SQLite, like normal launches.
+    // activate creates the row inside this transaction, so no separate reservation.
+    let name_lock = if requested.is_none() {
+        match crate::instance_names::acquire_name_generation_lock(db) {
+            Ok(lock) => Some(lock),
+            Err(e) => return plugin_rpc::error(format!("Cannot lock bridge name: {e:#}")),
+        }
+    } else {
+        None
+    };
     let added = db.with_write_scope(|| {
         if let Some(existing) = find(db) {
             activate(db, &existing, None)?;
@@ -340,7 +350,7 @@ fn add(db: &HcomDb, argv: &[String]) -> (i32, String) {
                 }
                 name
             }
-            None => crate::instance_names::generate_unique_name(db)?,
+            None => crate::instance_names::allocate_unreserved_name(db)?,
         };
         let bridge = Bridge {
             name,
@@ -358,6 +368,7 @@ fn add(db: &HcomDb, argv: &[String]) -> (i32, String) {
         activate(db, &bridge, None)?;
         Ok(Ok(bridge))
     });
+    drop(name_lock);
     let bridge = match added {
         Ok(Ok(bridge)) => bridge,
         Ok(Err(existing)) => return reply(&existing, db),

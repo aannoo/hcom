@@ -103,6 +103,50 @@ pub struct HcomDb {
     conn: Connection,
     db_path: std::path::PathBuf,
     db_inode: u64,
+    settings: ConnSettings,
+}
+
+/// Per-connection SQLite settings. Kept on the handle so they survive a
+/// database replacement (`reconnect_if_stale`, schema archive).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ConnSettings {
+    pub busy_timeout_ms: u32,
+    /// `synchronous=NORMAL`: WAL commits are not fsynced (see `relax_commit_sync`).
+    pub relaxed_sync: bool,
+    /// `synchronous=OFF`: tests and integration fixtures only.
+    pub no_sync: bool,
+}
+
+impl ConnSettings {
+    pub(crate) fn standard() -> Self {
+        Self {
+            busy_timeout_ms: 5000,
+            relaxed_sync: false,
+            no_sync: cfg!(test) || std::env::var_os("HCOM_TEST_DB_NOSYNC").is_some(),
+        }
+    }
+
+    fn apply(&self, conn: &Connection) -> Result<()> {
+        // Every test opens a fresh tempdir DB, and the fsyncs of WAL conversion
+        // and the schema commit cost ~170ms per open on Windows — most of the
+        // unit suite's runtime, serialized behind the test env lock. Tests
+        // never exercise crash durability, so skip the syncs. Integration
+        // fixtures opt their hcom processes in via HCOM_TEST_DB_NOSYNC.
+        if self.no_sync {
+            conn.execute_batch("PRAGMA synchronous=OFF;")?;
+        } else if self.relaxed_sync {
+            conn.execute_batch("PRAGMA synchronous=NORMAL;")?;
+        }
+        // busy_timeout first: converting a fresh db to WAL takes a brief
+        // exclusive lock, so with a 0 timeout a concurrent first-open (or heavy
+        // load) fails instantly with SQLITE_BUSY. Setting the timeout up front
+        // makes the WAL conversion retry instead.
+        conn.execute_batch(&format!(
+            "PRAGMA busy_timeout={}; PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;",
+            self.busy_timeout_ms
+        ))?;
+        Ok(())
+    }
 }
 
 fn get_inode(path: &std::path::Path) -> u64 {
@@ -141,27 +185,13 @@ impl HcomDb {
     /// Open a hardened connection: secure the directory and database files to
     /// owner-only modes (see `paths::ensure_private_db`), then open with the
     /// standard hcom PRAGMAs. The single write path for opening the DB.
-    fn open_connection(db_path: &std::path::Path) -> Result<Connection> {
+    fn open_connection(db_path: &std::path::Path, settings: &ConnSettings) -> Result<Connection> {
         crate::paths::ensure_private_db(db_path)
             .with_context(|| format!("Failed to secure database: {}", db_path.display()))?;
 
         let conn = Connection::open(db_path)
             .with_context(|| format!("Failed to open database: {}", db_path.display()))?;
-        // Every test opens a fresh tempdir DB, and the fsyncs of WAL conversion
-        // and the schema commit cost ~170ms per open on Windows — most of the
-        // unit suite's runtime, serialized behind the test env lock. Tests
-        // never exercise crash durability, so skip the syncs. Integration
-        // fixtures opt their hcom processes in via HCOM_TEST_DB_NOSYNC.
-        if cfg!(test) || std::env::var_os("HCOM_TEST_DB_NOSYNC").is_some() {
-            conn.execute_batch("PRAGMA synchronous=OFF;")?;
-        }
-        // busy_timeout first: converting a fresh db to WAL takes a brief
-        // exclusive lock, so with a 0 timeout a concurrent first-open (or heavy
-        // load) fails instantly with SQLITE_BUSY. Setting the timeout up front
-        // makes the WAL conversion retry instead.
-        conn.execute_batch(
-            "PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;",
-        )?;
+        settings.apply(&conn)?;
 
         Ok(conn)
     }
@@ -169,6 +199,20 @@ impl HcomDb {
     /// Access the underlying SQLite connection (for direct queries).
     pub fn conn(&self) -> &Connection {
         &self.conn
+    }
+
+    /// Counts the commits made on this connection from now on.
+    #[cfg(test)]
+    pub fn count_commits(&mut self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hook = count.clone();
+        self.conn
+            .commit_hook(Some(move || {
+                hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                false
+            }))
+            .expect("install commit hook");
+        count
     }
 
     /// Run `f` inside a `BEGIN IMMEDIATE` transaction and commit on success.
@@ -233,9 +277,13 @@ impl HcomDb {
 
     /// Open DB connection without schema checks (for testing only).
     pub fn open_raw(db_path: &std::path::Path) -> Result<Self> {
+        Self::open_raw_settings(db_path, ConnSettings::standard())
+    }
+
+    fn open_raw_settings(db_path: &std::path::Path, settings: ConnSettings) -> Result<Self> {
         #[cfg(test)]
         assert_isolated_db_path(db_path);
-        let conn = Self::open_connection(db_path)?;
+        let conn = Self::open_connection(db_path, &settings)?;
 
         let inode = get_inode(db_path);
 
@@ -243,7 +291,35 @@ impl HcomDb {
             conn,
             db_path: db_path.to_path_buf(),
             db_inode: inode,
+            settings,
         })
+    }
+
+    /// Test-only: open with explicit settings and no schema work.
+    #[cfg(test)]
+    pub(crate) fn open_raw_with(db_path: &std::path::Path, settings: ConnSettings) -> Result<Self> {
+        Self::open_raw_settings(db_path, settings)
+    }
+
+    /// Change this connection's busy timeout. Kept in the settings, so it
+    /// survives `reconnect_if_stale`.
+    pub fn set_busy_timeout(&mut self, ms: u32) -> Result<()> {
+        self.conn
+            .execute_batch(&format!("PRAGMA busy_timeout={ms};"))?;
+        self.settings.busy_timeout_ms = ms;
+        Ok(())
+    }
+
+    /// Switch this connection to `synchronous=NORMAL`: a commit no longer
+    /// fsyncs the WAL (checkpoints and FULL commits on other connections still
+    /// do, and make earlier frames durable). Only for connections that commit
+    /// no message, cursor or ack. Call after `open()` so a schema migration
+    /// commits FULL. The setting survives `reconnect_if_stale`.
+    pub fn relax_commit_sync(&mut self) {
+        self.settings.relaxed_sync = true;
+        if let Err(e) = self.settings.apply(&self.conn) {
+            crate::log::log_warn("native", "db.sync_relax_fail", &e.to_string());
+        }
     }
 
     /// Reconnect if the DB file was replaced (e.g., by hcom reset / schema bump).
@@ -270,9 +346,7 @@ impl HcomDb {
         }
         match Connection::open(&self.db_path) {
             Ok(new_conn) => {
-                if let Err(e) = new_conn.execute_batch(
-                    "PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;",
-                ) {
+                if let Err(e) = self.settings.apply(&new_conn) {
                     use crate::log::log_warn;
                     log_warn(
                         "native",
@@ -553,12 +627,13 @@ impl HcomDb {
                 }
 
                 // Reconnect to fresh DB file
-                let new_conn = Self::open_connection(&self.db_path).with_context(|| {
-                    format!(
-                        "Failed to reopen DB after archive: {}",
-                        self.db_path.display()
-                    )
-                })?;
+                let new_conn =
+                    Self::open_connection(&self.db_path, &self.settings).with_context(|| {
+                        format!(
+                            "Failed to reopen DB after archive: {}",
+                            self.db_path.display()
+                        )
+                    })?;
                 self.conn = new_conn;
                 self.db_inode = get_inode(&self.db_path);
 
@@ -1171,6 +1246,78 @@ pub(super) mod tests {
         assert_eq!(mode(&db_path), 0o600);
     }
 
+    const PROD: ConnSettings = ConnSettings {
+        busy_timeout_ms: 5000,
+        relaxed_sync: false,
+        no_sync: false,
+    };
+
+    fn pragma_i64(db: &HcomDb, name: &str) -> i64 {
+        db.conn()
+            .query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn sync_is_per_connection_full_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync.db");
+        let raw = Connection::open(&path).unwrap();
+        let default_sync: i64 = raw
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(default_sync, 2, "bundled default is FULL");
+
+        let mut a = HcomDb::open_raw_with(&path, PROD).unwrap();
+        let b = HcomDb::open_raw_with(&path, PROD).unwrap();
+        assert_eq!(pragma_i64(&a, "synchronous"), 2);
+        a.relax_commit_sync();
+        assert_eq!(pragma_i64(&a, "synchronous"), 1);
+        assert_eq!(pragma_i64(&b, "synchronous"), 2, "relax is per connection");
+    }
+
+    // Replaces the open database file, which Windows does not allow.
+    #[cfg(unix)]
+    #[test]
+    fn settings_survive_reconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hcom.db");
+        let staged = dir.path().join("staged.db");
+        let relaxed = ConnSettings {
+            busy_timeout_ms: 7000,
+            relaxed_sync: true,
+            no_sync: false,
+        };
+        let mut kept = HcomDb::open_raw_with(&path, relaxed).unwrap();
+        let mut plain = HcomDb::open_raw_with(&path, PROD).unwrap();
+
+        // Replace the file (new inode) while both handles hold the old one.
+        drop(HcomDb::open_raw_with(&staged, PROD).unwrap());
+        std::fs::rename(&staged, &path).unwrap();
+        let _ = std::fs::remove_file(crate::paths::sidecar_path(&path, "-wal"));
+        let _ = std::fs::remove_file(crate::paths::sidecar_path(&path, "-shm"));
+
+        assert!(kept.reconnect_if_stale());
+        assert_eq!(pragma_i64(&kept, "synchronous"), 1);
+        assert_eq!(pragma_i64(&kept, "busy_timeout"), 7000);
+
+        // Negative control: a handle that was never relaxed stays FULL / 5000.
+        assert!(plain.reconnect_if_stale());
+        assert_eq!(pragma_i64(&plain, "synchronous"), 2);
+        assert_eq!(pragma_i64(&plain, "busy_timeout"), 5000);
+
+        // A timeout changed after open is kept as well.
+        kept.set_busy_timeout(8000).unwrap();
+        assert_eq!(pragma_i64(&kept, "busy_timeout"), 8000);
+        drop(HcomDb::open_raw_with(&staged, PROD).unwrap());
+        std::fs::rename(&staged, &path).unwrap();
+        let _ = std::fs::remove_file(crate::paths::sidecar_path(&path, "-wal"));
+        let _ = std::fs::remove_file(crate::paths::sidecar_path(&path, "-shm"));
+        assert!(kept.reconnect_if_stale());
+        assert_eq!(pragma_i64(&kept, "busy_timeout"), 8000);
+        assert_eq!(pragma_i64(&kept, "synchronous"), 1);
+    }
+
     #[test]
     #[should_panic(expected = "not a registered or temp-tree path")]
     fn test_open_raw_rejects_non_temp_path() {
@@ -1496,16 +1643,9 @@ pub(super) mod tests {
 
     #[test]
     fn test_ensure_schema_archives_old_version() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(2000);
-
-        let temp_dir = std::env::temp_dir();
-        let test_id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let db_path = temp_dir.join(format!(
-            "test_hcom_archive_{}_{}.db",
-            std::process::id(),
-            test_id
-        ));
+        // Archiving writes an `archive` folder next to the database.
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("hcom.db");
 
         // Create a DB with old schema version
         {
@@ -1531,13 +1671,7 @@ pub(super) mod tests {
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
 
-        // Archive directory should exist
-        let archive_dir = temp_dir.join("archive");
-        if archive_dir.exists() {
-            let _ = std::fs::remove_dir_all(&archive_dir);
-        }
-
-        cleanup_test_db(db_path);
+        assert!(dir.path().join("archive").exists());
     }
 
     #[test]
@@ -1680,16 +1814,9 @@ pub(super) mod tests {
 
     #[test]
     fn test_ensure_schema_column_guard() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(3000);
-
-        let temp_dir = std::env::temp_dir();
-        let test_id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let db_path = temp_dir.join(format!(
-            "test_hcom_colguard_{}_{}.db",
-            std::process::id(),
-            test_id
-        ));
+        // Archiving writes an `archive` folder next to the database.
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("hcom.db");
 
         // Create a DB at current version but missing 'tool' column
         {
@@ -1735,8 +1862,6 @@ pub(super) mod tests {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
-
-        cleanup_test_db(db_path);
     }
 
     /// Regression test for issue #16: init_db() stamped user_version=17 without

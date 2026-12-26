@@ -37,6 +37,7 @@ use anyhow::{Context as _, Result as AnyResult, bail};
 const HCOM_TRIGGER: &str = "<hcom>";
 // `fork` is its own SessionStart source since Codex 0.155 (earlier releases
 // reported forks as `startup`); without it a forked session never binds hooks.
+// `compact` only repeats the name of a thread that differs from the launch.
 //
 // No PermissionRequest hook: it fires before Codex picks a reviewer, so under
 // auto-review it marked rows blocked while nobody was asked. The PTY's
@@ -48,7 +49,7 @@ const CODEX_HOOK_COMMANDS: &[(&str, &str, Option<&str>)] = &[
     (
         "SessionStart",
         "codex-sessionstart",
-        Some("startup|resume|clear|fork"),
+        Some("startup|resume|clear|fork|compact"),
     ),
     ("UserPromptSubmit", "codex-userpromptsubmit", None),
     (
@@ -840,19 +841,37 @@ fn handle_sessionstart(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) ->
     let _ = db.rebind_instance_session(&instance_name, session_id);
     instance_binding::capture_and_store_launch_context(db, &instance_name);
     update_codex_position(db, ctx, payload, &instance_name);
-    lifecycle::set_status(
-        db,
-        &instance_name,
-        ST_LISTENING,
-        "start",
-        Default::default(),
-    );
+    // Compaction can happen mid-turn; every other source is idle.
+    if payload.raw.get("source").and_then(Value::as_str) != Some("compact") {
+        lifecycle::set_status(
+            db,
+            &instance_name,
+            ST_LISTENING,
+            "start",
+            Default::default(),
+        );
+    }
     crate::runtime_env::set_terminal_title(&instance_name);
     crate::relay::worker::try_spawn_worker();
     common::notify_hook_instance_with_db(db, &instance_name);
 
-    // Bootstrap is injected at launch time via developer_instructions flag.
-    hook_noop()
+    // The bootstrap went in at launch, as developer instructions that name the
+    // launched agent. Every thread in this process gets them, so a thread with
+    // another name is told so whenever its context starts over.
+    match ctx.raw_env.get("HCOM_INSTANCE_NAME") {
+        Some(launched) if !launched.is_empty() && *launched != instance_name => HookResult::Allow {
+            additional_context: Some(common::renamed_bootstrap(
+                db,
+                ctx,
+                &instance_name,
+                launched,
+                "codex",
+            )),
+            system_message: None,
+            delivery_ack: None,
+        },
+        _ => hook_noop(),
+    }
 }
 
 fn handle_userpromptsubmit(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) -> HookResult {
@@ -1971,6 +1990,52 @@ mod tests {
         (dir, db, ctx)
     }
 
+    #[test]
+    #[serial]
+    fn a_new_thread_is_told_its_own_name() {
+        let (_env_dir, _hcom_dir, _home, _guard) = isolated_test_env();
+        let (_dir, db, mut ctx) = db_with_listening_codex();
+        ctx.raw_env
+            .insert("HCOM_INSTANCE_NAME".to_string(), "luna".to_string());
+        let start = |session: &str, source: &str| {
+            let payload = HookPayload::from_codex_native(
+                "codex-sessionstart",
+                serde_json::json!({
+                    "session_id": session,
+                    "source": source,
+                    "transcript_path": format!("/rollout-{session}.jsonl"),
+                }),
+            );
+            let context = match handle_sessionstart(&db, &ctx, &payload) {
+                HookResult::Allow {
+                    additional_context, ..
+                } => additional_context,
+                _ => panic!("unexpected result"),
+            };
+            (db.get_process_binding("proc-1").unwrap().unwrap(), context)
+        };
+
+        assert_eq!(start("main-sid", "startup"), ("luna".to_string(), None));
+        let (name, context) = start("sid-2", "clear");
+        assert_ne!(name, "luna");
+        let context = context.unwrap();
+        assert!(
+            context.contains(&format!("Use --name {name}.")),
+            "{context}"
+        );
+        // Compaction drops that context, so it is sent again, mid-turn too.
+        let matcher = CODEX_HOOK_COMMANDS[0].2.unwrap();
+        assert!(matcher.split('|').any(|source| source == "compact"));
+        db.set_status(&name, ST_ACTIVE, "prompt").unwrap();
+        let (after, context) = start("sid-2", "compact");
+        assert_eq!(after, name);
+        assert!(context.is_some());
+        let row = db.get_instance_full(&name).unwrap().unwrap();
+        assert_eq!(row.status, ST_ACTIVE);
+        // The launched thread needs no correction.
+        assert_eq!(start("main-sid", "resume"), ("luna".to_string(), None));
+    }
+
     fn assert_main_thread_untouched(db: &HcomDb, label: &str) {
         let row = db.get_instance_full("luna").unwrap().unwrap();
         assert_eq!(row.status, ST_LISTENING, "{label}");
@@ -2067,8 +2132,8 @@ mod tests {
     }
 
     #[test]
-    fn new_main_thread_still_rebinds() {
-        // /new and resume start a thread with a transcript: SessionStart rebinds.
+    fn new_main_thread_gets_its_own_identity() {
+        // /new and /clear start a thread with a transcript: SessionStart binds it.
         let (_dir, db, ctx) = db_with_listening_codex();
         let payload = HookPayload::from_codex_native(
             "SessionStart",
@@ -2078,7 +2143,9 @@ mod tests {
             }),
         );
         handle_sessionstart(&db, &ctx, &payload);
-        let row = db.get_instance_full("luna").unwrap().unwrap();
+        let name = db.get_process_binding("proc-1").unwrap().unwrap();
+        assert_ne!(name, "luna");
+        let row = db.get_instance_full(&name).unwrap().unwrap();
         assert_eq!(row.session_id.as_deref(), Some("new-sid"));
 
         let tool = HookPayload::from_codex_native(
@@ -2089,8 +2156,11 @@ mod tests {
             }),
         );
         handle_pretooluse(&db, &ctx, &tool);
-        let row = db.get_instance_full("luna").unwrap().unwrap();
+        let row = db.get_instance_full(&name).unwrap().unwrap();
         assert_eq!(row.status, ST_ACTIVE);
+        let old = db.get_instance_full("luna").unwrap().unwrap();
+        assert_eq!(old.session_id.as_deref(), Some("main-sid"));
+        assert_eq!(old.status, crate::shared::ST_INACTIVE);
     }
 
     #[test]

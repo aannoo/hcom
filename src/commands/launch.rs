@@ -64,6 +64,8 @@ pub fn run(argv: &[String], flags: &GlobalFlags) -> Result<i32> {
             tag: tag.as_deref(),
             cwd: dir_override.as_deref(),
             terminal: terminal.as_deref(),
+            run_here: hcom_flags.run_here == Some(true),
+            remote: remote_device.is_some(),
             config: &hcom_config,
             show_config_args: remote_device.is_none(),
             notes: if remote_device.is_some() { &notes } else { &[] },
@@ -336,6 +338,10 @@ pub(crate) struct LaunchPreview<'a> {
     pub tag: Option<&'a str>,
     pub cwd: Option<&'a str>,
     pub terminal: Option<&'a str>,
+    /// Run in this terminal instead of opening a new one.
+    pub run_here: bool,
+    /// Launching on another device, whose terminal this device can't resolve.
+    pub remote: bool,
     pub config: &'a HcomConfig,
     pub show_config_args: bool,
     pub notes: &'a [&'a str],
@@ -376,6 +382,19 @@ pub(crate) fn print_launch_preview(preview: LaunchPreview<'_>) {
         .map(|s| s.to_string())
         .or_else(|| std::env::var("HCOM_TERMINAL").ok())
         .unwrap_or_else(|| preview.config.terminal.clone());
+    // What `default` or a smart preset like `kitty` becomes here, as the
+    // launch would pick it.
+    let resolved_terminal = (!preview.remote)
+        .then(|| {
+            crate::terminal::resolve_terminal_mode_for_tips(
+                Some(&terminal),
+                &terminal,
+                preview.background,
+                preview.run_here,
+            )
+            .0
+        })
+        .filter(|resolved| *resolved != terminal);
 
     if preview.json {
         let notes: Vec<&str> = preview
@@ -394,6 +413,7 @@ pub(crate) fn print_launch_preview(preview: LaunchPreview<'_>) {
                 "mode": mode,
                 "dir": cwd,
                 "terminal": terminal,
+                "terminal_resolved": resolved_terminal.as_deref().unwrap_or(&terminal),
                 "tag": preview.tag,
                 "notes": notes,
                 "config_args": env_args,
@@ -413,7 +433,10 @@ pub(crate) fn print_launch_preview(preview: LaunchPreview<'_>) {
         preview.tool, preview.count, mode
     );
     println!("Directory: {}", cwd);
-    println!("Terminal: {}", terminal);
+    match &resolved_terminal {
+        Some(resolved) => println!("Terminal: {terminal} → {resolved}"),
+        None => println!("Terminal: {terminal}"),
+    }
     if let Some(t) = preview.tag {
         println!("Tag: {} (names will be {}-*)", t, t);
     }
@@ -459,12 +482,16 @@ pub(crate) struct HcomLaunchFlags {
     pub json: bool,
 }
 
-/// `--json` output is meant to be captured by a script, so the agent must not
-/// take over the caller's terminal: open it elsewhere, and reject an explicit
-/// request to run here.
+/// Where the flags ask the agent to run; `None` leaves it to the launcher.
+///
+/// Naming a terminal with `--terminal` opens it, even for a single launch that
+/// would otherwise run here. `--json` output is meant to be captured by a script,
+/// so the agent must not take over the caller's terminal: open it elsewhere, and
+/// reject an explicit request to run here.
 pub(crate) fn json_run_here(flags: &HcomLaunchFlags) -> Result<Option<bool>> {
     if !flags.json {
-        return Ok(flags.run_here);
+        let opens_window = flags.terminal.as_deref().is_some_and(|t| t != "here");
+        return Ok(flags.run_here.or(opens_window.then_some(false)));
     }
     if flags.run_here == Some(true) || flags.terminal.as_deref() == Some("here") {
         bail!("--json cannot be combined with --run-here or --terminal here");
@@ -1248,6 +1275,21 @@ mod tests {
         };
         assert_eq!(json_run_here(&plain).unwrap(), Some(true));
         assert_eq!(json_run_here(&HcomLaunchFlags::default()).unwrap(), None);
+    }
+
+    #[test]
+    fn test_explicit_terminal_opens_it_unless_run_here_is_given() {
+        let flags = |terminal: &str, run_here| HcomLaunchFlags {
+            terminal: Some(terminal.to_string()),
+            run_here,
+            ..Default::default()
+        };
+        assert_eq!(json_run_here(&flags("kitty", None)).unwrap(), Some(false));
+        assert_eq!(json_run_here(&flags("here", None)).unwrap(), None);
+        assert_eq!(
+            json_run_here(&flags("kitty", Some(true))).unwrap(),
+            Some(true)
+        );
     }
 
     #[test]

@@ -8,18 +8,18 @@
   "packageManager": "npm@10.9.9",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test:plugins": "node --experimental-strip-types --experimental-test-module-mocks --test tests/plugin_delivery.test.ts"
+    "test:plugins": "node --experimental-strip-types --experimental-test-module-mocks --test tests/plugin_delivery.test.ts tests/copilot_extension.test.ts"
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "1.1.0",
-    "@kilocode/plugin": "7.8.8",
-    "@oh-my-pi/pi-coding-agent": "18.10.2",
-    "@opencode-ai/plugin": "1.19.0",
-    "@opencode-ai/sdk": "1.19.0",
-    "@opencode/plugin": "2.0.27",
-    "@types/bun": "1.4.3",
+    "@earendil-works/pi-coding-agent": "1.12.0",
+    "@kilocode/plugin": "7.11.3",
+    "@oh-my-pi/pi-coding-agent": "19.8.14",
+    "@opencode-ai/plugin": "1.19.6",
+    "@opencode-ai/sdk": "1.19.6",
+    "@opencode/plugin": "2.6.7",
+    "@types/bun": "1.5.0",
     "@types/node": "22.20.5",
-    "typescript": "7.0.2"
+    "typescript": "7.1.2"
   },
   "overrides": {
     "onnxruntime-node": {

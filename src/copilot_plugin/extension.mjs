@@ -31,6 +31,9 @@ import { join } from "node:path";
 // Replaced at publish time with hcom's invocation prefix, e.g. ["hcom"].
 const HCOM = __HCOM_PREFIX__;
 const SAFETY_POLL_MS = 30_000;
+// Wait before resending a prompt Copilot dropped, doubling up to the maximum.
+const RETRY_BASE_MS = 5_000;
+const RETRY_MAX_MS = 60_000;
 // A hung hcom call would otherwise hold the serialized delivery loop forever.
 const HCOM_TIMEOUT_MS = 15_000;
 const LOG_DIR = join(process.env.HCOM_DIR || join(homedir(), ".hcom"), ".tmp", "logs");
@@ -94,11 +97,17 @@ if (!process.env.HCOM_PROCESS_ID) {
 	// Our prompt still waiting in Copilot's queue (a user turn got in first):
 	// { eventId, messageId }. Confirmed to hcom on every pass while queued.
 	let queued = null;
+	// Prompts in a row that left the queue without running, and when the next
+	// may be sent. Copilot drops a prompt it cannot start (e.g. the model is not
+	// available) and goes idle again at once, so resending then would loop.
+	let drops = 0;
+	let retryAt = 0;
 	// messageIds Copilot has started running, newest last.
 	const ran = [];
 	session.on("user.message", (event) => {
 		const id = event.data?.messageId;
 		if (!id) return;
+		drops = retryAt = 0;
 		ran.push(id);
 		if (ran.length > 20) ran.shift();
 		if (queued?.messageId === id) queued = null;
@@ -126,7 +135,10 @@ if (!process.env.HCOM_PROCESS_ID) {
 		await new Promise((resolve) => setTimeout(resolve, 1000));
 		if (queued?.messageId !== messageId) return;
 		queued = null;
-		log("WARN", "queued_prompt_dropped", { event_id: eventId });
+		const delay = Math.min(RETRY_BASE_MS * 2 ** drops++, RETRY_MAX_MS);
+		retryAt = Date.now() + delay;
+		setTimeout(() => void deliver(), delay).unref();
+		log("WARN", "queued_prompt_dropped", { event_id: eventId, retry_ms: delay });
 		await hcom([...sent, "--failed"]);
 	};
 	// Serialized: wakes during a pass collapse into one more pass, so a message
@@ -141,6 +153,7 @@ if (!process.env.HCOM_PROCESS_ID) {
 		try {
 			do {
 				if (queued) await checkQueued();
+				if (Date.now() < retryAt) break;
 				const args = ["copilot-ext-poll", "--notify-port", String(port), "--session-id", session.sessionId];
 				if (idle || againIdle) args.push("--idle");
 				again = againIdle = idle = false;

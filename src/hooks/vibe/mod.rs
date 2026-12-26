@@ -12,8 +12,8 @@
 //! again, so messages arriving at turn end wait for the idle wake instead.
 //!
 //! An hcom name belongs to one conversation. `/clear`, `/new`, `/resume` and a
-//! rewind into a new session end the old session and start another: the old
-//! agent stops and `session_start` binds the process to the next one.
+//! rewind into a new session switch the running process to another one: its
+//! `session_start` stops the old name and binds the process to the next.
 
 mod config;
 
@@ -99,6 +99,8 @@ fn bind_session(
         session_id,
         Some(process_id),
         "vibe",
+        // Compaction keeps the session id, so another id is another conversation.
+        instance_binding::SessionChange::NewConversation,
         create_if_unbound,
     ) {
         instance_binding::ToolCheckedBind::Bound(name) => name,
@@ -302,10 +304,9 @@ fn handle_notification(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) ->
     json!({})
 }
 
-/// Stop the agent whose session ended, also when the process lives on with a new
-/// session (`/clear`, a rewind): that one starts its own agent, and Vibe runs its
-/// `session_start` only after this hook. A session that is no longer the
-/// instance's own must not stop it.
+/// Vibe quit. When it only switches sessions (`clear`, or `other` for `/resume`
+/// and a rewind), the next `session_start` retires this name and carries its
+/// settings over. A session that is no longer the instance's own must not stop it.
 fn handle_sessionend(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) -> Value {
     let Some(instance) = resolve_instance(db, ctx, payload) else {
         return json!({});
@@ -315,6 +316,9 @@ fn handle_sessionend(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) -> V
         .get("reason")
         .and_then(Value::as_str)
         .unwrap_or("unknown");
+    if matches!(reason, "clear" | "other") {
+        return json!({});
+    }
     let incoming = payload.session_id.as_deref().filter(|sid| !sid.is_empty());
     if incoming.is_some() && incoming != instance.session_id.as_deref() {
         log::log_warn(

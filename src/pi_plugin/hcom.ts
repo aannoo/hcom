@@ -79,9 +79,12 @@ function hcom(args: string[]): Promise<HcomResult> {
 	});
 }
 
+// hcom's refusal of an RPC for a name this process no longer holds.
+const NOT_ATTACHED = "is not attached to this process";
+
 // Every hcom plugin RPC exits 0 and answers with JSON: a payload on success or
 // `{"error": ...}`. Returns the payload, or null (logged) for any failure.
-async function rpc(args: string[], instance: string | null): Promise<RpcReply | null> {
+async function rpc(args: string[], instance: string | null, onDetached?: () => void): Promise<RpcReply | null> {
 	const result = await hcom(args);
 	const fail = (extra: Record<string, unknown>) => {
 		log("WARN", "plugin.rpc_failed", instance, { command: args[0], ...extra });
@@ -95,15 +98,19 @@ async function rpc(args: string[], instance: string | null): Promise<RpcReply | 
 		return fail({ raw: result.stdout.slice(0, 300) });
 	}
 	if (!reply || typeof reply !== "object" || Array.isArray(reply)) return fail({ raw: result.stdout.slice(0, 300) });
-	if ("error" in reply) return fail({ error: (reply as RpcReply).error });
+	if ("error" in reply) {
+		const error = (reply as RpcReply).error;
+		if (String(error).includes(NOT_ATTACHED)) onDetached?.();
+		return fail({ error });
+	}
 	return reply as RpcReply;
 }
 
 type Batch = { messages: any[]; ackId: number; hasMore: boolean };
 
 // The oldest unread messages (hcom bounds the batch), or null when the read failed.
-async function readBatch(instance: string): Promise<Batch | null> {
-	const reply = await rpc(["pi-read", "--name", instance], instance);
+async function readBatch(instance: string, onDetached: () => void): Promise<Batch | null> {
+	const reply = await rpc(["pi-read", "--name", instance], instance, onDetached);
 	if (!reply) return null;
 	const messages = reply.messages;
 	const valid =
@@ -195,6 +202,7 @@ export default function hcomExtension(pi: ExtensionAPI) {
 	let statusChain: Promise<void> = Promise.resolve();
 	let reconcileTimer: ReturnType<typeof setInterval> | null = null;
 	let reconcileInFlight = false;
+	let renaming = false;
 	let bootstrapInjectedForSession: string | null = null;
 	let lastReportedStatusKey: string | null = null;
 	let lastPendingPollAt = 0;
@@ -261,6 +269,38 @@ export default function hcomExtension(pi: ExtensionAPI) {
 		await attempt;
 	}
 
+	const onDetached = () => void followRename().catch((error) => log("ERROR", "plugin.rename_error", instanceName, { error: String(error) }));
+
+	// `hcom start --as` gave this session another name. Take it over in place: the
+	// session is unchanged, and hcom moved the notify port. A stopped agent, or one
+	// resumed elsewhere, is refused here too and keeps its old name.
+	async function followRename(): Promise<void> {
+		const oldName = instanceName;
+		const gen = generation;
+		if (renaming || !oldName || !sessionId) return;
+		renaming = true;
+		try {
+			const args = ["pi-start", "--session-id", sessionId, "--renamed"];
+			const transcriptPath = currentCtx?.sessionManager.getSessionFile();
+			if (currentCtx) args.push("--cwd", currentCtx.cwd);
+			if (transcriptPath) args.push("--transcript-path", transcriptPath);
+			const reply = await rpc(args, oldName);
+			if (gen !== generation || typeof reply?.name !== "string" || !reply.name || reply.name === oldName) return;
+			instanceName = reply.name;
+			bootstrapText = typeof reply.bootstrap === "string" ? reply.bootstrap : null;
+			bootstrapInjectedForSession = null;
+			// The new name starts reading after everything sent before the rename.
+			delivery = null;
+			log("INFO", "plugin.renamed", instanceName, { from: oldName, session_id: sessionId });
+			lastReportedStatusKey = null;
+			if (!currentCtx) return;
+			await (currentCtx.isIdle() ? reportStatus(currentCtx, "listening") : reportStatus(currentCtx, "active", "agent"));
+			await deliverPending(currentCtx);
+		} finally {
+			renaming = false;
+		}
+	}
+
 	async function deliverPending(ctx: ExtensionContext): Promise<void> {
 		currentCtx = ctx;
 		await bindIdentity(ctx);
@@ -280,7 +320,7 @@ export default function hcomExtension(pi: ExtensionAPI) {
 		}
 		deliveryInFlight = true;
 		try {
-			const batch = await readBatch(name);
+			const batch = await readBatch(name, onDetached);
 			if (gen !== generation) return;
 			if (!batch) {
 				lastPendingPollAt = 0; // failed read: the next reconcile retries
@@ -341,7 +381,7 @@ export default function hcomExtension(pi: ExtensionAPI) {
 		const gen = generation;
 		if (!sent?.admitted || !name) return Promise.resolve();
 		const attempt = (async () => {
-			const reply = await rpc(["pi-read", "--name", name, "--ack", "--up-to", String(sent.ackId)], name);
+			const reply = await rpc(["pi-read", "--name", name, "--ack", "--up-to", String(sent.ackId)], name, onDetached);
 			if (gen !== generation || delivery !== sent) return;
 			if (reply?.acked_to !== sent.ackId) {
 				if (reply) log("WARN", "plugin.rpc_failed", name, { command: "pi-read", error: "unexpected ack reply", reply });
@@ -381,7 +421,7 @@ export default function hcomExtension(pi: ExtensionAPI) {
 		const run = statusChain.then(async () => {
 			const name = instanceName;
 			if (!name || gen !== generation) return;
-			const reply = await rpc([args[0], "--name", name, ...args.slice(1)], name);
+			const reply = await rpc([args[0], "--name", name, ...args.slice(1)], name, onDetached);
 			if (reply && gen === generation) lastReportedStatusKey = key;
 		});
 		statusChain = run.catch(() => {});
@@ -501,7 +541,7 @@ export default function hcomExtension(pi: ExtensionAPI) {
 			}
 			deliveryInFlight = true;
 			try {
-				const batch = await readBatch(name);
+				const batch = await readBatch(name, onDetached);
 				if (gen !== generation) return { action: "handled" };
 				if (!batch) lastPendingPollAt = 0;
 				if (!batch?.messages.length) return { action: "handled" };

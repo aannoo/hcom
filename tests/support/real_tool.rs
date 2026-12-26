@@ -181,7 +181,14 @@ pub fn inject_prompt_until(
     let inject_deadline = Instant::now() + Duration::from_secs(40);
     let mut prompt_attempts = 0;
     while prompt_attempts < 5 && Instant::now() < inject_deadline {
-        let (code, stdout, stderr) = h.run(["term", "inject", name, prompt, "--enter"]);
+        // Codex holds an Enter pressed during startup and drops it if more text
+        // is typed, so a prompt still in the box only gets another Enter.
+        let text = if prompt_in_input_box(h, name) {
+            ""
+        } else {
+            prompt
+        };
+        let (code, stdout, stderr) = h.run(["term", "inject", name, text, "--enter"]);
         if code != 0 {
             // The PTY registers its inject port shortly after the row appears.
             let retryable = ["no terminal registered yet", "No response from"]
@@ -233,6 +240,14 @@ pub fn inject_prompt_until(
         "{description}: injected prompt never produced the expected turn\n{}",
         h.diagnostics()
     );
+}
+
+fn prompt_in_input_box(h: &Hcom, name: &str) -> bool {
+    let (_, stdout, _) = h.run(["term", name, "--json"]);
+    serde_json::from_str::<Value>(&stdout)
+        .ok()
+        .and_then(|screen| screen["input_text"].as_str().map(|text| !text.is_empty()))
+        .unwrap_or(false)
 }
 
 fn instance_status_context(h: &Hcom, name: &str) -> Option<String> {

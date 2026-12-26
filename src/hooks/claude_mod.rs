@@ -11,11 +11,20 @@ use crate::hooks::runtime;
 use crate::shared::context::HcomContext;
 use crate::shared::time::now_epoch_f64;
 
-const WAIT: Duration = Duration::from_secs(10);
-// Allow the bounded wait, SQLite contention, and process startup to complete.
-const HEALTH_TIMEOUT: f64 = 40.0;
-/// Time for Claude to start and load the mod before health is reported.
-pub const CONNECT_GRACE: Duration = Duration::from_secs(15);
+/// Longest one poll process waits for a wake. Every event that needs the mod
+/// (mail, turning idle, a session switch, a stop) wakes it, so this only sets
+/// how often an idle session starts a new process.
+const MAX_WAIT: Duration = Duration::from_secs(60);
+/// Wait for a mod that passes no `--wait`: one loaded before an hcom upgrade
+/// still stops its polls after 30 s.
+const DEFAULT_WAIT: Duration = Duration::from_secs(10);
+/// How long an ownerless poll holds its process, so a session hcom does not own
+/// is not re-polled on every 250 ms tick.
+const UNOWNED_WAIT: Duration = Duration::from_secs(2);
+// Allow `MAX_WAIT`, SQLite contention, and process startup to complete.
+const HEALTH_TIMEOUT: f64 = 100.0;
+/// Time after SessionStart binds the session for the mod to load and first poll.
+const CONNECT_GRACE: Duration = Duration::from_secs(15);
 /// Launch env and `claude_delivery` config values; the launch freezes one.
 pub const DELIVERY_ENV: &str = "HCOM_CLAUDE_DELIVERY";
 const INJECT_HINT: &str = "hcom config claude_delivery inject";
@@ -108,7 +117,17 @@ pub fn report_health(db: &HcomDb, process: &str, name: &str) -> Result<()> {
     if !db.is_idle(name) {
         return Ok(());
     }
-    let session = row.session_id.as_deref().unwrap_or("");
+    // The mod can only connect once SessionStart binds this process's session,
+    // and a slow Claude boot can take longer than any fixed grace. Writing a
+    // gate status before then also replaces the launch status SessionStart
+    // needs to recognise the fresh launch.
+    let Some((session, bound_at)) = db.get_process_session_since(process)? else {
+        return Ok(());
+    };
+    if row.session_id.as_deref() != Some(session.as_str()) {
+        return Ok(());
+    }
+    let session = session.as_str();
     let current = state(db, session, process)?;
     let (context, detail) = match current.as_ref() {
         // Error first: a mod that fails every cycle never refreshes checked_at.
@@ -136,6 +155,7 @@ pub fn report_health(db: &HcomDb, process: &str, name: &str) -> Result<()> {
                 opt_out(name)
             ),
         ),
+        None if bound_at + CONNECT_GRACE.as_secs_f64() >= now_epoch_f64() => ("", String::new()),
         None => (
             "tui:mod-unavailable",
             format!(
@@ -238,6 +258,9 @@ fn poll(args: &[String]) -> Result<serde_json::Value> {
         return Ok(serde_json::json!({"wake": false}));
     };
     let mut db = HcomDb::open()?;
+    // Everything this process commits (ModState, plugin endpoint, gate status,
+    // heartbeat) is rebuilt on the next cycle; no message, cursor or ack.
+    db.relax_commit_sync();
     if let Some(event) = args
         .windows(2)
         .find(|pair| pair[0] == "--event")
@@ -255,26 +278,79 @@ fn poll(args: &[String]) -> Result<serde_json::Value> {
         return Ok(serde_json::json!({"wake": false}));
     }
 
-    let Some(current) = load(&db, session, process)? else {
+    // The JS side allows 30 s beyond the wait it asks for, or 30 s in all when
+    // it asks for none: room for up to 8 s on each of the two write locks.
+    db.set_busy_timeout(8000)?;
+    let observe = args.iter().any(|arg| arg == "--observe");
+    let wait = args
+        .windows(2)
+        .find(|pair| pair[0] == "--wait")
+        .and_then(|pair| pair[1].parse().ok())
+        .map_or(DEFAULT_WAIT, |secs| Duration::from_secs(secs).min(MAX_WAIT));
+    poll_cycle(&mut db, session, process, observe, |notify, owned| {
+        notify.wait(if owned { wait } else { UNOWNED_WAIT });
+    })
+}
+
+/// Wake the mod's poll when it has a wake to claim. The delivery loop calls this
+/// every pass: status changes wake that loop but not the poll, which would
+/// otherwise sleep out its wait after Stop.
+pub fn wake_if_due(db: &HcomDb, process: &str, name: &str) -> Result<()> {
+    if !db.has_pending(name) {
+        return Ok(());
+    }
+    if let Some((Some(session), owner)) = db.get_process_binding_full(process)?
+        && owner == name
+        && let Some(current) = state(db, &session, process)?
+        && wake_due(db, name, &current)
+    {
+        crate::notify::wake(db, name, &[crate::notify::WakeKind::Plugin]);
+    }
+    Ok(())
+}
+
+/// One poll cycle with two write locks: lock 1 loads the state, refreshes the
+/// heartbeat and registers the plugin endpoint; lock 2 drops the endpoint and
+/// completes the cycle in `finish`. Never hold a lock across `wait`, which is
+/// told whether hcom owns the session.
+fn poll_cycle(
+    db: &mut HcomDb,
+    session: &str,
+    process: &str,
+    observe: bool,
+    wait: impl FnOnce(&crate::notify::NotifyServer, bool),
+) -> Result<serde_json::Value> {
+    let notify = crate::notify::NotifyServer::new()?;
+    let Some(current) = db.with_write_scope(|| {
+        let Some(current) = load(db, session, process)? else {
+            return Ok(None);
+        };
+        db.update_heartbeat(&current.name)?;
+        db.upsert_notify_endpoint(&current.name, "plugin", notify.port())?;
+        Ok(Some(current))
+    })?
+    else {
+        wait(&notify, false);
         return Ok(serde_json::json!({"wake": false}));
     };
-    let name = &current.name;
-    db.update_heartbeat(name)?;
-
-    let notify = crate::notify::NotifyServer::new()?;
-    db.upsert_notify_endpoint(name, "plugin", notify.port())?;
-    let observe = args.iter().any(|arg| arg == "--observe");
-    if observe || !wake_due(&db, name, &current) {
-        notify.wait(WAIT);
+    // The first cycle, and the first one after a failed poll, finish at once so
+    // health does not take a whole wait to turn good.
+    let settled =
+        current.checked_at > 0.0 && (current.error.is_none() || current.submission_failed);
+    if observe || (settled && !wake_due(db, &current.name, &current)) {
+        wait(&notify, true);
     }
     db.reconnect_if_stale();
-    db.conn().execute(
-        "DELETE FROM notify_endpoints WHERE instance = ?1 AND kind = 'plugin' AND port = ?2",
-        rusqlite::params![name, notify.port()],
-    )?;
-    // Last step: a claimed wake is only committed with the healthy cycle.
-    let wake = finish(&db, session, process, !observe)?;
-    Ok(serde_json::json!({"wake": wake}))
+    let finished = db.with_write_scope(|| {
+        db.conn().execute(
+            "DELETE FROM notify_endpoints WHERE instance = ?1 AND kind = 'plugin' AND port = ?2",
+            rusqlite::params![current.name, notify.port()],
+        )?;
+        // Last step: a claimed wake is only committed with the healthy cycle.
+        // The endpoint DELETE commits even when `finish` fails, as before.
+        Ok(finish(db, session, process, !observe))
+    })?;
+    Ok(serde_json::json!({"wake": finished?}))
 }
 
 /// Records a mod report. Reports never count as a successful cycle, so they
@@ -671,9 +747,57 @@ mod tests {
         );
     }
 
+    fn age_process_binding(db: &HcomDb) {
+        db.conn()
+            .execute(
+                "UPDATE process_bindings SET updated_at = updated_at - ? WHERE process_id = 'process-1'",
+                [CONNECT_GRACE.as_secs_f64() + 1.0],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn health_waits_for_sessionstart_without_touching_launch_status() {
+        let (_dir, db) = database();
+        db.conn()
+            .execute_batch(
+                "UPDATE instances SET session_id = NULL, status_context = 'start' WHERE name = 'nova';
+                 UPDATE process_bindings SET session_id = NULL, updated_at = 0;",
+            )
+            .unwrap();
+        // A slow Claude boot: no session yet, long after the launch started.
+        report_health(&db, "process-1", "nova").unwrap();
+        let row = db.get_instance_full("nova").unwrap().unwrap();
+        assert_eq!(row.status_context, "start");
+        assert_eq!(row.status_detail, "");
+    }
+
+    #[test]
+    fn a_newly_bound_session_gets_the_connect_grace() {
+        let (_dir, db) = database();
+        report_health(&db, "process-1", "nova").unwrap();
+        assert_eq!(
+            db.get_instance_full("nova")
+                .unwrap()
+                .unwrap()
+                .status_context,
+            ""
+        );
+        age_process_binding(&db);
+        report_health(&db, "process-1", "nova").unwrap();
+        assert_eq!(
+            db.get_instance_full("nova")
+                .unwrap()
+                .unwrap()
+                .status_context,
+            "tui:mod-unavailable"
+        );
+    }
+
     #[test]
     fn unavailable_mod_is_visible_without_changing_status_or_cursor() {
         let (_dir, db) = database();
+        age_process_binding(&db);
         report_health(&db, "process-1", "nova").unwrap();
         let row = db.get_instance_full("nova").unwrap().unwrap();
         assert_eq!(row.status_context, "tui:mod-unavailable");
@@ -778,5 +902,112 @@ mod tests {
         finish(&db, "session-1", "process-1", false).unwrap();
         assert!(!finish(&db, "session-1", "process-1", true).unwrap());
         assert!(db.has_pending("nova"));
+    }
+
+    fn commits(n: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> usize {
+        n.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[test]
+    fn poll_cycle_takes_two_write_locks() {
+        let (_dir, mut db) = database();
+        db.mark_claude_session_validated("session-1", "nova")
+            .unwrap();
+        db.conn().execute(
+            "INSERT INTO events (type,timestamp,instance,data) VALUES ('message','2026-01-01T00:00:00Z','luna','{\"from\":\"luna\",\"text\":\"hello\",\"scope\":\"broadcast\"}')", [],
+        ).unwrap();
+        let n = db.count_commits();
+        // Mail pending and the instance idle: a wake is due, so no wait.
+        let out = poll_cycle(&mut db, "session-1", "process-1", false, |_, _| {}).unwrap();
+        assert_eq!(commits(&n), 2);
+        assert_eq!(out, serde_json::json!({"wake": true}));
+        assert!(!db.has_notify_endpoint_kind("nova", "plugin"));
+        assert!(db.get_instance_full("nova").unwrap().unwrap().last_stop > 0);
+
+        // Counter calibration: one report scope is one commit.
+        let before = commits(&n);
+        record_report(&db, "session-1", "process-1", "submission-failed", "x").unwrap();
+        assert_eq!(commits(&n) - before, 1);
+    }
+
+    #[test]
+    fn poll_waits_only_when_there_is_nothing_to_report() {
+        let (_dir, mut db) = database();
+        let waits = std::cell::RefCell::new(Vec::new());
+        let cycle = |db: &mut HcomDb, session: &str| {
+            poll_cycle(db, session, "process-1", false, |_, owned| {
+                waits.borrow_mut().push(owned)
+            })
+            .unwrap();
+            waits.take()
+        };
+        // Not validated by a root hook yet, or another session: throttled.
+        assert_eq!(cycle(&mut db, "session-1"), [false]);
+        db.mark_claude_session_validated("session-1", "nova")
+            .unwrap();
+        assert_eq!(cycle(&mut db, "session-2"), [false]);
+
+        assert!(cycle(&mut db, "session-1").is_empty(), "first cycle");
+        assert_eq!(cycle(&mut db, "session-1"), [true]);
+
+        // A poll failure clears on the next cycle, without a wait.
+        record_report(&db, "session-1", "process-1", "poll-failed", "x").unwrap();
+        assert!(cycle(&mut db, "session-1").is_empty());
+        assert_eq!(cycle(&mut db, "session-1"), [true]);
+
+        // A submission failure stays until hook progress, so it must not spin.
+        record_report(&db, "session-1", "process-1", "submission-failed", "x").unwrap();
+        assert_eq!(cycle(&mut db, "session-1"), [true]);
+    }
+
+    #[test]
+    fn wake_if_due_reaches_a_waiting_poll_until_it_claims() {
+        let (_dir, db) = database();
+        db.mark_claude_session_validated("session-1", "nova")
+            .unwrap();
+        finish(&db, "session-1", "process-1", false).unwrap();
+        let notify = crate::notify::NotifyServer::new().unwrap();
+        db.upsert_notify_endpoint("nova", "plugin", notify.port())
+            .unwrap();
+        let woken = || {
+            wake_if_due(&db, "process-1", "nova").unwrap();
+            notify.wait(Duration::from_millis(50))
+        };
+        assert!(!woken(), "no mail");
+        db.set_status("nova", "active", "tool").unwrap();
+        db.conn().execute(
+            "INSERT INTO events (type,timestamp,instance,data) VALUES ('message','2026-01-01T00:00:00Z','luna','{\"from\":\"luna\",\"text\":\"hello\",\"scope\":\"broadcast\"}')", [],
+        ).unwrap();
+        assert!(!woken(), "busy");
+        db.set_status("nova", "listening", "").unwrap();
+        assert!(woken());
+        assert!(finish(&db, "session-1", "process-1", true).unwrap());
+        assert!(!woken(), "already claimed");
+    }
+
+    #[test]
+    fn finish_failure_still_drops_plugin_endpoint() {
+        let (dir, mut db) = database();
+        db.mark_claude_session_validated("session-1", "nova")
+            .unwrap();
+        let state_key = key("session-1", "process-1");
+        let path = dir.path().join("hcom.db");
+        let result = poll_cycle(&mut db, "session-1", "process-1", true, |_, _| {
+            let other = HcomDb::open_raw(&path).unwrap();
+            other
+                .conn()
+                .execute_batch(
+                    "CREATE TRIGGER fail_state BEFORE INSERT ON kv
+                     WHEN NEW.key LIKE 'claude_mod:%'
+                     BEGIN SELECT RAISE(ABORT, 'disk'); END;",
+                )
+                .unwrap();
+        });
+        assert!(result.is_err());
+        assert!(!db.has_notify_endpoint_kind("nova", "plugin"));
+        // Lock 1 stored the state; the failed finish left it as lock 1 wrote it.
+        let stored = db.kv_get(&state_key).unwrap().unwrap();
+        let parsed: ModState = serde_json::from_str(&stored).unwrap();
+        assert_eq!(parsed.checked_at, 0.0, "finish never completed");
     }
 }

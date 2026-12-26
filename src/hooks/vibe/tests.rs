@@ -537,8 +537,6 @@ fn a_new_conversation_is_a_new_agent() {
             &context,
             &payload("session_end", json!({"session_id": "ses-1", "reason": end})),
         );
-        assert!(db.get_instance_full("vela").unwrap().is_none(), "{end}");
-
         handle_sessionstart(
             &db,
             &context,
@@ -549,6 +547,8 @@ fn a_new_conversation_is_a_new_agent() {
         );
         let name = db.get_process_binding("pid-1").unwrap().expect(start);
         assert_ne!(name, "vela", "{start}");
+        let old = db.get_instance_full("vela").unwrap().unwrap();
+        assert_eq!(old.status, crate::shared::ST_INACTIVE, "{end}");
         let row = db.get_instance_full(&name).unwrap().unwrap();
         assert_eq!(row.session_id.as_deref(), Some("ses-2"));
         assert_eq!(row.status, ST_LISTENING);
@@ -559,7 +559,7 @@ fn a_new_conversation_is_a_new_agent() {
 
 #[test]
 #[serial]
-fn session_end_of_another_session_does_not_stop_the_agent() {
+fn session_end_stops_the_agent_only_when_its_own_session_exits() {
     let (_dir, db) = make_test_db();
     seed_instance(&db, "vela", "ses-2", "pid-1", ST_LISTENING);
     handle_sessionend(
@@ -567,13 +567,22 @@ fn session_end_of_another_session_does_not_stop_the_agent() {
         &ctx("pid-1", "vibe"),
         &payload(
             "session_end",
-            json!({"session_id": "ses-1", "reason": "other"}),
+            json!({"session_id": "ses-1", "reason": "exit"}),
         ),
     );
     assert_eq!(
         db.get_instance_full("vela").unwrap().unwrap().status,
         ST_LISTENING
     );
+    handle_sessionend(
+        &db,
+        &ctx("pid-1", "vibe"),
+        &payload(
+            "session_end",
+            json!({"session_id": "ses-2", "reason": "exit"}),
+        ),
+    );
+    assert!(db.get_instance_full("vela").unwrap().is_none());
 }
 
 #[test]

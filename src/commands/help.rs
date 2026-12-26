@@ -291,7 +291,10 @@ const SEND_HELP: &[HelpEntry] = &[
     ("send @name1 @name2 -- message", "Multiple targets"),
     ("send -- message text", "Broadcast to all"),
     ("send @name", "Message from stdin (pipe or heredoc)"),
-    ("send @name --file <path>", "Message from file"),
+    (
+        "send @name --file <path>",
+        "Message from file (use - for stdin)",
+    ),
     (
         "send @name --base64 <encoded>",
         "Message from base64 string",
@@ -540,7 +543,10 @@ const LISTEN_HELP: &[HelpEntry] = &[
     ("listen [timeout]", "Block until message arrives"),
     ("  [timeout]", "Timeout in seconds (alias for --timeout)"),
     ("  --timeout N", "Timeout in seconds (default: 86400)"),
-    ("  --json", "Output messages as JSON"),
+    (
+        "  --json",
+        "One JSON object per message; {\"timed_out\": true} on timeout",
+    ),
     ("", ""),
     ("Filter flags:", ""),
     ("", "Supports all filter flags from 'events' command"),
@@ -557,8 +563,8 @@ const LISTEN_HELP: &[HelpEntry] = &[
     ("  --idle NAME", "Shortcut: wait for agent to go idle"),
     ("", ""),
     ("Exit codes:", ""),
-    ("  0", "Message received / event matched"),
-    ("  1", "Timeout or error"),
+    ("  0", "Message received, event matched, or timeout"),
+    ("  1", "Error"),
     ("", ""),
     ("", "Quick unread check: hcom listen 1"),
 ];
@@ -637,7 +643,7 @@ const CONFIG_KEYS_HELP: &[HelpEntry] = &[
     ),
     (
         "  subagent_timeout",
-        "Subagent keep-alive seconds after task",
+        "Seconds a finished Claude subagent waits for messages",
     ),
     (
         "  claude_args / gemini_args / codex_args / opencode_args / kilo_args / pi_args / omp_args / cursor_args / kimi_args / copilot_args / qoder_args / vibe_args / grok_args / hermes_args",
@@ -1362,7 +1368,8 @@ fn command_help_raw(name: &str) -> String {
         let blurb = format!(
             "Creates a new agent that continues from the forked session.\n\
              Supported tools: {}.\n\
-             Remote fork (`:<device>`) requires --dir to pin the target cwd.",
+             Remote fork (`:<device>`) requires --dir to pin the target cwd.\n\
+             A Codex fork runs in its parent's directory; Codex accepts no other.",
             forkable_tool_names().replace('/', ", ")
         );
         let see_also = "hcom r <target>                   Resume a stopped agent";

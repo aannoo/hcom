@@ -4,6 +4,7 @@ import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createConnection } from "node:net";
 
 const logDir = mkdtempSync(join(tmpdir(), "hcom-plugin-delivery-"));
 const previousDir = process.env.HCOM_DIR;
@@ -26,6 +27,8 @@ function hold(sid: string): () => void {
 }
 // opencode-start for these sessions replies without a name, as when hcom fails to bind.
 const failedStarts = new Set<string>();
+// The name hcom holds for the agent. RPCs for any other name are refused, as after `hcom start --as`.
+let agentName = "test";
 mock.module("node:child_process", {
 	namedExports: {
 		spawn(_command: string, args: string[]) {
@@ -35,12 +38,15 @@ mock.module("node:child_process", {
 				stderr: Object.assign(new EventEmitter(), { setEncoding() {} }), kill() {},
 			});
 			const respond = () => {
-				const reply = args[0].endsWith("-start")
-					? (failedStarts.has(args[args.indexOf("--session-id") + 1]) ? {} : { name: "test", session_id: args[args.indexOf("--session-id") + 1] })
+				const named = args.indexOf("--name");
+				const refused = named >= 0 && args[named + 1] !== agentName;
+				const reply = refused ? { error: `${args[named + 1]} is not attached to this process` }
+					: args[0].endsWith("-start")
+					? (failedStarts.has(args[args.indexOf("--session-id") + 1]) ? {} : { name: agentName, session_id: args[args.indexOf("--session-id") + 1] })
 					: args.includes("--ack") ? { acked_to: Number(args[args.indexOf("--up-to") + 1]) }
 					: args[0].endsWith("-read") ? { messages: pending, has_more: false }
 					: args[0].endsWith("-approve") ? { approve: args[args.indexOf("--command") + 1].startsWith("hcom ") } : { ok: true };
-				if (args.includes("--ack")) pending = [];
+				if (args.includes("--ack") && !refused) pending = [];
 				child.stdout.emit("data", JSON.stringify(reply));
 				child.emit("close", 0, null);
 			};
@@ -63,7 +69,7 @@ function runtime(factory: any): {
 	factory({ on: (name: string, fn: any) => handlers.set(name, fn), sendUserMessage: (text: string, options: any) => sent.push({ text, options }) });
 	const ctx = (kind = "main", session = "parent", idle = false): any => ({
 		agent: { kind, id: kind === "main" ? "Main" : "advisor", depth: 0 },
-		cwd: logDir, sessionManager: { getSessionId: () => session, getSessionFile: () => undefined },
+		cwd: logDir, sessionManager: { getSessionId: () => session, getSessionFile: () => `${session}.jsonl` },
 		isIdle: () => idle, hasPendingMessages: () => true,
 	});
 	const r = { sent, ctx, emit: async (name: string, event: any = {}, context = ctx()) => handlers.get(name)?.(event, context) };
@@ -73,10 +79,23 @@ function runtime(factory: any): {
 async function drain() { for (let i = 0; i < 4; i++) await new Promise<void>(resolve => setImmediate(resolve)); }
 afterEach(async () => {
 	for (const r of runtimes.splice(0)) await r.emit("session_shutdown", { reason: "quit" });
-	await drain(); calls = []; pending = [];
+	await drain(); calls = []; pending = []; agentName = "test";
 });
 
 for (const [tool, factory, mode] of [["pi", pi, "steer"], ["omp", omp, "aside"]] as const) {
+	test(`${tool} takes over the name \`hcom start --as\` gave its session, mid-turn`, async () => {
+		const r = runtime(factory);
+		await r.emit("session_start");
+		agentName = "renamed";
+		calls = [];
+		pending = [{ event_id: 31, from: "luna", message: "FOR-RENAMED" }];
+		await r.emit("agent_start");
+		await settle(() => r.sent.length === 1);
+		assert.ok(r.sent[0].text.includes("luna -> renamed: FOR-RENAMED"));
+		assert.ok(calls.find(c => c[0] === `${tool}-start`)!.includes("parent.jsonl"), "hcom start --as drops the transcript path");
+		await settle(() => calls.some(c => c[0] === `${tool}-status` && c.includes("renamed") && c.includes("active")));
+	});
+
 	test(`${tool} queues busy mail as ${mode} and ACKs only after admission`, async () => {
 		const r = runtime(factory);
 		await r.emit("session_start");
@@ -140,7 +159,11 @@ async function openCode1(promptResult: any = {}) {
 	const prompts: any[] = [];
 	const approvals: any[] = [];
 	const client = {
-		session: { promptAsync: async (req: any) => (prompts.push(req), promptResult), status: async () => ({ data: {} }) },
+		session: {
+			promptAsync: async (req: any) => (prompts.push(req), promptResult),
+			status: async () => ({ data: {} }),
+			get: async () => ({ data: {} }),
+		},
 		postSessionIdPermissionsPermissionId: async (req: any) => (approvals.push(req), {}),
 	};
 	const hooks: any = await opencode1({ client } as any);
@@ -202,6 +225,19 @@ test("OpenCode redelivers a dropped prompt once the grace period passes, a bound
 	}
 });
 
+test("OpenCode takes over the name `hcom start --as` gave its session, mid-turn", async () => {
+	const oc = await openCode1();
+	await oc.event("session.status", { sessionID: "parent", status: { type: "busy" } });
+	agentName = "renamed";
+	calls = [];
+	pending = [{ event_id: 31, from: "luna", message: "FOR-RENAMED" }];
+	await oc.hooks["tool.execute.before"]({ sessionID: "parent", tool: "bash" }, { args: { command: "ls" } });
+	await settle(() => oc.prompts.length === 1);
+	assert.ok(oc.prompts[0].body.parts[0].text.includes("luna -> renamed: FOR-RENAMED"));
+	const last = calls.filter(c => c[0] === "opencode-status").at(-1)!;
+	assert.deepEqual([last[last.indexOf("--name") + 1], last[last.indexOf("--status") + 1]], ["renamed", "active"]);
+});
+
 test("OpenCode stays blocked until every pending permission is answered", async () => {
 	const oc = await openCode1();
 	await oc.event("permission.asked", { id: "per_1", sessionID: "parent", permission: "bash" });
@@ -256,6 +292,7 @@ function openCode2(directory = `/project/${++openCode2Locations}`, workspaceID?:
 			hook: async (name: string, cb: any) => ((hooks[name] = cb), registration),
 			prompt: async (input: any) => (prompts.push(input), { id: input.id }),
 			switchModel: async () => {},
+			get: async ({ sessionID }: any) => ({ id: sessionID, parentID: sessionID.startsWith("old-sub") ? "old-main" : undefined }),
 		},
 		tool: { hook: async () => registration },
 		event: {
@@ -300,6 +337,62 @@ test("OpenCode 2 steers mail, acks on inbox delivery, and fills a wake in the pr
 const starts = () => calls.filter(c => c[0] === "opencode-start").map(c => c[c.indexOf("--session-id") + 1]);
 // OpenCode can import the plugin module again when it reloads it.
 const freshModule = async () => (await import(`${"../src/opencode_plugin/hcom.ts"}?reload=${Math.random()}`) as typeof import("../src/opencode_plugin/hcom.ts")).default;
+
+test("OpenCode 2 never binds a subagent's session, in any plugin copy", async () => {
+	const seen = openCode2();
+	openCodeCleanups.push(await opencodeModule.setup(seen.ctx));
+	seen.push("session.created", { sessionID: "sub1", parentID: "main1" });
+	seen.push("session.execution.started", { sessionID: "sub1" });
+	await drain();
+	// A copy loaded for the subagent's own directory did not see it created.
+	const late = openCode2();
+	openCodeCleanups.push(await (await freshModule()).setup(late.ctx));
+	late.push("session.execution.started", { sessionID: "sub1" });
+	// Nor did any copy, when the subagent is from before the process started.
+	late.push("session.execution.started", { sessionID: "old-sub1" });
+	await drain();
+	assert.deepEqual(starts(), []);
+	seen.push("session.created", { sessionID: "main2" });
+	await settle(() => starts().length === 1);
+	assert.deepEqual(starts(), ["main2"]);
+});
+
+test("OpenCode 2 binds a new conversation the user prompts, but not while busy or for a subagent", async () => {
+	const seen = openCode2();
+	openCodeCleanups.push(await opencodeModule.setup(seen.ctx));
+	const type = (sessionID: string) => seen.hooks.prompt({ sessionID, messageID: "msg_x", prompt: { text: "hello" } });
+	seen.push("session.created", { sessionID: "first" });
+	await settle(() => starts().length === 1);
+	// Opening a session is not a switch: only a prompt in it is.
+	seen.push("session.created", { sessionID: "second" });
+	await drain();
+	await type("old-sub3");
+	seen.push("session.execution.started", { sessionID: "first" });
+	await drain();
+	await type("second");
+	assert.deepEqual(starts(), ["first"]);
+	seen.push("session.execution.succeeded", { sessionID: "first" });
+	await drain();
+	await type("second");
+	assert.deepEqual(starts(), ["first", "second"]);
+	// Going back binds the earlier conversation again.
+	await type("first");
+	assert.deepEqual(starts(), ["first", "second", "first"]);
+});
+
+test("OpenCode never binds a subagent's session", async () => {
+	const get = async ({ path }: any) => ({ data: { parentID: path.id === "old-sub2" ? "main3" : undefined } });
+	const hooks: any = await opencode1({ client: { session: { get }, tui: {} } } as any);
+	openCodeCleanups.push(() => hooks.dispose());
+	const event = (type: string, properties: any) => hooks.event({ event: { type, properties } });
+	await event("session.status", { sessionID: "old-sub2", status: { type: "busy" } });
+	await event("session.created", { info: { id: "sub2", parentID: "main3" } });
+	await event("session.status", { sessionID: "sub2", status: { type: "busy" } });
+	await drain();
+	assert.deepEqual(starts(), []);
+	await event("session.created", { info: { id: "main3" } });
+	assert.deepEqual(starts(), ["main3"]);
+});
 
 test("OpenCode 2 binds the session again and delivers pending mail when it reloads the plugin at the same location", async () => {
 	const first = openCode2("/project/reload");
@@ -571,4 +664,110 @@ process.on("exit", () => {
 	if (previousResume === undefined) delete process.env.HCOM_RESUME_SESSION_ID; else process.env.HCOM_RESUME_SESSION_ID = previousResume;
 	if (previousHost === undefined) delete process.env.HCOM_PLUGIN_HOST_PID; else process.env.HCOM_PLUGIN_HOST_PID = previousHost;
 	rmSync(logDir, { recursive: true, force: true });
+});
+
+const notifyPorts = () => calls.filter(c => c[0] === "opencode-start" && c.includes("--notify-port")).map(c => Number(c[c.indexOf("--notify-port") + 1]));
+// A cleanup a test may run early; afterEach runs it otherwise, so a failed
+// assertion cannot leave a notify server open.
+function tracked(cleanup: () => Promise<void>): () => Promise<void> {
+	let done: Promise<void> | null = null;
+	const once = () => (done ??= cleanup());
+	openCodeCleanups.push(once);
+	return once;
+}
+// hcom wakes a plugin by opening a connection to its notify port.
+function wakePort(port: number): Promise<boolean> {
+	return new Promise(resolve => {
+		const socket = createConnection({ host: "127.0.0.1", port });
+		socket.on("connect", () => { socket.end(); resolve(true); });
+		socket.on("error", () => resolve(false));
+	});
+}
+
+test("OpenCode 2 keeps the agent's notify port when it evicts the location that bound last and another location stays bound", async () => {
+	// Launched in a parent directory, working on a session from a subdirectory:
+	// OpenCode 2 loads the plugin at both locations, and both bind the agent.
+	const parent = openCode2("/project/evict");
+	const sub = openCode2("/project/evict/sub");
+	const disposeParent = tracked(await opencodeModule.setup(parent.ctx));
+	tracked(await opencodeModule.setup(sub.ctx));
+	sub.push("session.created", { sessionID: "s20" });
+	parent.push("session.created", { sessionID: "s20" });
+	await settle(() => notifyPorts().length === 2);
+	const [port, other] = notifyPorts();
+	assert.equal(port, other, "both copies register the same notify port");
+	// OpenCode evicts the idle parent directory; no session event follows.
+	await disposeParent();
+	pending = [{ event_id: 21, from: "luna", message: "AFTER-EVICT" }];
+	assert.ok(await wakePort(port), "the port hcom holds still accepts wakes");
+	await settle(() => sub.prompts.length === 1);
+	assert.ok(sub.prompts[0].text.includes("AFTER-EVICT"));
+	assert.equal(parent.prompts.length, 0);
+});
+
+test("OpenCode 2 delivers a wake once when several locations bound the agent", async () => {
+	const parent = openCode2("/project/once");
+	const sub = openCode2("/project/once/sub");
+	tracked(await opencodeModule.setup(parent.ctx));
+	tracked(await opencodeModule.setup(sub.ctx));
+	parent.push("session.created", { sessionID: "s22" });
+	sub.push("session.created", { sessionID: "s22" });
+	await settle(() => notifyPorts().length === 2);
+	pending = [{ event_id: 23, from: "luna", message: "ONCE" }];
+	assert.ok(await wakePort(notifyPorts()[0]));
+	await settle(() => parent.prompts.length + sub.prompts.length === 1);
+	await drain();
+	assert.equal(parent.prompts.length + sub.prompts.length, 1);
+});
+
+test("OpenCode 2 closes the notify port when the last location that bound the agent unloads", async () => {
+	const parent = openCode2("/project/last");
+	const sub = openCode2("/project/last/sub");
+	const disposeParent = tracked(await opencodeModule.setup(parent.ctx));
+	const disposeSub = tracked(await opencodeModule.setup(sub.ctx));
+	parent.push("session.created", { sessionID: "s24" });
+	sub.push("session.created", { sessionID: "s24" });
+	await settle(() => notifyPorts().length === 2);
+	const port = notifyPorts()[0];
+	await disposeParent();
+	assert.ok(await wakePort(port));
+	await disposeSub();
+	assert.equal(await wakePort(port), false);
+});
+
+test("OpenCode 2 delivers a wake that arrives while another location is still binding the agent", async () => {
+	const parent = openCode2("/project/joining");
+	const sub = openCode2("/project/joining/sub");
+	tracked(await opencodeModule.setup(parent.ctx));
+	tracked(await opencodeModule.setup(sub.ctx));
+	parent.push("session.created", { sessionID: "s26" });
+	await settle(() => notifyPorts().length === 1);
+	// The second location's bind has joined the port but not heard back yet.
+	const release = hold("s26");
+	sub.push("session.created", { sessionID: "s26" });
+	await settle(() => notifyPorts().length === 2);
+	pending = [{ event_id: 27, from: "luna", message: "MID-BIND" }];
+	assert.ok(await wakePort(notifyPorts()[0]));
+	await settle(() => parent.prompts.length === 1);
+	release();
+	await drain();
+	assert.equal(parent.prompts.length + sub.prompts.length, 1);
+});
+
+test("OpenCode 2 does not deliver to a session the agent left when the location of its current session unloads", async () => {
+	const first = openCode2("/project/left");
+	const second = openCode2("/project/current");
+	tracked(await opencodeModule.setup(first.ctx));
+	const disposeSecond = tracked(await opencodeModule.setup(second.ctx));
+	first.push("session.created", { sessionID: "s28" });
+	await settle(() => notifyPorts().length === 1);
+	// The user opens a session at another location: the agent is bound to that one now.
+	second.push("session.created", { sessionID: "s29" });
+	await settle(() => notifyPorts().length === 2);
+	await drain();
+	await disposeSecond();
+	pending = [{ event_id: 30, from: "luna", message: "FOR-CURRENT" }];
+	await wakePort(notifyPorts()[0]);
+	await drain();
+	assert.equal(first.prompts.length, 0, "the mail stays unread for the current session");
 });

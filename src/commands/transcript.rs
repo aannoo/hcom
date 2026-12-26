@@ -450,6 +450,14 @@ fn correlate_paths_to_hcom(
         .map(|(path, session_id)| transcript_search_key(path, session_id.as_deref()))
         .collect();
 
+    // A database match names its session; a file match has only its path.
+    let keys = |path: &str, session_id: Option<&str>| {
+        [
+            transcript_search_key(path, session_id),
+            transcript_search_key(path, None),
+        ]
+    };
+
     // 1. Check current instances
     if let Ok(mut stmt) = conn.prepare(
         "SELECT name, transcript_path, session_id
@@ -463,9 +471,10 @@ fn correlate_paths_to_hcom(
         ))
     }) {
         for (name, tp, session_id) in rows.flatten() {
-            let key = transcript_search_key(&tp, session_id.as_deref());
-            if target_keys.contains(&key) {
-                result.insert(key, name);
+            for key in keys(&tp, session_id.as_deref()) {
+                if target_keys.contains(&key) {
+                    result.insert(key, name.clone());
+                }
             }
         }
     }
@@ -487,9 +496,10 @@ fn correlate_paths_to_hcom(
         ))
     }) {
         for (name, tp, session_id) in rows.flatten() {
-            let key = transcript_search_key(&tp, session_id.as_deref());
-            if target_keys.contains(&key) && !result.contains_key(&key) {
-                result.insert(key, name);
+            for key in keys(&tp, session_id.as_deref()) {
+                if target_keys.contains(&key) {
+                    result.entry(key).or_insert_with(|| name.clone());
+                }
             }
         }
     }
@@ -1783,7 +1793,7 @@ View transport messages with: hcom events --remote-fetch --device ABCD --partici
     }
 
     #[test]
-    fn test_correlate_paths_to_hcom_uses_session_id_for_opencode() {
+    fn test_correlate_paths_to_hcom_by_session_or_file() {
         let dir = tempfile::tempdir().unwrap();
         let db = HcomDb::open_raw(&dir.path().join("hcom.db")).unwrap();
         db.conn()
@@ -1814,6 +1824,13 @@ View transport messages with: hcom events --remote-fetch --device ABCD --partici
             )
             .unwrap();
 
+        db.conn()
+            .execute(
+                "INSERT INTO instances (name, transcript_path, session_id) VALUES (?, ?, ?)",
+                rusqlite::params!["vela", "/tmp/file.jsonl", "ses_c"],
+            )
+            .unwrap();
+
         let correlated = correlate_paths_to_hcom(
             &db,
             &[
@@ -1830,6 +1847,10 @@ View transport messages with: hcom events --remote-fetch --device ABCD --partici
         assert_eq!(
             correlated.get(&transcript_search_key("/tmp/opencode.db", Some("ses_b"))),
             Some(&"nova".to_string())
+        );
+        assert_eq!(
+            correlated.get(&transcript_search_key("/tmp/file.jsonl", None)),
+            Some(&"vela".to_string())
         );
     }
 

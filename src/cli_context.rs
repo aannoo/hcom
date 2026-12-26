@@ -35,7 +35,8 @@ pub fn build_ctx_for_command(
 ) -> Result<CommandContext, HcomError> {
     let verified_actor = claude_actor::resolve_env_actor(db)?;
     if let (Some(actor), Some(name)) = (verified_actor.as_ref(), explicit_name) {
-        claude_actor::ensure_explicit_matches(db, actor, name)?;
+        claude_actor::ensure_explicit_matches(db, actor, name)
+            .map_err(|e| name_current_agent(db, e, name, Some(actor.name.clone())))?;
     }
 
     let had_verified_actor = verified_actor.is_some();
@@ -44,14 +45,13 @@ pub fn build_ctx_for_command(
     } else if let Some(name) = explicit_name {
         if cmd != Some("start") {
             // Explicit --name: propagate typed error so router can pattern-match.
-            Some(identity::resolve_identity(
-                db,
-                Some(name),
-                None,
-                None,
-                process_id,
-                codex_thread_id,
-            )?)
+            Some(
+                identity::resolve_identity(db, Some(name), None, None, process_id, codex_thread_id)
+                    .map_err(|e| {
+                        let bound = process_id.and_then(|pid| db.get_process_binding(pid).ok()?);
+                        name_current_agent(db, e, name, bound)
+                    })?,
+            )
         } else {
             None
         }
@@ -75,6 +75,27 @@ pub fn build_ctx_for_command(
         go,
         identity_warning,
     })
+}
+
+/// The error for a `--name` that no longer exists, when the caller is known to be
+/// another live agent. The usual advice, `hcom start --as <name>`, would make an
+/// agent that still uses the name of the conversation before a `/clear` or `/new`
+/// take that name over. Subagents share the parent's shell, so theirs keep it.
+fn name_current_agent(
+    db: &HcomDb,
+    error: HcomError,
+    name: &str,
+    current: Option<String>,
+) -> HcomError {
+    let live = current.filter(|current| matches!(db.get_instance(current), Ok(Some(_))));
+    match (&error, live) {
+        (HcomError::NotFound(_), Some(current)) if !identity::is_subagent_reference(db, name) => {
+            HcomError::NotFound(format!(
+                "Instance '{name}' not found. This conversation is '{current}': use --name {current}."
+            ))
+        }
+        _ => error,
+    }
 }
 
 /// Warn when an explicit `--name` names a different instance than the one this
@@ -111,6 +132,18 @@ fn drift_warning(
         return None;
     }
     let name = &resolved.name;
+    let switched_away = resolved
+        .instance_data
+        .as_ref()
+        .and_then(|d| d.get("status_context"))
+        .and_then(|v| v.as_str())
+        == Some("exit:session_switch");
+    if switched_away {
+        return Some(format!(
+            "[hcom] warning: '{name}' is an earlier conversation. \
+             This conversation is '{bound}': use --name {bound}."
+        ));
+    }
     Some(format!(
         "[hcom] warning: --name '{name}' but this shell is bound to '{bound}'. \
          If you are '{name}', run 'hcom start --as {name}'."
@@ -246,6 +279,24 @@ pub fn inline_receiver(ctx: &CommandContext) -> Option<&SenderIdentity> {
     (matches!(identity.kind, SenderKind::Instance) && tool == "adhoc").then_some(identity)
 }
 
+/// True when stdout is /dev/null: writes succeed but nobody reads them, as when
+/// an agent runs `hcom listen 60 >/dev/null` as a timer. Always false on Windows.
+pub fn stdout_is_discarded() -> bool {
+    #[cfg(unix)]
+    return is_null_device(std::io::stdout());
+    #[cfg(not(unix))]
+    return false;
+}
+
+#[cfg(unix)]
+fn is_null_device(fd: impl std::os::fd::AsFd) -> bool {
+    use nix::sys::stat::{fstat, stat};
+    matches!(
+        (fstat(fd), stat("/dev/null")),
+        (Ok(output), Ok(null)) if output.st_dev == null.st_dev && output.st_ino == null.st_ino
+    )
+}
+
 /// One chronological prefix of an instance's unread messages, capped per delivery.
 ///
 /// A single cursor acknowledges everything up to the batch's last event, so the
@@ -296,8 +347,8 @@ impl InlineBatch {
 
     /// Write `output` to stdout, then acknowledge the batch.
     ///
-    /// Nothing is acknowledged if the write fails, so a retry after partial
-    /// output may duplicate messages but never skips them. The cursor only moves
+    /// Nothing is acknowledged if the write fails or goes to /dev/null, so a retry
+    /// after partial output may duplicate messages but never skips them. The cursor only moves
     /// forward, so a slow writer cannot rewind a newer concurrent delivery.
     ///
     /// `set_status` records the delivery in the receiver's status. Used when the
@@ -321,6 +372,9 @@ impl InlineBatch {
             return Err(format!(
                 "incoming message output failed; unread messages retained: {e}"
             ));
+        }
+        if stdout_is_discarded() {
+            return Ok(());
         }
 
         let last = self.messages.last();
@@ -639,6 +693,24 @@ mod tests {
         };
         let err = check_identity_gate("listen", &ctx, false, true).unwrap_err();
         assert!(err.contains("start --as"));
+    }
+
+    #[test]
+    fn name_of_an_earlier_conversation_points_to_the_current_one() {
+        let (db, _dir) = make_test_db();
+        insert_instance(&db, "kiri", "codex");
+        insert_process_binding(&db, "proc-1", "kiri");
+        let warning = |status_context: &str| {
+            let resolved = SenderIdentity {
+                kind: SenderKind::Instance,
+                name: "luna".into(),
+                instance_data: Some(serde_json::json!({"status_context": status_context})),
+                session_id: None,
+            };
+            drift_warning(&db, &resolved, Some("proc-1")).unwrap()
+        };
+        assert!(warning("exit:session_switch").contains("use --name kiri"));
+        assert!(warning("").contains("hcom start --as luna"));
     }
 
     // ── set_hookless_command_status tests ──
@@ -961,6 +1033,29 @@ mod tests {
     }
 
     #[test]
+    fn a_name_that_is_gone_points_to_the_current_agent() {
+        let (db, _dir) = make_test_db();
+        insert_instance(&db, "vino", "claude");
+        insert_process_binding(&db, "proc-1", "vino");
+        insert_process_binding(&db, "proc-2", "gone");
+        let error = |name: &str, process: Option<&str>| {
+            build_ctx_for_command(&db, Some("list"), Some(name), false, process, None)
+                .err()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(
+            error("kira", Some("proc-1")),
+            "Instance 'kira' not found. This conversation is 'vino': use --name vino."
+        );
+        // Nothing better to suggest: no agent known, or its row is gone as well.
+        assert!(error("kira", None).contains("hcom start --as kira"));
+        assert!(error("kira", Some("proc-2")).contains("hcom start --as kira"));
+        // A finished subagent must not carry on as its parent.
+        assert!(error("a6d9caf", Some("proc-1")).contains("Stop working"));
+    }
+
+    #[test]
     fn drift_warning_text_has_no_stray_whitespace() {
         let (db, _dir) = make_test_db();
         insert_instance(&db, "riko", "claude");
@@ -974,5 +1069,13 @@ mod tests {
             !warning.contains("  "),
             "the warning is printed to a terminal; it must not carry a run of spaces: {warning:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_dev_null_counts_as_discarded() {
+        let null = std::fs::File::create("/dev/null").unwrap();
+        assert!(is_null_device(&null));
+        assert!(!is_null_device(tempfile::tempfile().unwrap()));
     }
 }

@@ -723,6 +723,42 @@ fn start_send_events_roundtrip() {
 }
 
 #[test]
+fn send_file_dash_reads_stdin_and_regular_file_still_works() {
+    let h = Hcom::new();
+    let sender = h.start();
+    let target = format!("@{}", h.start());
+    let piped = "First line\nSecond line\n";
+    let (code, _, stderr) = h.run_with_stdin(
+        ["send", "--name", &sender, &target, "--file", "-"],
+        piped.as_bytes(),
+    );
+    assert_eq!(code, 0, "{stderr}");
+
+    let file_text = "From a file\n";
+    let file = h.workspace.join("message.txt");
+    std::fs::write(&file, file_text).unwrap();
+    let (code, _, stderr) = h.run([
+        "send",
+        "--name",
+        &sender,
+        &target,
+        "--file",
+        file.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+
+    let (code, out, stderr) = h.run(["events", "--type", "message", "--from", &sender]);
+    assert_eq!(code, 0, "{stderr}");
+    let mut delivered: Vec<String> = out
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .map(|event| event["data"]["text"].as_str().unwrap().to_owned())
+        .collect();
+    delivered.sort();
+    assert_eq!(delivered, [piped, file_text]);
+}
+
+#[test]
 fn intent_and_reply_to_roundtrip() {
     // Wiki contract (messaging.md §Intent + event-model.md `msg_intent`/`reply_to_local`):
     // request → ack with --reply-to flattens through `events_v` so threads/replies
@@ -2100,6 +2136,59 @@ fn events_wait_cli_arriving_unread_then_matching_status_exits_zero() {
 }
 
 #[test]
+fn list_stopped_json_handles_empty_and_populated_results() {
+    let h = Hcom::new();
+
+    let (code, stdout, stderr) = h.run(["list", "--stopped", "nosuch", "--json"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stdout).unwrap(),
+        serde_json::json!({"name": "nosuch", "stopped": false}),
+    );
+
+    let (code, stdout, stderr) = h.run(["list", "--stopped", "--json"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stdout).unwrap(),
+        serde_json::json!([]),
+    );
+
+    let name = h.start();
+    let latest = h.start();
+    let (code, _, stderr) = h.run(["stop", &name]);
+    assert_eq!(code, 0, "{stderr}");
+    let (code, _, stderr) = h.run(["stop", &latest]);
+    assert_eq!(code, 0, "{stderr}");
+
+    let (code, stdout, stderr) = h.run(["list", "--stopped", &name, "--json"]);
+    assert_eq!(code, 0, "{stderr}");
+    let details: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(details["name"], name);
+    assert_eq!(details["tool"], "adhoc");
+
+    let (code, stdout, stderr) = h.run(["list", "--stopped", "--last", "1", "--json"]);
+    assert_eq!(code, 0, "{stderr}");
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["name"], latest);
+    assert_eq!(rows[0]["tool"], "adhoc");
+    for field in ["timestamp", "reason", "by", "directory", "tag"] {
+        assert!(rows[0][field].is_string(), "{field}: {rows:?}");
+    }
+
+    let (code, stdout, stderr) = h.run(["list", "--stopped", "--all", "--json"]);
+    assert_eq!(code, 0, "{stderr}");
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["name"], latest);
+    assert_eq!(rows[1]["name"], name);
+
+    let (code, stdout, stderr) = h.run(["list", "--stopped", "--last", "1"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.starts_with("Stopped agents (last 1):"));
+}
+
+#[test]
 fn commands_on_stopped_agent_explain_when_and_how_to_resume() {
     let h = Hcom::new();
     let me = h.start();
@@ -2470,4 +2559,64 @@ fn events_follow_exits_on_query_error() {
     let (code, _, stderr) = h.run(["events", "--follow", "--sql", "type = ?"]);
     assert_eq!(code, 2, "stderr={stderr}");
     assert!(stderr.contains("SQL"), "stderr={stderr}");
+}
+
+/// Config output lands in scrollback and agent transcripts, so no `hcom config`
+/// form may print the broker password.
+#[test]
+fn config_never_prints_the_relay_password() {
+    let h = Hcom::new();
+    std::fs::write(
+        h.hcom_dir.join("config.toml"),
+        "[relay]\ntoken = \"fake-password\"\nenabled = false\n",
+    )
+    .unwrap();
+    for (args, shown) in [
+        (&["config"][..], "(hidden)"),
+        (&["config", "--json"], "\"HCOM_RELAY_TOKEN\":\"(hidden)\""),
+        (&["config", "relay_token"], "(hidden)"),
+        (
+            &["config", "relay_token", "--json"],
+            "{\"HCOM_RELAY_TOKEN\":\"(hidden)\"}",
+        ),
+        (
+            &["config", "relay_token", "--info"],
+            "Current value: (hidden) [toml]",
+        ),
+    ] {
+        let (code, stdout, stderr) = h.run(args);
+        assert_eq!(code, 0, "{args:?}: {stderr}");
+        assert!(stdout.contains(shown), "{args:?}: {stdout}");
+        assert!(!stdout.contains("fake"), "{args:?}: {stdout}");
+    }
+}
+
+/// A config.toml syntax error must not quote the bad line, which may hold the
+/// relay key: the text reaches output, hcom.log and remote replies.
+#[test]
+fn config_syntax_error_never_quotes_the_line() {
+    let h = Hcom::new();
+    // The old `delivery` key makes `config` and `status` try a cleanup that
+    // logs its parse error.
+    std::fs::write(
+        h.hcom_dir.join("config.toml"),
+        "[launch.claude]\ndelivery = \"inject\"\n[relay]\npsk = \"fake-relay-key\n",
+    )
+    .unwrap();
+    for args in [
+        &["config"][..],
+        &["config", "--json"],
+        &["config", "tag"],
+        &["config", "tag", "x"],
+        &["status"],
+        &["status", "--json"],
+    ] {
+        let (_, stdout, stderr) = h.run(args);
+        let output = stdout + &stderr;
+        assert!(output.contains("line 4: "), "{args:?}: {output}");
+        assert!(!output.contains("fake"), "{args:?}: {output}");
+    }
+    let log = std::fs::read_to_string(h.hcom_dir.join(".tmp/logs/hcom.log")).unwrap();
+    assert!(log.contains("config.old_delivery_keys_failed"), "{log}");
+    assert!(!log.contains("fake"), "{log}");
 }

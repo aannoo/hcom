@@ -83,9 +83,12 @@ function hcom(args: string[]): Promise<HcomResult> {
 
 type RpcReply = Record<string, any>
 
+// hcom's refusal of an RPC for a name this process no longer holds.
+const NOT_ATTACHED = "is not attached to this process"
+
 // Every hcom plugin RPC exits 0 and answers with JSON: a payload on success or
 // `{"error": ...}`. Returns the payload, or null (logged) for any failure.
-async function rpc(args: string[], instance: string | null): Promise<RpcReply | null> {
+async function rpc(args: string[], instance: string | null, onDetached?: () => void): Promise<RpcReply | null> {
   const result = await hcom(args)
   const fail = (extra: Record<string, unknown>) => {
     log("WARN", "plugin.rpc_failed", instance, { command: args[0], ...extra })
@@ -99,15 +102,19 @@ async function rpc(args: string[], instance: string | null): Promise<RpcReply | 
     return fail({ raw: result.stdout.slice(0, 300) })
   }
   if (!reply || typeof reply !== "object" || Array.isArray(reply)) return fail({ raw: result.stdout.slice(0, 300) })
-  if ("error" in reply) return fail({ error: (reply as RpcReply).error })
+  if ("error" in reply) {
+    const error = (reply as RpcReply).error
+    if (String(error).includes(NOT_ATTACHED)) onDetached?.()
+    return fail({ error })
+  }
   return reply as RpcReply
 }
 
 type Batch = { messages: any[]; ackId: number; hasMore: boolean }
 
 // The oldest unread messages (hcom bounds the batch), or null when the read failed.
-async function readBatch(instance: string): Promise<Batch | null> {
-  const reply = await rpc(["opencode-read", "--name", instance], instance)
+async function readBatch(instance: string, onDetached: () => void): Promise<Batch | null> {
+  const reply = await rpc(["opencode-read", "--name", instance], instance, onDetached)
   if (!reply) return null
   const messages = reply.messages
   const valid =
@@ -161,6 +168,54 @@ function startNotifyServer(onWake: () => void): Promise<Server | null> {
 function serverPort(server: Server | null): number | null {
   const address = server?.address()
   return typeof address === "object" && address ? address.port : null
+}
+
+// One notify port per OpenCode process. OpenCode 2 loads the plugin once per
+// location, and a session opened from another location makes both copies bind
+// the agent. hcom keeps one plugin port per agent, so a port owned by one copy
+// would close when OpenCode evicts that copy's idle location, while the other
+// copy stays bound and never registers again. Every bound copy shares this port
+// instead; a wake goes to the copy that bound last, since only the latest binding
+// counts. A copy still holding a session the agent has left gets none: it would
+// deliver the mail there. Unread mail waits for the current session's plugin to reload.
+// Kept on globalThis, which outlives this module if a reload imports it again.
+type WakeReceiver = { wake: () => void; sessionId: () => string | null }
+const wakeHub: { server: Server | null; starting: Promise<Server | null> | null; receivers: WakeReceiver[] } =
+  ((globalThis as any)[Symbol.for("hcom.opencode.wakeHub")] ??= { server: null, starting: null, receivers: [] })
+
+function wakeLatest(): void {
+  const latest = wakeHub.receivers.at(-1)
+  if (!lastBinding.sessionId || latest?.sessionId() === lastBinding.sessionId) latest?.wake()
+}
+
+async function joinWakeHub(receiver: WakeReceiver): Promise<number | null> {
+  if (!wakeHub.server) {
+    const starting = (wakeHub.starting ??= startNotifyServer(wakeLatest))
+    const server = await starting
+    if (wakeHub.starting === starting) wakeHub.starting = null
+    if (!wakeHub.server) wakeHub.server = server
+  }
+  const port = serverPort(wakeHub.server)
+  // Not bound yet: wakes keep going to the copy that is, until this one is adopted.
+  if (port) wakeHub.receivers.unshift(receiver)
+  return port
+}
+
+// The receiver joins before its bind; on adoption it becomes the latest binding.
+function adoptWakeReceiver(receiver: WakeReceiver): void {
+  const index = wakeHub.receivers.indexOf(receiver)
+  if (index < 0) return
+  wakeHub.receivers.splice(index, 1)
+  wakeHub.receivers.push(receiver)
+}
+
+function leaveWakeHub(receiver: WakeReceiver | null): void {
+  const index = receiver ? wakeHub.receivers.indexOf(receiver) : -1
+  if (index < 0) return
+  wakeHub.receivers.splice(index, 1)
+  if (wakeHub.receivers.length || wakeHub.starting) return
+  try { wakeHub.server?.close() } catch {}
+  wakeHub.server = null
 }
 
 type PromptModel = {
@@ -229,6 +284,8 @@ type Transport = {
   prompt: (request: PromptRequest) => Promise<string | null>
   // The session's run state from the host, or null when the host cannot say.
   status: (sessionID: string) => Promise<"idle" | "busy" | null>
+  // The session that started this one as a subagent; undefined for any other.
+  parentOf: (sessionID: string) => Promise<string | undefined>
   // Answer a permission request "once"; null on success, or an error. OpenCode 2
   // approves hcom's commands through config rules instead, so it has none.
   allowOnce?: (sessionID: string, requestID: string) => Promise<string | null>
@@ -244,6 +301,9 @@ type Transport = {
 // reloads a location's plugins when it evicts the idle directory, and no session
 // event follows. A launch binds a single agent, so only the latest binding counts.
 // Kept on globalThis, which outlives this module if a reload imports it again.
+// Subagent sessions seen in this process, shared by every plugin copy: one that
+// loads later sees their activity but not their creation.
+const childSessions: Set<string> = ((globalThis as any)[Symbol.for("hcom.opencode.childSessions")] ??= new Set())
 const lastBinding: { location?: string; sessionId?: string; turn?: Promise<void> } = ((globalThis as any)[Symbol.for("hcom.opencode.lastBinding")] ??= {})
 
 // Binds and record updates take turns across the process's plugins, so the record
@@ -305,9 +365,10 @@ function createCore(transport: Transport) {
   // Bumped on every reset. Async work started under an older generation must
   // not touch state after it resumes.
   let generation = 0
-  let notifyServer: Server | null = null
+  let notifyReceiver: WakeReceiver | null = null
   let standbyServer: Server | null = null
   let standbyStarting = false
+  let renaming = false
   let reconcileTimer: ReturnType<typeof setInterval> | null = null
   let reconcileInFlight = false
   let delivery: Delivery | null = null
@@ -364,7 +425,7 @@ function createCore(transport: Transport) {
       const args = ["opencode-status", "--name", name, "--status", status]
       if (context) args.push("--context", context)
       if (detail) args.push("--detail", detail)
-      const reply = await rpc(args, name)
+      const reply = await rpc(args, name, onDetached)
       if (reply && gen === generation) {
         lastReportedStatusKey = key
         log("DEBUG", "plugin.status", name, { status, context })
@@ -386,7 +447,7 @@ function createCore(transport: Transport) {
     const run = statusChain.then(async () => {
       const name = instanceName
       if (!name || gen !== generation) return
-      const reply = await rpc(["opencode-status", "--name", name, "--tool", tool, "--input-json", JSON.stringify(args)], name)
+      const reply = await rpc(["opencode-status", "--name", name, "--tool", tool, "--input-json", JSON.stringify(args)], name, onDetached)
       // The tool detail is a form of active: a later sync must not overwrite it
       // with a bare active, but must still report the idle edge.
       if (reply && gen === generation) lastReportedStatusKey = statusKey("active")
@@ -396,8 +457,8 @@ function createCore(transport: Transport) {
   }
 
   function stopNotifyServer(): void {
-    try { notifyServer?.close() } catch {}
-    notifyServer = null
+    leaveWakeHub(notifyReceiver)
+    notifyReceiver = null
   }
 
   function stopStandby(): void {
@@ -440,9 +501,20 @@ function createCore(transport: Transport) {
     currentModel = launchedModel
   }
 
+  async function isSubagent(sid: string): Promise<boolean> {
+    try {
+      if (!(await transport.parentOf(sid))) return false
+      childSessions.add(sid)
+      return true
+    } catch (e) {
+      log("WARN", "plugin.parent_lookup_failed", null, { session_id: sid, error: String(e) })
+      return false
+    }
+  }
+
   // fromRecord: bind only if the record still names this location and session.
   async function bindIdentity(sid: string, fromRecord = false): Promise<void> {
-    if (instanceName) return
+    if (instanceName || childSessions.has(sid)) return
     if (bindingPromise) {
       const waitedGen = generation
       await bindingPromise
@@ -455,18 +527,22 @@ function createCore(transport: Transport) {
     if (disposed || process.env.HCOM_LAUNCHED !== "1") return
     const gen = generation
     const attempt = (async () => {
-      let server: Server | null = null
-      let endTurn = () => {}
-      try {
-        // Start the notify server before binding so its port registers atomically.
-        server = await startNotifyServer(() => {
+      let receiver: WakeReceiver | null = {
+        wake: () => {
           log("DEBUG", "notify_server.wake", instanceName, { pending_ack: delivery?.ackId ?? null })
           void deliverPending("notify")
-        })
-        const port = serverPort(server)
+        },
+        sessionId: () => sessionId,
+      }
+      let endTurn = () => {}
+      try {
+        // Join the notify port before binding so it registers atomically.
+        const port = await joinWakeHub(receiver)
         const args = ["opencode-start", "--session-id", sid]
         if (port) args.push("--notify-port", String(port))
         endTurn = await bindingTurn()
+        // A subagent created before this process started was never seen here.
+        if (sid !== resumeSessionId && (await isSubagent(sid))) return
         if (gen !== generation || disposed) return
         if (fromRecord && (lastBinding.location !== locationKey || lastBinding.sessionId !== sid)) {
           log("INFO", "plugin.resume_skipped", null, {
@@ -485,8 +561,9 @@ function createCore(transport: Transport) {
         const boundModel = normalizePromptModel(reply.model)
         if (typeof reply.agent === "string") launchedAgent = reply.agent
         if (boundModel) launchedModel = boundModel
-        notifyServer = server
-        server = null
+        adoptWakeReceiver(receiver)
+        notifyReceiver = receiver
+        receiver = null
         stopStandby()
         instanceName = reply.name
         sessionId = typeof reply.session_id === "string" && reply.session_id ? reply.session_id : sid
@@ -508,13 +585,41 @@ function createCore(transport: Transport) {
         log("ERROR", "plugin.bind_error", null, { error: String(e) })
       } finally {
         endTurn()
-        // Not adopted (failed, or reset while binding): don't leak the listener.
-        server?.close()
+        // Not adopted (failed, or reset while binding): stop receiving wakes.
+        leaveWakeHub(receiver)
         if (gen === generation) bindingPromise = null
       }
     })()
     bindingPromise = attempt
     await attempt
+  }
+
+  const onDetached = () => void followRename().catch((e) => log("ERROR", "plugin.rename_error", instanceName, { error: String(e) }))
+
+  // `hcom start --as` gave this session another name. Take it over in place: the
+  // session and its run state are unchanged, and hcom moved the notify port. A stopped agent, or
+  // one resumed elsewhere, is refused here too and keeps its old name.
+  async function followRename(): Promise<void> {
+    const oldName = instanceName
+    const gen = generation
+    if (renaming || disposed || !oldName || !sessionId) return
+    renaming = true
+    try {
+      const reply = await rpc(["opencode-start", "--session-id", sessionId, "--renamed"], oldName)
+      if (gen !== generation || disposed) return
+      if (typeof reply?.name !== "string" || !reply.name || reply.name === oldName) return
+      instanceName = reply.name
+      bootstrapText = typeof reply.bootstrap === "string" && reply.bootstrap ? reply.bootstrap : null
+      // The new name starts reading after everything sent before the rename.
+      delivery = null
+      lastReportedStatusKey = null
+      log("INFO", "plugin.renamed", instanceName, { from: oldName, session_id: sessionId })
+      await syncStatus()
+      deliveryPending = true
+      drainPendingDelivery("renamed")
+    } finally {
+      renaming = false
+    }
   }
 
   // Replay a wake that was queued while delivery was gated. The microtask +
@@ -548,7 +653,7 @@ function createCore(transport: Transport) {
     }
     deliveryInFlight = true
     try {
-      const batch = await readBatch(name)
+      const batch = await readBatch(name, onDetached)
       if (gen !== generation || disposed || !batch || batch.messages.length === 0) return
       const sent: Delivery = {
         text: formatMessagesForInjection(batch.messages, name),
@@ -599,7 +704,7 @@ function createCore(transport: Transport) {
     const gen = generation
     if (!sent?.admitted || !name) return Promise.resolve()
     const attempt = (async () => {
-      const reply = await rpc(["opencode-read", "--name", name, "--ack", "--up-to", String(sent.ackId)], name)
+      const reply = await rpc(["opencode-read", "--name", name, "--ack", "--up-to", String(sent.ackId)], name, onDetached)
       if (gen !== generation || delivery !== sent) return
       if (reply?.acked_to !== sent.ackId) {
         if (reply) log("WARN", "plugin.rpc_failed", name, { command: "opencode-read", error: "unexpected ack reply", reply })
@@ -651,7 +756,7 @@ function createCore(transport: Transport) {
     if (!name || !isBoundSession(sid) || delivery || deliveryInFlight) return null
     deliveryInFlight = true
     try {
-      const batch = await readBatch(name)
+      const batch = await readBatch(name, onDetached)
       if (gen !== generation || !batch || batch.messages.length === 0) return null
       const text = formatMessagesForInjection(batch.messages, name)
       delivery = {
@@ -710,7 +815,7 @@ function createCore(transport: Transport) {
     const sid = sessionId
     const command = properties.metadata?.command
     if (!transport.allowOnce || !name || !sid || properties.permission !== "bash" || typeof command !== "string") return false
-    const reply = await rpc(["opencode-approve", "--name", name, "--command", command], name)
+    const reply = await rpc(["opencode-approve", "--name", name, "--command", command], name, onDetached)
     if (reply?.approve !== true) return false
     const error = await transport.allowOnce(sid, requestID).catch((e) => String(e))
     if (error) {
@@ -740,6 +845,7 @@ function createCore(transport: Transport) {
     // OpenCode 2 sends a move to both locations: either one keeps only a record that
     // names the destination, whichever handles it first.
     if (event.type === "session.moved") void forgetBinding(properties.sessionID, keyOf(properties.location))
+    if (event.type === "session.created" && properties.info?.parentID) childSessions.add(properties.info.id)
     const bindSession = bindingEventSession(event)
     if (typeof bindSession === "string" && !instanceName) await bindIdentity(bindSession)
     else if (bindingPromise) await bindingPromise
@@ -817,11 +923,34 @@ function createCore(transport: Transport) {
     }
   }
 
+  // The user prompted another session, such as one from /new. OpenCode reports no
+  // switch, so the prompt is the first sign. hcom gives that conversation its own
+  // name and stops this one. A session still running keeps its name.
+  async function followConversation(sid: string): Promise<void> {
+    const left = sessionId
+    if (!left || sessionBusy || childSessions.has(sid)) return
+    const gen = generation
+    let parent: string | undefined
+    try {
+      parent = await transport.parentOf(sid)
+    } catch (e) {
+      log("WARN", "plugin.parent_lookup_failed", instanceName, { session_id: sid, error: String(e) })
+      return
+    }
+    if (parent) childSessions.add(sid)
+    if (parent || gen !== generation || disposed || sessionBusy) return
+    log("INFO", "plugin.new_conversation", instanceName, { from: left, session_id: sid })
+    reset()
+    await bindIdentity(sid)
+    if (!instanceName && !disposed) await bindIdentity(left)
+  }
+
   async function onChatMessage(input: any): Promise<void> {
     const sid = input?.sessionID
     if (typeof sid !== "string") return
     if (!instanceName) await bindIdentity(sid)
     else if (bindingPromise) await bindingPromise
+    if (instanceName && !isBoundSession(sid)) await followConversation(sid)
     if (!isBoundSession(sid)) return
     if (input.agent) currentAgent = input.agent
     const resolvedModel = normalizePromptModel(input.model, input.variant)
@@ -1010,6 +1139,7 @@ function createCore(transport: Transport) {
 type OpenCode1Client = {
   session: {
     create(options?: any): Promise<any>
+    get(options: any): Promise<any>
     promptAsync(options: any): Promise<any>
     status(options?: any): Promise<any>
   }
@@ -1042,6 +1172,9 @@ export const HcomPlugin = async ({ client }: { client: OpenCode1Client }) => {
       if (!result?.data || result.error) return null
       const current = result.data[sessionID]
       return !current || current.type === "idle" ? "idle" : "busy"
+    },
+    async parentOf(sessionID) {
+      return (await client.session.get({ path: { id: sessionID } }))?.data?.parentID
     },
     async allowOnce(sessionID, requestID) {
       const result = await client.postSessionIdPermissionsPermissionId({
@@ -1134,6 +1267,9 @@ async function setupOpenCode2(ctx: Plugin2.Context) {
     // the event stream is resubscribed after a gap.
     async status() {
       return null
+    },
+    async parentOf(sessionID) {
+      return (await ctx.session.get({ sessionID })).parentID
     },
   })
 

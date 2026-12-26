@@ -156,11 +156,25 @@ fn try_capture_transcript_path(db: &HcomDb, instance_name: &str, payload: &HookP
     }
 }
 
+/// An Antigravity subagent runs hooks in the agent's process under its own
+/// conversation id. They must not bind, report for, stop, or take the mail of
+/// the agent.
+fn from_subagent(payload: &HookPayload) -> bool {
+    payload
+        .raw
+        .get("rootConversationId")
+        .and_then(Value::as_str)
+        .is_some_and(|root| !root.is_empty() && payload.session_id.as_deref() != Some(root))
+}
+
 fn resolve_instance_gemini(
     db: &HcomDb,
     ctx: &HcomContext,
     payload: &HookPayload,
 ) -> Option<InstanceRow> {
+    if from_subagent(payload) {
+        return None;
+    }
     instance_binding::resolve_instance_from_binding(
         db,
         payload.session_id.as_deref(),
@@ -202,6 +216,10 @@ fn handle_sessionstart(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) ->
         Some(sid) => sid,
         None => return hook_noop(),
     };
+
+    if from_subagent(payload) {
+        return hook_noop();
+    }
 
     let instance_name =
         instance_binding::bind_session_to_process(db, session_id, ctx.process_id.as_deref());
@@ -1569,6 +1587,65 @@ fn remove_hooks_from_path(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antigravity_subagent_hooks_leave_the_agent_alone() {
+        crate::config::Config::init();
+        let dir = tempfile::tempdir().unwrap();
+        let db = HcomDb::open_raw(&dir.path().join("test.db")).unwrap();
+        db.init_db().unwrap();
+        let row = serde_json::json!({
+            "tool": "antigravity", "session_id": "main", "status": ST_LISTENING,
+            "created_at": 1.0, "last_event_id": 0,
+        });
+        db.save_instance_named("luna", row.as_object().unwrap())
+            .unwrap();
+        db.rebind_session("main", "luna").unwrap();
+        let ctx = launched_ctx(&db, "luna");
+        db.set_process_binding("pid-launched", "main", "luna")
+            .unwrap();
+        db.log_event(
+            "message",
+            "nova",
+            &serde_json::json!({"from": "nova", "text": "hi", "scope": "broadcast"}),
+        )
+        .unwrap();
+
+        let payload = |conversation: &str, hook: &str| {
+            let raw = serde_json::json!({
+                "conversationId": conversation, "rootConversationId": "main",
+                "terminationReason": "user_cancel",
+            });
+            HookPayload::from_antigravity(raw, hook)
+        };
+        handle_sessionstart(&db, &ctx, &payload("child", "gemini-sessionstart"));
+        let result = handle_beforeagent(&db, &ctx, &payload("child", "gemini-beforeagent"));
+        assert!(matches!(
+            result,
+            HookResult::Allow {
+                delivery_ack: None,
+                additional_context: None,
+                ..
+            }
+        ));
+        handle_sessionend(&db, &ctx, &payload("child", "gemini-sessionend"));
+        let luna = db.get_instance_full("luna").unwrap().unwrap();
+        assert_eq!(luna.status, ST_LISTENING);
+        assert_eq!(luna.session_id.as_deref(), Some("main"));
+        assert_eq!(
+            db.get_process_binding("pid-launched").unwrap().as_deref(),
+            Some("luna")
+        );
+        // The agent itself still gets the message.
+        let result = handle_beforeagent(&db, &ctx, &payload("main", "gemini-beforeagent"));
+        assert!(matches!(
+            result,
+            HookResult::Allow {
+                delivery_ack: Some(_),
+                ..
+            }
+        ));
+    }
 
     /// Context of a launched process attached to `name`.
     fn launched_ctx(db: &HcomDb, name: &str) -> HcomContext {

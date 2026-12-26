@@ -444,6 +444,17 @@ fn start_rebind(
         last_event_id = Some(db.get_last_event_id());
     }
 
+    // The row that holds this process's PID and pane, read before it is deleted.
+    let process_row = match ctx.process_id.as_deref() {
+        Some(process_id) => match db.get_process_binding(process_id)? {
+            Some(name) if name == current_name || name == target_name => {
+                db.get_instance_full(&name)?
+            }
+            _ => None,
+        },
+        None => None,
+    };
+
     // Skip delete for remote instances (origin_device_id)
     if let Some(ref td) = target_data
         && (td.origin_device_id.is_none() || td.origin_device_id.as_deref() == Some(""))
@@ -486,6 +497,8 @@ fn start_rebind(
         None,  // hints
         Some(&cwd_override),
     );
+    // Without them `hcom kill` can neither find the process nor close its pane.
+    instance_binding::migrate_runtime_state(db, &target_name, process_row.as_ref());
 
     if let Some(ref sid) = session_id {
         let old_root = if current_name.is_empty() {
@@ -541,7 +554,10 @@ fn start_rebind(
             eprintln!("[hcom] warn: migrate_notify_endpoints failed: {e}");
         }
 
-        crate::notify::wake(db, &target_name, crate::notify::WakeKind::DELIVERY_LOOPS);
+        // Every loop, plugins included: they learn the new name when hcom
+        // refuses its next call for the old one, before the row times out as a
+        // failed launch.
+        crate::notify::wake(db, &target_name, &[]);
     }
 
     // The hook bind paths rename the pane on every bind; a rebind must too, or
@@ -1315,6 +1331,49 @@ mod tests {
                 "/tmp/dasha-code/.worktrees/layer1-basic-conversation-fixes"
             );
             assert_eq!(inst.last_event_id, 77);
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn test_rebind_keeps_the_process_killable() {
+        // A new name, and the agent's own name again.
+        for target in ["nova", "luna"] {
+            let (_dir, _hcom_dir, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
+            let db = HcomDb::open().unwrap();
+            let ctx = make_ctx(
+                &[("HCOM_TOOL", "omp"), ("HCOM_PROCESS_ID", "proc-1")],
+                "/tmp/project",
+            );
+            instance_binding::initialize_instance_in_position_file(
+                &db,
+                "luna",
+                Some("sid-1"),
+                None,
+                None,
+                None,
+                None,
+                Some("omp"),
+                false,
+                None,
+                None,
+                None,
+                None,
+                Some("/tmp/project"),
+            );
+            db.set_session_binding("sid-1", "luna").unwrap();
+            db.set_process_binding("proc-1", "sid-1", "luna").unwrap();
+            db.store_launch_context("luna", r#"{"pane_id":"7"}"#)
+                .unwrap();
+            db.update_instance_pid_with_identity_in_namespace("luna", 4242, Some("spawn-1"), None)
+                .unwrap();
+
+            assert_eq!(start_rebind(&db, target, &ctx, Some("luna")).unwrap(), 0);
+
+            let row = db.get_instance_full(target).unwrap().unwrap();
+            assert_eq!(row.pid, Some(4242), "{target}");
+            assert_eq!(row.pid_identity().as_deref(), Some("spawn-1"), "{target}");
+            assert!(row.launch_context.unwrap().contains(r#""pane_id":"7""#));
         }
     }
 

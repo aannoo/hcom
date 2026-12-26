@@ -149,7 +149,7 @@ pub fn do_resume(
             && should_preview_resume_rpc(extra_args)
             && let Ok(plan) = prepare_resume_plan(&db, &name, fork, extra_args, flags)
         {
-            print_resume_preview(&plan, &hcom_config, &name, fork);
+            print_resume_preview(&plan, &hcom_config, &name, fork, true);
             return Ok(0);
         }
 
@@ -205,7 +205,7 @@ pub fn do_resume(
     let (resolved, plan) = resolve_name_to_plan(&db, &name, fork, extra_args, flags)?;
     let is_adoption = plan.launch.name.is_none();
     if ctx.is_inside_ai_tool() && !flags.go && should_preview_resume_rpc(extra_args) {
-        print_resume_preview(&plan, &hcom_config, &resolved, fork);
+        print_resume_preview(&plan, &hcom_config, &resolved, fork, false);
         return Ok(0);
     }
 
@@ -461,11 +461,22 @@ fn prepare_resume_plan_from_source(
 
     // Extract hcom-level flags from extra args before tool parsing.
     let (dir_override, launch_flags, clean_extra) = extract_resume_flags(extra_args);
-    let run_here = crate::commands::launch::json_run_here(&launch_flags)?;
+    // A named terminal takes precedence over the single-agent interactive default.
+    let run_here = crate::commands::launch::json_run_here(&launch_flags)?.or(launch_flags
+        .terminal
+        .as_deref()
+        .filter(|name| *name != "here")
+        .map(|_| false));
+
+    // A remote agent's directory is not on this device; its own hcom checks it.
+    if fork && tool == Tool::Codex && !display_name.contains(':') {
+        check_codex_fork_dir(&snapshot_dir, dir_override.as_deref())?;
+    }
 
     // Determine effective working directory:
     // - Explicit --dir flag wins (validated and canonicalized)
-    // - For fork (tracked instance): use current directory (start fresh in new context)
+    // - Codex fork: the parent's directory, the only one Codex accepts
+    // - Other forks (tracked instance): use current directory (start fresh in new context)
     // - Otherwise: use snapshot/transcript directory, falling back to current
     let effective_cwd = if let Some(ref dir) = dir_override {
         let path = std::path::Path::new(dir);
@@ -476,7 +487,7 @@ fn prepare_resume_plan_from_source(
             .map(|p| crate::shared::platform::child_process_path(&p))
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|_| dir.clone())
-    } else if fork && !is_adoption {
+    } else if fork && !is_adoption && tool != Tool::Codex {
         std::env::current_dir()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|_| ".".to_string())
@@ -506,8 +517,10 @@ fn prepare_resume_plan_from_source(
 
     let mut merged_args = merged_cli_args.clone();
 
-    let is_headless =
-        launch_flags.headless || is_background_from_args(&launch_tool, &merged_args) || background;
+    // An explicit --terminal opens the saved session in a terminal; otherwise keep the saved mode.
+    let is_headless = launch_flags.headless
+        || is_background_from_args(&launch_tool, &merged_args)
+        || (background && launch_flags.terminal.is_none());
 
     // Claude background defaults to the live PTY session; only an explicit
     // `-p`/`--print` (NativePrint) gets the detached print-mode defaults. This
@@ -618,6 +631,30 @@ fn prepare_resume_plan_from_source(
         session_id,
         tracked_fork_identity,
     })
+}
+
+/// Codex refuses to fork into another directory than the parent's, but only once
+/// its TUI is up, where the launch would look ready and never answer.
+fn check_codex_fork_dir(parent_dir: &str, dir_override: Option<&str>) -> Result<()> {
+    if parent_dir.is_empty() {
+        return Ok(());
+    }
+    let Ok(parent) = std::path::Path::new(parent_dir).canonicalize() else {
+        bail!(
+            "Codex can only fork in the parent's directory, which no longer exists: {parent_dir}"
+        );
+    };
+    if let Some(dir) = dir_override
+        && std::path::Path::new(dir)
+            .canonicalize()
+            .is_ok_and(|dir| dir != parent)
+    {
+        bail!(
+            "Codex can only fork in the parent's directory: {parent_dir}\n\
+             Drop --dir, or start a new agent there with: hcom codex --dir {dir}"
+        );
+    }
+    Ok(())
 }
 
 /// A missing session is not evidence that no work happened. Refuse to
@@ -760,6 +797,7 @@ fn print_resume_preview(
     hcom_config: &crate::config::HcomConfig,
     name: &str,
     fork: bool,
+    remote: bool,
 ) {
     let is_adoption = plan.launch.name.is_none();
     let identity_note = if fork {
@@ -781,6 +819,8 @@ fn print_resume_preview(
         tag: plan.output.tag.as_deref(),
         cwd: Some(cwd_str),
         terminal: plan.output.terminal.as_deref(),
+        run_here: plan.output.run_here == Some(true),
+        remote,
         config: hcom_config,
         show_config_args: false,
         notes: &notes,
@@ -1992,6 +2032,8 @@ mod tests {
 
     #[test]
     fn resume_cursor_is_only_inherited_by_tracked_resumes() {
+        // Forks need a directory that exists, which `/tmp` doesn't on Windows.
+        let dir = std::env::temp_dir().to_string_lossy().into_owned();
         for cursor in [0, 1] {
             let db = test_db();
             db.log_event(
@@ -1999,7 +2041,7 @@ mod tests {
                 "luna",
                 &json!({"action": "stopped", "snapshot": {
                     "tool": "codex", "session_id": "test-session",
-                    "last_event_id": cursor, "directory": "/tmp", "launch_args": "[]"
+                    "last_event_id": cursor, "directory": dir, "launch_args": "[]"
                 }}),
             )
             .unwrap();
@@ -2021,7 +2063,7 @@ mod tests {
                     ResumeSource::Disk {
                         session_id: "untracked-session".into(),
                         tool: Tool::Codex,
-                        cwd_hint: Some("/tmp".into()),
+                        cwd_hint: Some(dir.clone()),
                     },
                     fork,
                     &[],
@@ -2038,6 +2080,7 @@ mod tests {
     #[test]
     fn session_id_resume_keeps_the_selected_snapshot() {
         let db = test_db();
+        let dir = std::env::temp_dir().to_string_lossy().into_owned();
         let old_sid = "11111111-1111-4111-8111-111111111111";
         let new_sid = "22222222-2222-4222-8222-222222222222";
         for (sid, cursor, tag) in [(old_sid, 10, "old"), (new_sid, 50, "new")] {
@@ -2046,7 +2089,7 @@ mod tests {
                 "luna",
                 &json!({"action": "stopped", "snapshot": {
                     "tool": "codex", "session_id": sid, "tag": tag,
-                    "last_event_id": cursor, "directory": "/tmp", "launch_args": "[]"
+                    "last_event_id": cursor, "directory": dir, "launch_args": "[]"
                 }}),
             )
             .unwrap();
@@ -3457,6 +3500,45 @@ mod tests {
     }
 
     #[test]
+    fn test_codex_fork_runs_in_the_parents_directory() {
+        let db = test_db();
+        let parent = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let (parent, other) = (
+            parent.path().to_str().unwrap(),
+            other.path().to_str().unwrap(),
+        );
+        for (name, tool, dir) in [
+            ("luna", "codex", parent),
+            ("nova", "claude", parent),
+            ("gone", "codex", "/no/such/dir"),
+        ] {
+            let mut data = serde_json::Map::new();
+            data.insert("session_id".into(), json!(format!("{name}-session")));
+            data.insert("tool".into(), json!(tool));
+            data.insert("status".into(), json!(ST_INACTIVE));
+            data.insert("created_at".into(), json!(1.0));
+            data.insert("directory".into(), json!(dir));
+            db.save_instance_named(name, &data).unwrap();
+        }
+        let plan = |name: &str, args: &[&str]| {
+            prepare_resume_plan(&db, name, true, &s(args), &GlobalFlags::default())
+                .map(|plan| plan.launch.cwd.unwrap())
+                .map_err(|e| e.to_string())
+        };
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(plan("luna", &[]).unwrap(), parent);
+        assert!(plan("luna", &["--dir", parent]).is_ok());
+        let error = plan("luna", &["--dir", other]).unwrap_err();
+        assert!(
+            error.contains(parent) && error.contains("Drop --dir"),
+            "{error}"
+        );
+        assert!(plan("gone", &[]).unwrap_err().contains("no longer exists"));
+        assert_eq!(plan("nova", &[]).unwrap(), here.to_str().unwrap());
+    }
+
+    #[test]
     fn test_headless_fork_allowed_for_non_claude_tools() {
         // Every tool runs headless via the PTY runner, so `hcom f <x> --headless`
         // must not be gated to Claude.
@@ -3479,6 +3561,87 @@ mod tests {
             .unwrap_or_else(|e| panic!("{tool} headless fork rejected: {e}"));
             assert!(plan.launch.background, "{tool} fork should be headless");
         }
+    }
+
+    #[test]
+    fn test_resume_of_headless_agent_follows_explicit_terminal() {
+        let db = test_db();
+        let mut data = serde_json::Map::new();
+        data.insert("session_id".into(), json!("pi-session"));
+        data.insert("tool".into(), json!("pi"));
+        data.insert("status".into(), json!(ST_INACTIVE));
+        data.insert("created_at".into(), json!(1.0));
+        db.save_instance_named("pira", &data).unwrap();
+        let snapshot = serde_json::json!({
+            "action": "stopped",
+            "snapshot": {
+                "tool": "pi",
+                "session_id": "pi-session",
+                "launch_args": "[]",
+                "tag": "",
+                "background": 1,
+                "last_event_id": 0,
+                "directory": "/tmp"
+            }
+        });
+        db.conn()
+            .execute(
+                "INSERT INTO events (timestamp, type, instance, data) VALUES (?, 'life', 'pira', ?)",
+                rusqlite::params!["2026-01-01T00:00:00Z", snapshot.to_string()],
+            )
+            .unwrap();
+
+        let saved = prepare_resume_plan(&db, "pira", false, &[], &GlobalFlags::default()).unwrap();
+        assert!(
+            saved.launch.background,
+            "a plain resume keeps the saved headless mode"
+        );
+
+        let windowed = prepare_resume_plan(
+            &db,
+            "pira",
+            false,
+            &s(&["--terminal", "kitty"]),
+            &GlobalFlags::default(),
+        )
+        .unwrap();
+        assert!(
+            !windowed.launch.background,
+            "an explicit --terminal opens a window"
+        );
+
+        let interactive = |plan: &PreparedResume| {
+            let launch = &plan.launch;
+            crate::launcher::will_run_in_current_terminal(
+                launch.count,
+                launch.background,
+                launch.run_here,
+                launch.terminal.as_deref(),
+                false,
+                true,
+            )
+        };
+        assert!(!interactive(&windowed));
+        assert_eq!(windowed.output.run_here, Some(false));
+        for (args, expected) in [
+            (s(&["--terminal", "here"]), true),
+            (s(&["--terminal", "kitty", "--run-here"]), true),
+            (s(&["--terminal", "here", "--no-run-here"]), false),
+        ] {
+            let plan =
+                prepare_resume_plan(&db, "pira", false, &args, &GlobalFlags::default()).unwrap();
+            assert_eq!(interactive(&plan), expected, "{args:?}");
+        }
+
+        let forced = prepare_resume_plan(
+            &db,
+            "pira",
+            false,
+            &s(&["--terminal", "kitty", "--headless"]),
+            &GlobalFlags::default(),
+        )
+        .unwrap();
+        assert!(forced.launch.background, "explicit --headless still wins");
     }
 
     #[test]

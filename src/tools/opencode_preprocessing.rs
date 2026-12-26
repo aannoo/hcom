@@ -18,6 +18,8 @@ const AGENT_FLAGS: &[&str] = &["--agent"];
 const MODEL_FLAGS: &[&str] = &["--model", "-m"];
 const AGENT_ENV: &str = "HCOM_OPENCODE_AGENT";
 const MODEL_ENV: &str = "HCOM_OPENCODE_MODEL";
+/// Read by hcom's plugin: the session to bind at startup.
+pub(crate) const RESUME_SESSION_ENV: &str = "HCOM_RESUME_SESSION_ID";
 const OPENCODE_2_MAJOR: u64 = 2;
 
 /// Set `HCOM_NAME` (instance name for plugin diagnostics) before identity
@@ -50,7 +52,23 @@ pub fn preprocess_opencode_args(
     }
     let server = [STANDALONE_FLAG.to_string()];
     let args = fork_session_server_side(&args, |id| fork_session(id, &server, cwd))?;
+    let args = continue_as_session(&args, || last_session(&server, cwd));
+    if let Some(id) = opened_session(&args) {
+        env.insert(RESUME_SESSION_ENV.to_string(), id);
+    }
     Ok(add_standalone(&args))
+}
+
+/// The existing session the TUI opens in. OpenCode reports no event for it until
+/// its first prompt, so the plugin is told to bind it at startup.
+fn opened_session(args: &[String]) -> Option<String> {
+    args.iter().enumerate().rev().find_map(|(i, arg)| {
+        let id = match arg.as_str() {
+            SESSION_FLAG | "-s" => args.get(i + 1)?.as_str(),
+            _ => arg.strip_prefix("--session=")?,
+        };
+        (!id.is_empty() && !id.starts_with('-')).then(|| id.to_string())
+    })
 }
 
 /// Removes every `--flag value` / `--flag=value` for `flags`; returns the last value.
@@ -145,29 +163,68 @@ fn fork_session_server_side(
     Ok(result)
 }
 
+/// Replaces `--continue` with the `--session <id>` it stands for, so the plugin
+/// knows which session to bind. Without one to continue, OpenCode decides.
+fn continue_as_session(args: &[String], last: impl FnOnce() -> Option<String>) -> Vec<String> {
+    let mut result = args.to_vec();
+    if let Some(at) = args
+        .iter()
+        .position(|arg| arg == "--continue" || arg == "-c")
+        && let Some(id) = last()
+    {
+        result.splice(at..=at, [SESSION_FLAG.to_string(), id]);
+    }
+    result
+}
+
+/// The session in `cwd` used last, subagents aside.
+fn last_session(server: &[String], cwd: &Path) -> Option<String> {
+    let response = opencode_api(server, cwd, &["GET", "/api/session?limit=100"])
+        .inspect_err(|e| {
+            crate::log::log_warn(
+                "opencode",
+                "opencode.last_session_failed",
+                &format!("{e:#}"),
+            )
+        })
+        .ok()?;
+    pick_last_session(&response, &cwd.canonicalize().ok()?)
+}
+
+fn pick_last_session(response: &serde_json::Value, cwd: &Path) -> Option<String> {
+    response["data"]
+        .as_array()?
+        .iter()
+        .filter(|session| session["parentID"].is_null())
+        .filter(|session| session["location"]["directory"].as_str().map(Path::new) == Some(cwd))
+        .max_by_key(|session| session["time"]["updated"].as_i64())?["id"]
+        .as_str()
+        .map(str::to_string)
+}
+
 /// Forks on `server`, the one the launched TUI connects to.
 fn fork_session(session_id: &str, server: &[String], cwd: &Path) -> Result<String> {
-    let output = crate::terminal::executable_command("opencode")
-        .arg("api")
-        .args(server)
-        .arg("POST")
-        .arg(format!("/api/session/{session_id}/fork"))
-        .args(["--data", "{}"])
-        .current_dir(cwd)
-        .output()
-        .context("could not run opencode api to fork the session")?;
-    if !output.status.success() {
-        bail!(
-            "opencode could not fork session {session_id}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    let response: serde_json::Value =
-        serde_json::from_slice(&output.stdout).context("opencode fork response is not JSON")?;
+    let path = format!("/api/session/{session_id}/fork");
+    let response = opencode_api(server, cwd, &["POST", &path, "--data", "{}"])
+        .with_context(|| format!("opencode could not fork session {session_id}"))?;
     response["data"]["id"]
         .as_str()
         .map(str::to_string)
         .with_context(|| format!("opencode fork response has no session id: {response}"))
+}
+
+fn opencode_api(server: &[String], cwd: &Path, request: &[&str]) -> Result<serde_json::Value> {
+    let output = crate::terminal::executable_command("opencode")
+        .arg("api")
+        .args(server)
+        .args(request)
+        .current_dir(cwd)
+        .output()
+        .context("could not run opencode api")?;
+    if !output.status.success() {
+        bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    serde_json::from_slice(&output.stdout).context("opencode api response is not JSON")
 }
 
 fn parse_opencode_major_version(output: &str) -> Option<u64> {
@@ -227,6 +284,52 @@ mod tests {
 
     fn strings(args: &[&str]) -> Vec<String> {
         args.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    #[test]
+    fn test_opened_session_reads_every_form_of_the_flag() {
+        for args in [
+            &["--session", "ses_1"][..],
+            &["-s", "ses_1"],
+            &["--session=ses_1"],
+        ] {
+            assert_eq!(opened_session(&strings(args)).as_deref(), Some("ses_1"));
+        }
+        let forked = fork_session_server_side(&strings(&["--session", "ses_1", "--fork"]), |_| {
+            Ok("ses_fork".to_string())
+        });
+        assert_eq!(
+            opened_session(&forked.unwrap()).as_deref(),
+            Some("ses_fork")
+        );
+        for args in [&["--continue"][..], &["--session"], &["-s", "--prompt"]] {
+            assert_eq!(opened_session(&strings(args)), None);
+        }
+    }
+
+    #[test]
+    fn test_continue_opens_the_last_main_session_of_the_directory() {
+        let session = |id: &str, dir: &str, updated: i64, parent: Option<&str>| {
+            serde_json::json!({"id": id, "parentID": parent, "time": {"updated": updated},
+                "location": {"directory": dir}})
+        };
+        let response = serde_json::json!({"data": [
+            session("ses_sub", "/work", 9, Some("ses_new")),
+            session("ses_other", "/elsewhere", 8, None),
+            session("ses_old", "/work", 1, None),
+            session("ses_new", "/work", 7, None),
+        ]});
+        let last = |dir: &str| pick_last_session(&response, Path::new(dir));
+        assert_eq!(last("/work").as_deref(), Some("ses_new"));
+        assert_eq!(last("/empty"), None);
+        assert_eq!(
+            continue_as_session(&strings(&["-c", "--prompt", "hi"]), || last("/work")),
+            ["--session", "ses_new", "--prompt", "hi"]
+        );
+        assert_eq!(
+            continue_as_session(&strings(&["--continue"]), || None),
+            ["--continue"]
+        );
     }
 
     #[test]

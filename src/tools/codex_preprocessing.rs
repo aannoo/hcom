@@ -321,9 +321,14 @@ pub fn preprocess_codex_args(
     bootstrap_text: &str,
     codex_home: Option<&Path>,
 ) -> Vec<String> {
-    let args = ensure_hcom_writable(codex_args, codex_home);
-    let args = ensure_terminal_socket_access(&args);
-    add_codex_developer_instructions(&args, bootstrap_text)
+    // Also moves instructions that precede the subcommand behind it.
+    let args = add_codex_developer_instructions(codex_args, bootstrap_text);
+    // `codex fork` refuses `sandbox_workspace_write` settings on the command
+    // line and gives the fork its parent's, which hcom set at launch.
+    if args.first().is_some_and(|arg| arg == "fork") {
+        return args;
+    }
+    ensure_terminal_socket_access(&ensure_hcom_writable(&args, codex_home))
 }
 
 #[cfg(test)]
@@ -690,9 +695,11 @@ mod tests {
                 assert!(
                     !result.contains(&"sandbox_workspace_write.network_access=true".to_string())
                 );
-                // A whole-table override owns writable_roots too.
+                // A whole-table override owns writable_roots too, and a fork
+                // takes them from its parent.
                 let table = args.iter().any(|arg| arg.contains("={"));
-                assert_eq!(has_hcom_writable_dir(&result), !table);
+                let fork = args.first().is_some_and(|arg| arg == "fork");
+                assert_eq!(has_hcom_writable_dir(&result), !table && !fork);
             }
         }
     }
@@ -728,6 +735,23 @@ mod tests {
 
     #[test]
     #[serial]
+    fn fork_gets_its_sandbox_settings_from_the_parent() {
+        init_config();
+        let resume = preprocess_codex_args(&s(&["resume", "session-id"]), "BOOTSTRAP", None);
+        assert!(has_hcom_writable_dir(&resume));
+        // `hcom f` puts its fork note in front of the subcommand.
+        let args = s(&["-c", "developer_instructions=NOTE", "fork", "session-id"]);
+        let fork = preprocess_codex_args(&args, "BOOTSTRAP", None);
+        assert_eq!(&fork[..2], &args[2..]);
+        assert!(
+            !fork
+                .iter()
+                .any(|arg| arg.contains("sandbox_workspace_write"))
+        );
+    }
+
+    #[test]
+    #[serial]
     fn resume_and_fork_preserve_user_developer_instructions() {
         init_config();
         for subcommand in ["resume", "fork"] {
@@ -740,9 +764,8 @@ mod tests {
             let result = preprocess_codex_args(&args, "BOOTSTRAP", None);
             assert_eq!(&result[..2], &args[..2]);
             let encoded = result
-                .last()
-                .unwrap()
-                .strip_prefix("developer_instructions=")
+                .iter()
+                .find_map(|arg| arg.strip_prefix("developer_instructions="))
                 .unwrap();
             let decoded = encoded.parse::<toml::Value>().unwrap();
             assert_eq!(

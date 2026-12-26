@@ -82,7 +82,7 @@ fn ready_patterns(tool: &str) -> &'static [&'static str] {
         "claude" => &["? for shortcuts", "to cycle)"],
         "codex" => &["\u{203a} ", "\u{bb} "],
         "gemini" => &["Type your message"],
-        "opencode" => &["ctrl+p commands"],
+        "opencode" => &["Ask anything"],
         // Kilo is an OpenCode-family fork: same TUI footer.
         "kilo" => &["ctrl+p commands"],
         // Pi's header hint varies by startup mode (compact/expanded/quiet), so

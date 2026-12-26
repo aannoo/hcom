@@ -66,12 +66,17 @@ pub fn instance_not_found_error(name: &str) -> String {
 /// `HcomDb::was_subagent_name` and returns the same "session may have ended"
 /// text used for raw agent_ids instead.
 pub fn instance_not_found_error_for(db: &HcomDb, name: &str) -> String {
-    if looks_like_agent_id(name) || looks_like_uuid(name) || db.was_subagent_name(name) {
+    if is_subagent_reference(db, name) {
         return format!(
             "Instance '{name}' not found. Your session may have ended. Stop working and end your turn."
         );
     }
     format!("Instance '{name}' not found. Run 'hcom start --as {name}' to reclaim your identity.")
+}
+
+/// Whether `name` is an agent ID or the name of a current or earlier subagent.
+pub(crate) fn is_subagent_reference(db: &HcomDb, name: &str) -> bool {
+    looks_like_agent_id(name) || looks_like_uuid(name) || db.was_subagent_name(name)
 }
 
 /// Validate user-provided name input for length and dangerous characters.

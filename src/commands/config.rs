@@ -161,9 +161,10 @@ fn edit_config_at_path(
         .map_err(|e| format!("Failed to lock config: {e}"))?;
 
     let content = std::fs::read_to_string(path).unwrap_or_default();
-    let mut doc: toml_edit::DocumentMut = content
-        .parse()
-        .map_err(|e| format!("Failed to parse config.toml: {e}"))?;
+    let mut doc: toml_edit::DocumentMut = content.parse().map_err(|e: toml_edit::TomlError| {
+        let error = crate::config::toml_error_text(&content, e.message(), e.span());
+        format!("Failed to parse config.toml: {error}")
+    })?;
     if !edit(&mut doc)? {
         return Ok(());
     }
@@ -213,6 +214,16 @@ pub fn config_set_and_apply(key: &str, value: &str) -> Result<(), String> {
         return Err("failed to update auto-approve permissions".into());
     }
     Ok(())
+}
+
+/// `value` as `hcom config` prints it. Config output ends up in scrollback, logs
+/// and agent transcripts, so the relay broker password never does.
+fn display_value(key: &str, value: String) -> String {
+    if key == "HCOM_RELAY_TOKEN" && !value.is_empty() {
+        "(hidden)".to_string()
+    } else {
+        value
+    }
 }
 
 /// Get a config value and its source: env var, config.toml, or default.
@@ -792,15 +803,15 @@ pub fn cmd_config(db: &HcomDb, args: &ConfigArgs, ctx: Option<&CommandContext>) 
         .chain(args.extra.iter().cloned())
         .collect();
 
-    // --setup: only valid with 'terminal kitty' (C4 fix)
+    // --setup: only for terminals hcom can configure
     if setup_mode {
         let positional: Vec<&String> = argv.iter().filter(|a| !a.starts_with('-')).collect();
-        let is_kitty_terminal = positional.len() >= 2
+        let has_setup = positional.len() >= 2
             && positional[0] == "terminal"
-            && positional[1].starts_with("kitty");
-        if !is_kitty_terminal {
+            && (positional[1].starts_with("kitty") || positional[1].starts_with("rex"));
+        if !has_setup {
             eprintln!(
-                "Error: --setup is only valid with kitty: hcom config terminal kitty --setup"
+                "Error: --setup is only valid with kitty or rex: hcom config terminal <kitty|rex> --setup"
             );
             return 1;
         }
@@ -1031,7 +1042,7 @@ pub fn cmd_config(db: &HcomDb, args: &ConfigArgs, ctx: Option<&CommandContext>) 
     }
 
     // Get mode: config KEY
-    let (value, _source) = config_get(&key);
+    let value = display_value(&key, config_get(&key).0);
     if json_mode {
         let mut m = serde_json::Map::new();
         m.insert(key.clone(), serde_json::Value::String(value.clone()));
@@ -1141,14 +1152,8 @@ fn show_all_config(db: &HcomDb, ctx: Option<&CommandContext>, json_mode: bool) -
     if json_mode {
         let mut result = serde_json::Map::new();
         for key in crate::config::user_fields().map(|f| f.env) {
-            let (value, _source) = config_get(key);
-            // {KEY: value} — mask relay token
-            let display = if key == "HCOM_RELAY_TOKEN" && value.len() > 4 {
-                format!("{}***", &value[..4])
-            } else {
-                value
-            };
-            result.insert(key.to_string(), serde_json::Value::String(display));
+            let value = display_value(key, config_get(key).0);
+            result.insert(key.to_string(), serde_json::Value::String(value));
         }
         if let Some((path, source)) = dev_root {
             result.insert(
@@ -1178,11 +1183,8 @@ fn show_all_config(db: &HcomDb, ctx: Option<&CommandContext>, json_mode: bool) -
                 let (value, source) = config_get(key);
                 let display = if value.is_empty() {
                     "(not set)".to_string()
-                } else if key == "HCOM_RELAY_TOKEN" && !value.is_empty() {
-                    let visible = value.len().min(4);
-                    format!("{}...", &value[..visible])
                 } else {
-                    value
+                    display_value(key, value)
                 };
                 (display, source)
             };
@@ -1328,22 +1330,22 @@ Usage (if needed):
 
         "HCOM_SUBAGENT_TIMEOUT" => Some(
             "\
-HCOM_SUBAGENT_TIMEOUT - Timeout for Claude subagents (seconds)
+HCOM_SUBAGENT_TIMEOUT - How long a finished Claude subagent waits for messages (seconds)
 
 Default: 30
 
-Purpose:
-  How long Claude waits for a subagent (Task tool) to complete.
-  Shorter than main timeout since subagents should be quick.
+When a subagent that used hcom finishes its task, it stays for this long. A
+message sends it back to work; otherwise it ends. This does not limit how long
+the task itself may run.
 
 Usage:
-  hcom config subagent_timeout 60    # 1 minute
-  hcom config subagent_timeout 30    # 30 seconds (default)
+  hcom config subagent_timeout 60             # Default for all agents
+  hcom config -i self subagent_timeout 60     # Only your own subagents
 
 Notes:
-  - Only applies to Claude Code's Task tool spawned agents
-  - Parent agent blocks until subagent completes or times out
-  - Increase for complex subagent tasks",
+  - Claude Code subagents only
+  - The parent gets the subagent's result after the wait
+  - Subagents that never used hcom end at once, unless a message @mentions them",
         ),
 
         "HCOM_CLAUDE_DELIVERY" => Some(
@@ -1563,25 +1565,31 @@ pub fn terminal_help_text(show_current: bool) -> String {
     // Managed parents and their variants. A preset is "managed" when it
     // defines `close` — hcom can shut its agent window down on kill. The
     // built-in list is hand-curated here for ordering and human-readable
-    // descriptions, but `is_managed_preset` below is the source of truth for
-    // section bucketing so a new managed preset never gets mis-listed under
-    // "Other (opens window only)".
+    // descriptions; merged close commands determine section membership so
+    // user overrides are reflected too.
     const MANAGED_PARENTS: &[(&str, &str)] = &[
         ("kitty", "auto split/tab/window"),
+        ("ghostty", "auto split/tab"),
         ("wezterm", "auto tab/split/window"),
         ("tmux", "detached sessions"),
         ("cmux", "workspaces"),
         ("zellij", "panes"),
         ("waveterm", "blocks"),
         ("herdr", "panes"),
+        ("rex", "tabs (--setup: resume after restart)"),
     ];
     const MANAGED_VARIANTS: &[(&str, &[&str])] = &[
         ("kitty", &["kitty-window", "kitty-tab", "kitty-split"]),
+        (
+            "ghostty",
+            &["ghostty-window", "ghostty-tab", "ghostty-split"],
+        ),
         (
             "wezterm",
             &["wezterm-window", "wezterm-tab", "wezterm-split"],
         ),
         ("tmux", &["tmux-split"]),
+        ("rex", &["rex-split"]),
     ];
 
     let all_managed: std::collections::HashSet<&str> = {
@@ -1595,41 +1603,6 @@ pub fn terminal_help_text(show_current: bool) -> String {
             }
         }
         s
-    };
-
-    // Check binary availability
-    let is_available = |preset_name: &str| -> bool {
-        let preset = TERMINAL_PRESETS.iter().find(|(n, _)| *n == preset_name);
-        let Some((_name, p)) = preset else {
-            return false;
-        };
-        if p.binary
-            .is_some_and(|bin| crate::terminal::which_bin(bin).is_some())
-        {
-            return true;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let app = p.app_name.unwrap_or(_name);
-            // Handle preset names that already end in .app
-            let bundle = if app.ends_with(".app") {
-                app.to_string()
-            } else {
-                format!("{app}.app")
-            };
-            for dir in [
-                "/Applications",
-                "/Applications/Utilities",
-                "/System/Applications",
-                "/System/Applications/Utilities",
-            ] {
-                let path = format!("{dir}/{bundle}");
-                if std::path::Path::new(&path).exists() {
-                    return true;
-                }
-            }
-        }
-        false
     };
 
     let mut lines = Vec::new();
@@ -1668,39 +1641,69 @@ pub fn terminal_help_text(show_current: bool) -> String {
             .iter()
             .find(|(n, _)| n == parent)
             .is_some_and(|(_n, p)| p.platforms.is_empty() || p.platforms.contains(&platform));
-        if !on_platform {
+        if !on_platform
+            || !crate::config::get_merged_preset(parent).is_some_and(|p| p.has_close(cfg!(windows)))
+        {
             continue;
         }
-        let mark = if is_available(parent) { "[+]" } else { "[-]" };
+        let mark = if crate::terminal::is_preset_available(parent) {
+            "[+]"
+        } else {
+            "[-]"
+        };
         lines.push(format!("  {mark} {:<14} {desc}", parent));
+    }
+    // Include managed built-ins supplied by configuration or added outside the
+    // curated parent/variant groups.
+    for (name, preset) in TERMINAL_PRESETS.iter() {
+        if all_managed.contains(name)
+            || (!preset.platforms.is_empty() && !preset.platforms.contains(&platform))
+            || !crate::config::get_merged_preset(name).is_some_and(|p| p.has_close(cfg!(windows)))
+        {
+            continue;
+        }
+        let mark = if crate::terminal::is_preset_available(name) {
+            "[+]"
+        } else {
+            "[-]"
+        };
+        lines.push(format!("  {mark} {name}"));
     }
     lines.push(String::new());
     lines.push("  Variants:".to_string());
     for (parent, variants) in MANAGED_VARIANTS {
-        let on_platform = TERMINAL_PRESETS
+        let available: Vec<&str> = variants
             .iter()
-            .find(|(n, _)| n == parent)
-            .is_some_and(|(_n, p)| p.platforms.is_empty() || p.platforms.contains(&platform));
-        if !on_platform {
-            continue;
+            .copied()
+            .filter(|variant| {
+                TERMINAL_PRESETS
+                    .iter()
+                    .find(|(n, _)| n == variant)
+                    .is_some_and(|(_n, p)| {
+                        p.platforms.is_empty() || p.platforms.contains(&platform)
+                    })
+            })
+            .collect();
+        if !available.is_empty() {
+            lines.push(format!("    {parent}: {}", available.join(", ")));
         }
-        lines.push(format!("    {parent}: {}", variants.join(", ")));
     }
 
-    // Other (open-only, platform-filtered). Bucket by `close` presence rather
-    // than the hand-curated MANAGED_PARENTS list, so any built-in preset that
-    // grows a close command later doesn't silently land in the wrong section.
+    // Bucket by the merged configuration so user overrides are reflected.
     lines.push(String::new());
     lines.push("Other (opens window only):".to_string());
     for (name, preset) in TERMINAL_PRESETS.iter() {
-        let has_close = preset.close.default.is_some() || preset.close.windows.is_some();
-        if all_managed.contains(name) || has_close {
+        if crate::config::get_merged_preset(name).is_some_and(|p| p.has_close(cfg!(windows))) {
             continue;
         }
         if !preset.platforms.is_empty() && !preset.platforms.contains(&platform) {
             continue;
         }
-        let mark = if is_available(name) { "[+]" } else { "[-]" };
+        let mark = if crate::terminal::is_preset_available(name) {
+            "[+]"
+        } else {
+            "[-]"
+        };
         lines.push(format!("  {mark} {name}"));
     }
 
@@ -1755,6 +1758,9 @@ pub fn terminal_help_text(show_current: bool) -> String {
     lines.push("  close = \"myterm kill --id {pane_id}\"".to_string());
     lines.push("  binary = \"myterm\"".to_string());
     lines.push("  pane_id_env = \"MYTERM_PANE_ID\"".to_string());
+    lines.push(
+        "  close_on_exit = true   # exit the Bash launcher with the agent (Unix only)".to_string(),
+    );
     lines.push(String::new());
     lines.push("Placeholders:".to_string());
     lines.push("  {script}     = hcom-generated launch wrapper script path".to_string());
@@ -1806,6 +1812,7 @@ fn show_key_info(key: &str) -> i32 {
         return 0;
     }
     let (value, source) = config_get(field.env);
+    let value = display_value(field.env, value);
     // If rich help text exists, show it with current value appended
     if let Some(help) = config_help(field.env) {
         println!("{help}");
@@ -1936,9 +1943,20 @@ fn config_terminal(argv: &[String], setup_mode: bool) -> i32 {
             println!("Terminal set to: {preset_name}");
             if preset_name.starts_with("kitty") {
                 if setup_mode {
-                    kitty_setup();
-                } else {
-                    show_kitty_status(preset_name);
+                    if preset_name == "kitty-window" {
+                        println!("kitty-window needs no kitty setup");
+                        return 0;
+                    }
+                    return kitty_setup();
+                }
+                show_kitty_status(preset_name);
+            } else if preset_name.starts_with("rex") {
+                if setup_mode {
+                    return rex_setup();
+                }
+                if !crate::terminal::rex_trusts_hcom() {
+                    println!("  Agents won't resume after Rex restarts until Rex trusts hcom");
+                    println!("  Run: hcom config terminal {preset_name} --setup");
                 }
             }
             0
@@ -1950,143 +1968,209 @@ fn config_terminal(argv: &[String], setup_mode: bool) -> i32 {
     }
 }
 
-/// Show kitty remote control socket status after setting a kitty preset.
-/// Diagnoses missing socket and hints at --setup if needed.
+/// After setting a kitty preset, say whether its tabs and splits will work.
+/// `kitty-window` needs no remote control, so it gets no report.
 fn show_kitty_status(preset_name: &str) {
-    if let Some(socket) = find_kitty_socket() {
+    if preset_name == "kitty-window" {
+        return;
+    }
+    if let Some(remote) = crate::terminal::find_user_kitty_remote() {
         if preset_name == "kitty" {
+            let placement = if remote.window_id.is_some() {
+                "splits beside this window"
+            } else {
+                "tabs"
+            };
             println!(
-                "  Socket found ({}) — splits/tabs available",
-                socket.display()
+                "  Remote control OK ({}): agents open as {placement}",
+                remote.socket
             );
         }
         return;
     }
-
-    // No socket — diagnose why
-    let conf = match find_kitty_conf() {
-        Some(c) => c,
-        None => {
-            println!("  No kitty.conf found");
-            println!("  Run: hcom config terminal kitty --setup");
-            return;
-        }
+    let without = if preset_name == "kitty" {
+        "agents open in new kitty windows"
+    } else {
+        "launches will fail"
     };
-
-    let has_rc = kitty_conf_has(&conf, "allow_remote_control");
-    let has_listen = kitty_conf_has(&conf, "listen_on");
-
-    match (has_rc.as_deref(), &has_listen) {
-        (Some("yes" | "socket"), Some(_)) => {
-            println!("  Config OK but no socket — restart kitty");
+    let conf = kitty_conf_path();
+    match conf.as_deref().map(kitty_remote_config) {
+        Some(KittyRemoteConfig::Ready) => {
+            println!(
+                "  kitty.conf enables remote control, but no kitty is listening: restart kitty"
+            );
         }
-        (Some(val), _) if val != "yes" && val != "socket" => {
-            println!("  allow_remote_control is '{val}' — needs 'yes' or 'socket'");
-            println!("  Edit {} manually, then restart kitty", conf.display());
+        Some(KittyRemoteConfig::Refused(value) | KittyRemoteConfig::Invalid(value)) => {
+            println!("  No kitty remote control, so {without}");
+            println!(
+                "  allow_remote_control is '{value}' in {}: set it to socket-only, then restart kitty",
+                conf.as_deref().unwrap_or(Path::new("kitty.conf")).display()
+            );
         }
         _ => {
-            println!("  Remote control not configured");
+            println!("  No kitty remote control, so {without}");
             println!("  Run: hcom config terminal kitty --setup");
         }
     }
 }
 
-// ── Kitty Setup (C4) ─────────────────────────────────────────────────────
+// ── Kitty Setup ──────────────────────────────────────────────────────────
 
-/// Find kitty.conf path.
-fn find_kitty_conf() -> Option<PathBuf> {
-    let candidates = [
-        dirs::config_dir().map(|d| d.join("kitty/kitty.conf")),
-        dirs::home_dir().map(|h| h.join(".config/kitty/kitty.conf")),
-    ];
-    candidates.into_iter().flatten().find(|p| p.exists())
-}
-
-/// Find kitty remote control socket.
-fn find_kitty_socket() -> Option<PathBuf> {
-    let candidates = [PathBuf::from("/tmp/kitty"), PathBuf::from("/tmp/mykitty")];
-    candidates.into_iter().find(|p| p.exists())
-}
-
-/// Check if kitty.conf contains a specific key (exact match via whitespace split).
-fn kitty_conf_has(path: &Path, key: &str) -> Option<String> {
-    let content = std::fs::read_to_string(path).ok()?;
-    for line in content.lines() {
-        let line = line.trim();
-        if line.starts_with('#') {
-            continue;
-        }
-        let mut parts = line.splitn(2, |c: char| c.is_whitespace());
-        if let (Some(k), Some(v)) = (parts.next(), parts.next())
-            && k == key
-        {
-            return Some(v.trim().to_string());
-        }
+/// Where kitty reads kitty.conf from, in the order kitty's launcher checks
+/// (`kitty/launcher/utils.h`): the first existing file in a writable
+/// directory, else where kitty would create one.
+fn kitty_conf_path() -> Option<PathBuf> {
+    let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let home = dirs::home_dir();
+    let expand = |dir: &str| match (dir.strip_prefix('~'), &home) {
+        (Some(rest), Some(home)) => home.join(rest.trim_start_matches('/')),
+        _ => PathBuf::from(dir),
+    };
+    if let Some(dir) = env("KITTY_CONFIG_DIRECTORY") {
+        return Some(expand(&dir).join("kitty.conf"));
     }
-    None
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    dirs.extend(env("XDG_CONFIG_HOME").map(|d| expand(&d)));
+    dirs.extend(home.as_ref().map(|h| h.join(".config")));
+    if cfg!(target_os = "macos") {
+        dirs.extend(home.as_ref().map(|h| h.join("Library/Preferences")));
+    }
+    if let Some(list) = env("XDG_CONFIG_DIRS") {
+        dirs.extend(list.split(':').filter(|d| !d.is_empty()).map(expand));
+    }
+    let usable = |dir: &Path| dir.join("kitty.conf").exists() && dir_is_writable(dir);
+    if let Some(dir) = dirs.iter().map(|d| d.join("kitty")).find(|d| usable(d)) {
+        return Some(dir.join("kitty.conf"));
+    }
+    let base = env("XDG_CONFIG_HOME")
+        .map(|d| expand(&d))
+        .or_else(|| home.as_ref().map(|h| h.join(".config")))?;
+    Some(base.join("kitty/kitty.conf"))
+}
+
+/// Whether this process may create files in `dir` (kitty uses `access(W_OK)`).
+fn dir_is_writable(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        nix::unistd::access(dir, nix::unistd::AccessFlags::W_OK).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        true
+    }
+}
+
+/// The value kitty uses for `key`: the last uncommented setting wins.
+fn kitty_conf_value(content: &str, key: &str) -> Option<String> {
+    content
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.trim().splitn(2, char::is_whitespace);
+            (parts.next() == Some(key)).then(|| parts.next().unwrap_or("").trim().to_string())
+        })
+        .next_back()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum KittyRemoteConfig {
+    /// Remote control over a socket is on and kitty listens on one.
+    Ready,
+    /// `allow_remote_control` is set to something that refuses hcom's
+    /// socket requests (`no`, or `password`, which hcom can't answer).
+    Refused(String),
+    /// `allow_remote_control` has a value kitty rejects, leaving it off.
+    Invalid(String),
+    /// Missing settings, to add.
+    Missing {
+        allow_remote_control: bool,
+        listen_on: bool,
+    },
+}
+
+/// Read kitty.conf (absent is fine) for remote control over a socket.
+fn kitty_remote_config(conf: &Path) -> KittyRemoteConfig {
+    let content = std::fs::read_to_string(conf).unwrap_or_default();
+    // kitty lowercases this value before checking it.
+    let rc = kitty_conf_value(&content, "allow_remote_control").map(|v| v.to_lowercase());
+    let listen = kitty_conf_value(&content, "listen_on").filter(|v| v != "none");
+    match rc.as_deref() {
+        Some("yes" | "y" | "true" | "socket" | "socket-only") if listen.is_some() => {
+            KittyRemoteConfig::Ready
+        }
+        Some(value @ ("no" | "n" | "false" | "password")) => {
+            KittyRemoteConfig::Refused(value.to_string())
+        }
+        Some(value) if !matches!(value, "yes" | "y" | "true" | "socket" | "socket-only") => {
+            KittyRemoteConfig::Invalid(value.to_string())
+        }
+        _ => KittyRemoteConfig::Missing {
+            allow_remote_control: rc.is_none(),
+            listen_on: listen.is_none(),
+        },
+    }
 }
 
 /// Configure kitty for remote control (splits/tabs).
 fn kitty_setup() -> i32 {
-    if let Some(socket) = find_kitty_socket() {
-        println!(
-            "Kitty remote control already working ({})",
-            socket.display()
-        );
+    if let Some(remote) = crate::terminal::find_user_kitty_remote() {
+        println!("Kitty remote control already working ({})", remote.socket);
         return 0;
     }
-
-    let conf = match find_kitty_conf() {
-        Some(c) => c,
-        None => {
-            eprintln!("Error: Could not find kitty.conf");
+    let Some(conf) = kitty_conf_path() else {
+        eprintln!("Error: Could not find where kitty keeps kitty.conf");
+        return 1;
+    };
+    let (add_rc, add_listen) = match kitty_remote_config(&conf) {
+        KittyRemoteConfig::Ready => {
+            println!(
+                "Config OK ({}) but no kitty is listening: restart kitty",
+                conf.display()
+            );
+            return 0;
+        }
+        KittyRemoteConfig::Refused(value) | KittyRemoteConfig::Invalid(value) => {
+            eprintln!(
+                "Error: allow_remote_control is '{value}' in {}",
+                conf.display()
+            );
+            eprintln!("  Change it to socket-only, then restart kitty");
             return 1;
         }
+        KittyRemoteConfig::Missing {
+            allow_remote_control,
+            listen_on,
+        } => (allow_remote_control, listen_on),
     };
 
-    let has_rc = kitty_conf_has(&conf, "allow_remote_control");
-    let has_listen = kitty_conf_has(&conf, "listen_on");
-
-    if matches!(has_rc.as_deref(), Some("yes" | "socket")) && has_listen.is_some() {
-        println!(
-            "Config OK ({}) but no socket — restart kitty",
-            conf.display()
-        );
-        return 0;
-    }
-
-    if let Some(ref rc_val) = has_rc
-        && rc_val != "yes"
-        && rc_val != "socket"
-    {
-        eprintln!(
-            "Error: allow_remote_control is '{rc_val}' in {}",
-            conf.display()
-        );
-        eprintln!("  Change to 'yes' or 'socket', then restart kitty");
-        return 1;
-    }
-
+    // hcom always talks to kitty over its socket, so nothing running in a
+    // kitty window gets control through the terminal.
     let mut lines_to_add = Vec::new();
-    if has_rc.is_none() {
-        lines_to_add.push("allow_remote_control yes");
+    if add_rc {
+        lines_to_add.push("allow_remote_control socket-only");
     }
-    if has_listen.is_none() {
+    if add_listen {
         lines_to_add.push("listen_on unix:/tmp/kitty");
     }
 
-    match std::fs::OpenOptions::new().append(true).open(&conf) {
-        Ok(mut file) => {
+    let written = conf
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| {
             use std::io::Write;
-            let _ = writeln!(file, "\n# Added by hcom for remote control (splits/tabs)");
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&conf)?;
+            writeln!(file, "\n# Added by hcom for remote control (splits/tabs)")?;
             for line in &lines_to_add {
-                let _ = writeln!(file, "{line}");
+                writeln!(file, "{line}")?;
             }
-        }
-        Err(e) => {
-            eprintln!("Error: Failed to write {}: {e}", conf.display());
-            return 1;
-        }
+            Ok(())
+        });
+    if let Err(e) = written {
+        eprintln!("Error: Failed to write {}: {e}", conf.display());
+        return 1;
     }
 
     println!("Added to {}:", conf.display());
@@ -2094,6 +2178,68 @@ fn kitty_setup() -> i32 {
         println!("  {line}");
     }
     println!("\nRestart kitty to apply changes");
+    0
+}
+
+/// Add the rule that lets Rex resume hcom agents (`hcom r <name>`) to its
+/// config, then have the running server read it.
+fn rex_setup() -> i32 {
+    let Some(before) = crate::terminal::rex_config() else {
+        eprintln!("Error: Rex not found (no rex command on PATH or in Rex.app)");
+        return 1;
+    };
+    if before.trusts_hcom {
+        println!("Rex already resumes hcom agents");
+        return 0;
+    }
+    let conf = before.path;
+    let original = std::fs::read(&conf).ok();
+    let rule = crate::terminal::REX_TRUST_RULE;
+    let mut text = original
+        .as_deref()
+        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+        .unwrap_or_default();
+    if !text.is_empty() {
+        text.push_str(if text.ends_with('\n') { "\n" } else { "\n\n" });
+    }
+    text.push_str("-- Added by hcom: resume hcom agents after Rex restarts\n");
+    text.push_str(rule);
+    text.push('\n');
+    let written = conf
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&conf, &text));
+    if let Err(e) = written {
+        eprintln!("Error: Failed to write {}: {e}", conf.display());
+        return 1;
+    }
+
+    // A file can end in a way that leaves the appended line out, such as a
+    // `return`. Put it back as it was rather than leave Rex a broken file.
+    let after = crate::terminal::rex_config();
+    if !after.as_ref().is_some_and(|config| config.trusts_hcom) {
+        let _ = match &original {
+            Some(bytes) => std::fs::write(&conf, bytes),
+            None => std::fs::remove_file(&conf),
+        };
+        eprintln!(
+            "Error: Rex didn't load the rule from {}; left the file as it was",
+            conf.display()
+        );
+        for diagnostic in after.iter().flat_map(|c| &c.diagnostics) {
+            eprintln!("  {diagnostic}");
+        }
+        eprintln!("Add it yourself where Rex will run it:\n  {rule}");
+        return 1;
+    }
+
+    println!("Added to {}:", conf.display());
+    println!("  {rule}");
+    if crate::terminal::rex_reload_config() {
+        println!("Rex reloaded its config");
+    } else {
+        println!("Rex reads it when its server next starts (or run: rex config reload)");
+    }
     0
 }
 
@@ -2120,6 +2266,115 @@ fn update_auto_approve_permissions() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kitty_conf_value_takes_the_last_uncommented_setting() {
+        let conf = "# allow_remote_control yes\nallow_remote_control no\nallow_remote_control socket-only\n";
+        assert_eq!(
+            kitty_conf_value(conf, "allow_remote_control").as_deref(),
+            Some("socket-only")
+        );
+        assert_eq!(kitty_conf_value(conf, "listen_on"), None);
+    }
+
+    #[test]
+    fn kitty_remote_config_accepts_every_socket_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("kitty.conf");
+        for value in ["yes", "Yes", "y", "true", "socket", "SOCKET-ONLY"] {
+            std::fs::write(
+                &conf,
+                format!("allow_remote_control {value}\nlisten_on unix:/tmp/kitty\n"),
+            )
+            .unwrap();
+            assert_eq!(
+                kitty_remote_config(&conf),
+                KittyRemoteConfig::Ready,
+                "{value}"
+            );
+        }
+        for value in ["no", "password"] {
+            std::fs::write(&conf, format!("allow_remote_control {value}\n")).unwrap();
+            assert_eq!(
+                kitty_remote_config(&conf),
+                KittyRemoteConfig::Refused(value.to_string())
+            );
+        }
+        std::fs::write(
+            &conf,
+            "allow_remote_control socket_only\nlisten_on unix:/tmp/kitty\n",
+        )
+        .unwrap();
+        assert_eq!(
+            kitty_remote_config(&conf),
+            KittyRemoteConfig::Invalid("socket_only".to_string())
+        );
+        std::fs::write(&conf, "allow_remote_control yes\nlisten_on none\n").unwrap();
+        assert_eq!(
+            kitty_remote_config(&conf),
+            KittyRemoteConfig::Missing {
+                allow_remote_control: false,
+                listen_on: true
+            }
+        );
+        assert_eq!(
+            kitty_remote_config(&dir.path().join("absent.conf")),
+            KittyRemoteConfig::Missing {
+                allow_remote_control: true,
+                listen_on: true
+            }
+        );
+    }
+
+    #[test]
+    #[cfg(unix)] // dirs::home_dir ignores HOME on Windows
+    #[serial_test::serial]
+    fn kitty_conf_path_follows_kittys_lookup_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let xdg = dir.path().join("xdg");
+        let _env = crate::hooks::test_helpers::EnvVarGuard::remove([
+            "HOME",
+            "KITTY_CONFIG_DIRECTORY",
+            "XDG_CONFIG_HOME",
+            "XDG_CONFIG_DIRS",
+        ]);
+        unsafe { std::env::set_var("HOME", &home) };
+        // Nothing usable yet: where kitty would create it. A system config
+        // in a directory kitty can't write to doesn't count.
+        let dot_config = home.join(".config/kitty/kitty.conf");
+        let system = dir.path().join("etc-xdg");
+        let system_conf = system.join("kitty/kitty.conf");
+        std::fs::create_dir_all(system_conf.parent().unwrap()).unwrap();
+        std::fs::write(&system_conf, "").unwrap();
+        unsafe { std::env::set_var("XDG_CONFIG_DIRS", &system) };
+        let set_mode = |mode| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                system_conf.parent().unwrap(),
+                std::fs::Permissions::from_mode(mode),
+            )
+            .unwrap();
+        };
+        set_mode(0o555);
+        assert_eq!(kitty_conf_path(), Some(dot_config.clone()));
+        set_mode(0o755);
+        assert_eq!(kitty_conf_path(), Some(system_conf));
+
+        // An existing file wins, in kitty's order.
+        std::fs::create_dir_all(dot_config.parent().unwrap()).unwrap();
+        std::fs::write(&dot_config, "").unwrap();
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", &xdg) };
+        assert_eq!(kitty_conf_path(), Some(dot_config));
+        let xdg_conf = xdg.join("kitty/kitty.conf");
+        std::fs::create_dir_all(xdg_conf.parent().unwrap()).unwrap();
+        std::fs::write(&xdg_conf, "").unwrap();
+        assert_eq!(kitty_conf_path(), Some(xdg_conf));
+
+        let custom = dir.path().join("custom");
+        unsafe { std::env::set_var("KITTY_CONFIG_DIRECTORY", &custom) };
+        assert_eq!(kitty_conf_path(), Some(custom.join("kitty.conf")));
+    }
 
     #[test]
     fn test_unique_instance_prefix_requires_one_literal_match() {
@@ -2449,6 +2704,29 @@ mod tests {
 
         assert!(managed.contains("cmux"));
         assert!(!other.contains("cmux"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    #[cfg(target_os = "macos")]
+    fn test_terminal_help_text_lists_preset_with_close_override_as_managed() {
+        let (_dir, hcom_dir, _project_dir, _guard) =
+            crate::hooks::test_helpers::isolated_test_env();
+        std::fs::write(
+            hcom_dir.join("config.toml"),
+            "[terminal.presets.alacritty]\nclose = ['osascript', 'close.scpt', '{id}']\n",
+        )
+        .unwrap();
+        let help = terminal_help_text(false);
+        let (managed, other) = help.split_once("Other (opens window only):").unwrap();
+        assert!(managed.lines().any(|line| line.ends_with(" alacritty")));
+        assert!(!other.lines().any(|line| line.ends_with(" alacritty")));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_terminal_help_text_hides_macos_only_ghostty_variants() {
+        assert!(!terminal_help_text(false).contains("ghostty-tab"));
     }
 
     #[test]

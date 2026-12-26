@@ -58,6 +58,7 @@ const QODER_HOOK_CONFIGS: &[(&str, &str, &str, bool)] = &[
         false,
     ),
     ("Stop", "", "qoder-stop", false),
+    ("StopFailure", "", "qoder-stopfailure", false),
     ("SessionEnd", "", "qoder-sessionend", false),
 ];
 
@@ -203,19 +204,24 @@ fn bind_session(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) -> Option
         );
         return None;
     }
+    // Compaction continues the conversation, whatever id it reports.
+    let change = match payload.raw.get("source").and_then(Value::as_str) {
+        Some("compact") => instance_binding::SessionChange::SameConversation,
+        _ => instance_binding::SessionChange::NewConversation,
+    };
     let instance_name = match instance_binding::bind_session_to_process_for_tool(
         db,
         session_id,
         Some(process_id),
         "qoder",
+        change,
         true,
     ) {
         instance_binding::ToolCheckedBind::Bound(name) => name,
         instance_binding::ToolCheckedBind::Rejected
         | instance_binding::ToolCheckedBind::Unbound => return None,
     };
-    // The session id changes in a live process (`/clear`, `/resume`, `new`);
-    // keep exactly one session bound to the instance.
+    // Keep exactly one session bound to the instance.
     let _ = db.rebind_instance_session(&instance_name, session_id);
     instance_binding::capture_and_store_launch_context(db, &instance_name);
     update_position(db, ctx, payload, &instance_name);
@@ -394,6 +400,28 @@ fn handle_stop(
     (json!({}), None)
 }
 
+/// A turn that ends in an API error (usage limit, auth) fires this instead of
+/// Stop. Qoder is back at its prompt, so the agent listens again: only a
+/// listening agent is woken for the next message.
+fn handle_stop_failure(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) -> Value {
+    if let Some(instance) = resolved_instance(db, ctx, payload) {
+        let field = |key: &str| payload.raw.get(key).and_then(Value::as_str);
+        let error = field("error").unwrap_or("unknown");
+        lifecycle::set_status(
+            db,
+            &instance.name,
+            ST_LISTENING,
+            &format!("failure:{error}"),
+            lifecycle::StatusUpdate {
+                detail: field("error_details").unwrap_or(error),
+                ..Default::default()
+            },
+        );
+        common::notify_hook_instance_with_db(db, &instance.name);
+    }
+    json!({})
+}
+
 /// Whether the PermissionRequest hook would auto-allow this call.
 fn auto_allows(tool_name: &str, tool_input: &Value) -> bool {
     let command = tool_input
@@ -511,6 +539,7 @@ fn route(
         "qoder-posttooluse" | "qoder-posttoolusefailure" => handle_posttooluse(db, ctx, payload),
         "qoder-notification" => (handle_notification(db, ctx, payload), None),
         "qoder-stop" => handle_stop(db, ctx, payload),
+        "qoder-stopfailure" => (handle_stop_failure(db, ctx, payload), None),
         "qoder-sessionend" => (handle_sessionend(db, ctx, payload), None),
         _ => (json!({}), None),
     }
@@ -786,6 +815,7 @@ mod tests {
                 "PreToolUse",
                 "PostToolUse",
                 "Stop",
+                "StopFailure",
                 "SessionEnd",
             ] {
                 let payload = HookPayload::from_qoder(
@@ -886,6 +916,23 @@ mod tests {
             let inst = db.get_instance_full("memo").unwrap().unwrap();
             assert_eq!(inst.status, "listening", "{reason}");
         }
+    }
+
+    #[test]
+    fn stop_failure_ends_the_active_turn() {
+        let (dir, db) = db_with_instance("own-sid");
+        let ctx = hook_ctx(dir.path());
+        lifecycle::set_status(&db, "memo", ST_ACTIVE, "prompt", Default::default());
+        let payload = HookPayload::from_qoder(
+            "StopFailure",
+            json!({"session_id": "own-sid", "error": "rate_limit"}),
+        );
+        let (out, ack) = route(&db, &ctx, "qoder-stopfailure", &payload);
+        assert_eq!(out, json!({}));
+        assert!(ack.is_none());
+        let inst = db.get_instance_full("memo").unwrap().unwrap();
+        assert_eq!(inst.status_context, "failure:rate_limit");
+        assert!(db.is_idle("memo"), "a later message must still wake it");
     }
 
     #[test]

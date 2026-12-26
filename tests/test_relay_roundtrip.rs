@@ -183,6 +183,7 @@ fn hcom_with_dir(cmd: &str, hcom_dir: &str) -> Output {
         "KITTY_LISTEN_ON",
         "WEZTERM_PANE",
         "WAVETERM_BLOCKID",
+        "REX_BLOCK",
         // Bare terminal emulators
         "GHOSTTY_RESOURCES_DIR",
         "ITERM_SESSION_ID",

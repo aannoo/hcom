@@ -477,31 +477,36 @@ fn start_rebinds_via_process_binding_after_soft_stop() {
     ]);
     let ctx = HcomContext::from_env(&env, temp.path().to_path_buf());
 
-    let (code, output) = OMP.handle_start(
-        &ctx,
-        &db,
-        &[
-            "--session-id".to_string(),
-            "sid-new".to_string(),
-            "--cwd".to_string(),
-            temp.path().to_string_lossy().to_string(),
-        ],
-    );
-
-    assert_eq!(code, 0);
-    let response: serde_json::Value = serde_json::from_str(&output).unwrap();
-    assert_eq!(response.get("name").and_then(|v| v.as_str()), Some("miso"));
-    assert_eq!(
-        db.get_process_binding("pid-recover").unwrap(),
-        Some("miso".to_string())
-    );
-    assert_eq!(
-        db.get_session_binding("sid-new").unwrap(),
-        Some("miso".to_string())
-    );
-    let rebound = db.get_instance_full("miso").unwrap().unwrap();
-    assert_eq!(rebound.session_id.as_deref(), Some("sid-new"));
-    assert_eq!(rebound.status, ST_LISTENING);
+    let start = |session: &str| {
+        let (code, output) = OMP.handle_start(
+            &ctx,
+            &db,
+            &[
+                "--session-id".to_string(),
+                session.to_string(),
+                "--cwd".to_string(),
+                temp.path().to_string_lossy().to_string(),
+            ],
+        );
+        assert_eq!(code, 0);
+        let response: serde_json::Value = serde_json::from_str(&output).unwrap();
+        let name = response["name"].as_str().unwrap().to_string();
+        let row = db.get_instance_full(&name).unwrap().unwrap();
+        assert_eq!(row.session_id.as_deref(), Some(session));
+        assert_eq!(row.status, ST_LISTENING);
+        assert_eq!(
+            db.get_process_binding("pid-recover").unwrap().as_ref(),
+            Some(&name)
+        );
+        assert_eq!(
+            db.get_session_binding(session).unwrap().as_ref(),
+            Some(&name)
+        );
+        name
+    };
+    assert_eq!(start("sid-old"), "miso", "the same session, reloaded");
+    assert_ne!(start("sid-new"), "miso", "another session");
+    assert_eq!(start("sid-old"), "miso");
 
     cleanup(path);
 }

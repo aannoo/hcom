@@ -133,9 +133,6 @@ pub struct PtySpec {
     /// How the tool reads its console on Windows; the PTY relay reads the
     /// real console the same way, so keys reach it as they would directly.
     pub console_input: ConsoleInput,
-    /// Pause between typing a message and pressing Enter, for TUIs that drop
-    /// an Enter arriving while they still process the paste. 0 for none.
-    pub pre_enter_settle_ms: u64,
 }
 
 /// How a Windows TUI reads keyboard input.
@@ -423,6 +420,7 @@ const QODER_HOOKS: &[&str] = &[
     "qoder-permissionrequest",
     "qoder-notification",
     "qoder-stop",
+    "qoder-stopfailure",
     "qoder-sessionend",
 ];
 
@@ -1302,6 +1300,7 @@ static QODER_RESUME_FLAGS: ArgFlags = ArgFlags {
 
 /// Grok (clap, which rejects a repeated singular flag). `--worktree` takes an optional value.
 static GROK_RESUME_FLAGS: ArgFlags = ArgFlags {
+    boolean: &["--always-approve"],
     value: &[
         "--model",
         "--rules",
@@ -1377,7 +1376,6 @@ pub static CLAUDE: IntegrationSpec = IntegrationSpec {
     pty: PtySpec {
         delivery_start_timeout_secs: 5,
         console_input: ConsoleInput::Vt,
-        pre_enter_settle_ms: 0,
     },
     // Set in Claude's Bash tool for the parent session. CHILD_SESSION turns
     // off transcript saving, which would break resume, fork and lineage.
@@ -1449,7 +1447,6 @@ pub static GEMINI: IntegrationSpec = IntegrationSpec {
     pty: PtySpec {
         delivery_start_timeout_secs: 60,
         console_input: ConsoleInput::Vt,
-        pre_enter_settle_ms: 0,
     },
     instance_state_env: &["GEMINI_PTY_INFO"],
     detection: DetectionSpec {
@@ -1512,7 +1509,6 @@ pub static CODEX: IntegrationSpec = IntegrationSpec {
     pty: PtySpec {
         delivery_start_timeout_secs: 5,
         console_input: ConsoleInput::Records,
-        pre_enter_settle_ms: 0,
     },
     instance_state_env: &["CODEX_EXEC_SERVER_URL"],
     detection: DetectionSpec {
@@ -1579,11 +1575,14 @@ pub static OPENCODE: IntegrationSpec = IntegrationSpec {
     tui_prefix: "opc ",
     adhoc_icon: None,
     released: true,
-    ready_patterns: &["ctrl+p commands"],
+    // The empty composer of the home screen. Unlike the shortcut hints, it does
+    // not depend on settings, keybinds or width, and it is gone while a draft or
+    // shell mode would swallow a typed wake. Sessions show no placeholder; there
+    // the plugin's bind proves readiness.
+    ready_patterns: &["Ask anything"],
     pty: PtySpec {
         delivery_start_timeout_secs: 5,
         console_input: ConsoleInput::Vt,
-        pre_enter_settle_ms: 0,
     },
     instance_state_env: &["OPENCODE_RUN_ID", "OPENCODE_PROCESS_ROLE"],
     detection: DetectionSpec {
@@ -1655,7 +1654,6 @@ pub static KILO: IntegrationSpec = IntegrationSpec {
     pty: PtySpec {
         delivery_start_timeout_secs: 5,
         console_input: ConsoleInput::Vt,
-        pre_enter_settle_ms: 0,
     },
     instance_state_env: &["KILO_DB", "KILO_RUN_ID", "KILO_PROCESS_ROLE"],
     detection: DetectionSpec {
@@ -1717,7 +1715,6 @@ pub static ANTIGRAVITY: IntegrationSpec = IntegrationSpec {
     pty: PtySpec {
         delivery_start_timeout_secs: 5,
         console_input: ConsoleInput::Vt,
-        pre_enter_settle_ms: 0,
     },
     instance_state_env: &["ANTIGRAVITY_EXECUTABLE_DATA_DIR", "GEMINI_PTY_INFO"],
     detection: DetectionSpec {
@@ -1789,7 +1786,6 @@ pub static CURSOR: IntegrationSpec = IntegrationSpec {
     pty: PtySpec {
         delivery_start_timeout_secs: 5,
         console_input: ConsoleInput::Vt,
-        pre_enter_settle_ms: 0,
     },
     instance_state_env: &[],
     detection: DetectionSpec {
@@ -1860,7 +1856,6 @@ pub static KIMI: IntegrationSpec = IntegrationSpec {
     pty: PtySpec {
         delivery_start_timeout_secs: 5,
         console_input: ConsoleInput::Vt,
-        pre_enter_settle_ms: 0,
     },
     instance_state_env: &[],
     detection: DetectionSpec {
@@ -1943,7 +1938,6 @@ pub static PI: IntegrationSpec = IntegrationSpec {
     pty: PtySpec {
         delivery_start_timeout_secs: 5,
         console_input: ConsoleInput::Vt,
-        pre_enter_settle_ms: 0,
     },
     instance_state_env: &[],
     detection: DetectionSpec {
@@ -2021,11 +2015,13 @@ pub static OMP: IntegrationSpec = IntegrationSpec {
     pty: PtySpec {
         delivery_start_timeout_secs: 5,
         console_input: ConsoleInput::Vt,
-        pre_enter_settle_ms: 0,
     },
     instance_state_env: &[],
     detection: DetectionSpec {
-        markers: &[EnvPredicate::equals("HCOM_OMP", "1")],
+        markers: &[
+            EnvPredicate::equals("OMPCODE", "1"),
+            EnvPredicate::equals("HCOM_OMP", "1"),
+        ],
         clear_for_child: &["PI_CODING_AGENT", "PI_CODING_AGENT_SESSION_DIR"],
     },
     hooks: HooksSpec {
@@ -2098,7 +2094,6 @@ pub static HERMES: IntegrationSpec = IntegrationSpec {
     pty: PtySpec {
         delivery_start_timeout_secs: 5,
         console_input: ConsoleInput::Vt,
-        pre_enter_settle_ms: 0,
     },
     instance_state_env: &[],
     detection: DetectionSpec {
@@ -2171,7 +2166,6 @@ pub static COPILOT: IntegrationSpec = IntegrationSpec {
     pty: PtySpec {
         delivery_start_timeout_secs: 60,
         console_input: ConsoleInput::Vt,
-        pre_enter_settle_ms: 0,
     },
     // hcom's per-launch delivery mode; a nested `hcom copilot` decides its own.
     instance_state_env: &["HCOM_COPILOT_EXT_DELIVERY"],
@@ -2232,9 +2226,6 @@ pub static QODER: IntegrationSpec = IntegrationSpec {
     pty: PtySpec {
         delivery_start_timeout_secs: 60,
         console_input: ConsoleInput::Vt,
-        // Qoder 1.1.65 submits the text twice when Enter follows it within a
-        // few tens of ms as a separate write; 100ms measured, plus margin.
-        pre_enter_settle_ms: 250,
     },
     // Qoder's own session env vars are read as input on a fresh start and are
     // instance-specific. `QODER_CONFIG_DIR` is deliberately not here: it is a
@@ -2306,7 +2297,6 @@ pub static VIBE: IntegrationSpec = IntegrationSpec {
     pty: PtySpec {
         delivery_start_timeout_secs: 30,
         console_input: ConsoleInput::Vt,
-        pre_enter_settle_ms: 0,
     },
     instance_state_env: &[],
     detection: DetectionSpec {
@@ -2376,7 +2366,6 @@ pub static GROK: IntegrationSpec = IntegrationSpec {
     pty: PtySpec {
         delivery_start_timeout_secs: 10,
         console_input: ConsoleInput::Vt,
-        pre_enter_settle_ms: 0,
     },
     // Session id is instance-specific and would corrupt a same-tool child launch.
     instance_state_env: &["GROK_SESSION_ID"],
@@ -2441,7 +2430,6 @@ pub static ADHOC: IntegrationSpec = IntegrationSpec {
     pty: PtySpec {
         delivery_start_timeout_secs: 60,
         console_input: ConsoleInput::Vt,
-        pre_enter_settle_ms: 0,
     },
     instance_state_env: &[],
     detection: DetectionSpec::NONE,

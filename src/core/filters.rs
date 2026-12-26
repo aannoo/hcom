@@ -431,7 +431,12 @@ pub fn build_sql_from_flags(filters: &FilterMap) -> Result<String, String> {
     }
 
     if let Some(values) = filters.get("reply_to") {
-        clauses.push(eq_or_in("msg_reply_to", values));
+        // A reply to a relayed message stores the origin's ID (`42:BOXE`); the
+        // number shown on this device is in `msg_reply_to_local`.
+        clauses.push(or_wrap(vec![
+            eq_or_in("msg_reply_to", values),
+            eq_or_in("CAST(msg_reply_to_local AS TEXT)", values),
+        ]));
     }
 
     // Life filters
