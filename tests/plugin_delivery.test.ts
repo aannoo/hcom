@@ -30,7 +30,7 @@ const failedStarts = new Set<string>();
 // The name hcom holds for the agent. RPCs for any other name are refused, as after `hcom start --as`.
 let agentName = "test";
 mock.module("node:child_process", {
-	namedExports: {
+	exports: {
 		spawn(_command: string, args: string[]) {
 			calls.push(args);
 			const child = Object.assign(new EventEmitter(), {

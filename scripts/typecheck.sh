@@ -50,7 +50,7 @@ elif [[ ! node_modules/.package-lock.json -nt package-lock.json \
   # when the manifests changed since the last install, which npm records in
   # node_modules/.package-lock.json.
   #
-  # CI enforces the pinned Node 22 runtime. Local typechecking can also run on a
+  # CI enforces the pinned Node 26 runtime. Local typechecking can also run on a
   # newer Node even when the user's global npm config enables engine-strict.
   npm ci --ignore-scripts --prefer-offline --engine-strict=false
 fi

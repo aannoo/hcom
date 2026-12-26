@@ -145,6 +145,8 @@ npm install \
   --cache "$CACHE" \
   --no-audit \
   --no-fund \
+  --no-update-notifier \
+  --allow-scripts=@anthropic-ai/claude-code \
   --fetch-retries 5 \
   --fetch-retry-mintimeout 20000 \
   --fetch-retry-maxtimeout 120000 \
