@@ -1,4 +1,5 @@
 use std::fs;
+use std::path::Path;
 
 use crate::db::HcomDb;
 use crate::paths::{ARCHIVE_DIR, FLAGS_DIR, LAUNCH_DIR, LOGS_DIR, hcom_dir};
@@ -152,7 +153,7 @@ pub(crate) fn reset_config() -> i32 {
     }
 }
 
-fn archive_config_files(base: &std::path::Path) -> std::io::Result<()> {
+fn archive_config_files(base: &Path) -> std::io::Result<()> {
     // Validate the whole set before moving anything. Never follow managed
     // symlinks into files outside the configuration directory.
     let mut files = Vec::new();
@@ -179,19 +180,41 @@ fn archive_config_files(base: &std::path::Path) -> std::io::Result<()> {
         return Err(std::io::Error::other("config archive is a symlink"));
     }
     crate::paths::ensure_private_directory(&dir)?;
+    move_config_files(base, &dir, &files)
+}
+
+fn move_config_files(base: &Path, dir: &Path, files: &[&str]) -> std::io::Result<()> {
     let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
-    for name in files {
+    let mut moved = Vec::new();
+    let result = files.iter().try_for_each(|&name| {
         // Reserve a distinct backup even for two resets in the same second.
         // Rename the file itself so a concurrent edit cannot be deleted after a copy.
         let backup = tempfile::Builder::new()
             .prefix(&format!("{name}.{timestamp}."))
-            .tempfile_in(&dir)?
+            .tempfile_in(dir)?
             .into_temp_path()
             .keep()?;
         if let Err(err) = fs::rename(base.join(name), &backup) {
             let _ = fs::remove_file(&backup);
             return Err(std::io::Error::new(err.kind(), format!("{name}: {err}")));
         }
+        moved.push((name, backup));
+        Ok(())
+    });
+    if let Err(err) = result {
+        for (name, backup) in moved.into_iter().rev() {
+            // Restore without overwriting a file another process has created.
+            // If the filesystem cannot link it back, keep the recoverable copy.
+            let path = backup.display();
+            if let Err(restore) = fs::hard_link(&backup, base.join(name)) {
+                eprintln!("Could not restore {name} from {path}: {restore}");
+            } else if let Err(cleanup) = fs::remove_file(&backup) {
+                eprintln!("Could not remove backup link {path}: {cleanup}");
+            }
+        }
+        return Err(err);
+    }
+    for (name, backup) in moved {
         println!(
             "Archived {name} to {}",
             shorten_path(&backup.to_string_lossy())
@@ -292,6 +315,22 @@ mod tests {
         let read = |name| fs::read_to_string(base.join(name)).unwrap();
         assert_eq!(read("config.toml"), "# config");
         assert_eq!(read("env"), "EXAMPLE=value");
+    }
+
+    #[test]
+    fn config_reset_restores_env_if_a_later_move_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        let archive = base.join("archive");
+        fs::create_dir(&archive).unwrap();
+        fs::write(base.join("env"), "EXAMPLE=value").unwrap();
+
+        // Simulate config.toml disappearing between validation and rename.
+        let err = move_config_files(base, &archive, &["env", "config.toml"]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        let env = fs::read_to_string(base.join("env")).unwrap();
+        assert_eq!(env, "EXAMPLE=value");
+        assert_eq!(fs::read_dir(archive).unwrap().count(), 0);
     }
 
     #[cfg(unix)]
