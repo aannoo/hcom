@@ -54,7 +54,7 @@ impl Theme {
         let color = |s: &str| parse_tui_color(s).map(|(r, g, b)| Color::Rgb(r, g, b));
         let (fg, bg) = match config.theme.as_str() {
             "light" => (
-                Some(Color::Rgb(38, 48, 76)),
+                Some(light_foreground(palette::FG)),
                 Some(Color::Rgb(247, 248, 252)),
             ),
             "dark" => (Some(palette::FG), Some(palette::BG)),
@@ -75,7 +75,10 @@ impl Theme {
         }
         for cell in &mut buffer.content {
             cell.fg = match cell.fg {
-                Color::Reset | palette::FG => self.fg.unwrap_or(cell.fg),
+                // Search matches use a paired foreground and background.
+                Color::Reset | palette::FG if cell.bg != palette::SEARCH_BG => {
+                    self.fg.unwrap_or(cell.fg)
+                }
                 fg if self.light => light_foreground(fg),
                 fg => fg,
             };
@@ -183,6 +186,7 @@ impl Theme {
 fn light_foreground(color: Color) -> Color {
     use Color::Rgb;
     match color {
+        palette::FG => Rgb(38, 48, 76),
         palette::FG_MID => Rgb(69, 80, 111),
         palette::FG_DIM => Rgb(85, 97, 124),
         palette::FG_DARK => Rgb(101, 112, 137),
