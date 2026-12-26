@@ -558,7 +558,7 @@ pub(crate) fn parse_opencode_sqlite_with_usage(
                 msg.data.get("cost").and_then(Value::as_f64),
                 msg.data
                     .get("modelID")
-                    .or_else(|| msg.data.get("model"))
+                    .or_else(|| msg.data.pointer("/model/id"))
                     .and_then(Value::as_str),
                 user_indices.len().checked_sub(1),
             );
@@ -1036,6 +1036,7 @@ mod tests {
         assert_eq!(first.exchanges[0].usage.unwrap().input, 10);
         let u = first.usage.unwrap();
         assert_eq!(u.context_tokens, Some(44));
+        assert_eq!(u.model.as_deref(), Some("oc"));
         assert_eq!(u.cost_usd, Some(0.25));
         assert_eq!(u.tokens.reasoning, Some(3));
         assert_eq!(u.tokens.output, 23);
@@ -1044,9 +1045,12 @@ mod tests {
             [json!({"text":"hello"}).to_string()],
         )
         .unwrap();
+        let mut v2_assistant: Value = serde_json::from_str(&assistant).unwrap();
+        v2_assistant.as_object_mut().unwrap().remove("modelID");
+        v2_assistant["model"] = json!({"id": "oc", "providerID": "p"});
         c.execute(
             "INSERT INTO session_message VALUES ('a','s','assistant',?1,2,1)",
-            [&assistant],
+            [v2_assistant.to_string()],
         )
         .unwrap();
         let migrated = parse_opencode_sqlite_with_usage(f.path(), "s").unwrap();
