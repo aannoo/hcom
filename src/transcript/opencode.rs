@@ -420,6 +420,28 @@ fn v2_block_to_part(block: &Value) -> Option<Value> {
     }
 }
 
+/// Kind and message of the error that ended an assistant message, such as a
+/// provider rejecting the request. OpenCode 2 stores `{type, message}`,
+/// OpenCode 1 and Kilo `{name, data: {message}}`.
+fn message_error(data: &Value) -> Option<(&str, &str)> {
+    let error = data.get("error").filter(|e| e.is_object())?;
+    let kind = error
+        .get("type")
+        .or_else(|| error.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    // An interrupt is the user's choice, not an error.
+    if matches!(kind, "aborted" | "MessageAbortedError") {
+        return None;
+    }
+    let message = error
+        .get("message")
+        .or_else(|| error.pointer("/data/message"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    Some((kind, truncate_str(message, 300)))
+}
+
 /// OpenCode 2: `session_message` rows whose `type` is the role and whose JSON
 /// `data` holds the body (`text` for user, see [`V2Parts`] for assistant).
 /// Other row types (system, synthetic, idle, switches) are not conversation.
@@ -623,6 +645,8 @@ pub(crate) fn parse_opencode_sqlite_with_usage(
         // First text part after the latest tool call.
         let mut final_part = 0;
         let mut tool_since_text = false;
+        // Error of the latest assistant message; a later message clears it.
+        let mut turn_error = None;
 
         for msg in &messages[(user_idx + 1)..next_user_idx] {
             if msg.role != "assistant" {
@@ -690,14 +714,25 @@ pub(crate) fn parse_opencode_sqlite_with_usage(
                     _ => {}
                 }
             }
+            turn_error = message_error(&msg.data);
+            if let Some((kind, message)) = turn_error {
+                errors.push(json!({"tool": kind, "content": message}));
+            }
         }
 
         position += 1;
         files.truncate(5);
 
-        let ended_on_error = tools.last().map(|t| t.is_error).unwrap_or(false);
-        let action =
+        let ended_on_error =
+            turn_error.is_some() || tools.last().map(|t| t.is_error).unwrap_or(false);
+        let mut action =
             finalize_action_text(&action_parts.join("\n"), &tools, &errors, ended_on_error);
+        if action_parts.is_empty()
+            && let Some((_, message)) = turn_error
+            && !message.is_empty()
+        {
+            action = format!("{action}: {message}");
+        }
 
         let final_text = if final_part == 0 {
             String::new()
@@ -953,6 +988,51 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn failed_turns_show_the_provider_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = v2_db(dir.path());
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"INSERT INTO session_v2 VALUES ('ses_e', 'errors', '/work');
+               INSERT INTO session_message VALUES
+                 ('e0', 'ses_e', 'user', 0, 1, '{"text":"rejected"}'),
+                 ('e1', 'ses_e', 'assistant', 1, 2,
+                  '{"content":[],"error":{"type":"provider.auth","message":"key missing"}}'),
+                 ('e2', 'ses_e', 'user', 2, 3, '{"text":"interrupted"}'),
+                 ('e3', 'ses_e', 'assistant', 3, 4,
+                  '{"content":[],"error":{"type":"aborted","message":"Step interrupted"}}'),
+                 ('e4', 'ses_e', 'user', 4, 5, '{"text":"recovered"}'),
+                 ('e5', 'ses_e', 'assistant', 5, 6,
+                  '{"content":[],"error":{"type":"provider.error","message":"overloaded"}}'),
+                 ('e6', 'ses_e', 'assistant', 6, 7, '{"content":[{"type":"text","text":"done"}]}');
+               INSERT INTO message VALUES
+                 ('u1', 'ses_v1', '{"role":"user"}', 1),
+                 ('a1', 'ses_v1', '{"role":"assistant","error":{"name":"APIError","data":{"message":"bad key"}}}', 2);
+               INSERT INTO part VALUES ('p1', 'u1', 'ses_v1', '{"type":"text","text":"hi"}', 1);"#,
+        )
+        .unwrap();
+        drop(conn);
+
+        let v2 = parse_opencode_sqlite(&db_path, "ses_e", 10).unwrap();
+        assert_eq!(v2[0].action, "(turn ended in error): key missing");
+        assert!(v2[0].ended_on_error);
+        assert_eq!(
+            v2[0].errors,
+            [json!({"tool": "provider.auth", "content": "key missing"})]
+        );
+        assert_eq!(v2[1].action, "(no response)");
+        assert!(!v2[1].ended_on_error);
+        assert!(v2[1].errors.is_empty());
+        assert_eq!(v2[2].action, "done");
+        assert!(!v2[2].ended_on_error);
+        assert_eq!(v2[2].errors.len(), 1);
+
+        let v1 = parse_opencode_sqlite(&db_path, "ses_v1", 10).unwrap();
+        assert_eq!(v1[0].action, "(turn ended in error): bad key");
+        assert_eq!(v1[0].errors[0]["tool"], "APIError");
     }
 
     #[test]
