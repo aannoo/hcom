@@ -56,6 +56,10 @@ use super::{DeliveryState, LaunchOutcome, TitleWake, ToolConfig, log_info, log_w
 
 const POLL: Duration = Duration::from_millis(100);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long hcom lets Grok's TUI open a session before connecting regardless,
+/// e.g. while a login screen is up. Leaves the rest of `SETUP_TIMEOUT` for the
+/// handshake.
+const TUI_FIRST_WAIT: Duration = Duration::from_secs(10);
 const RECONNECT_MAX: Duration = Duration::from_secs(30);
 /// Fast roster poll interval: until the TUI has a session (e.g. its
 /// `--resume` picker is still open), and for a while after a hint that it
@@ -254,12 +258,8 @@ struct Client {
 }
 
 impl Client {
-    fn connect(
-        launch: &Launch,
-        cwd: &str,
-        running: &AtomicBool,
-        deadline: Instant,
-    ) -> Result<Self> {
+    /// Start the bridge process, before any handshake.
+    fn start(launch: &Launch, cwd: &str) -> Result<Self> {
         let mut command = Command::new(&launch.command);
         command
             .args(&launch.prefix)
@@ -315,12 +315,22 @@ impl Client {
             }
             let _ = sender.send(Event::Closed("Grok ACP client exited".into()));
         });
-        let mut client = Self {
+        Ok(Self {
             child,
             input,
             events,
             next_id: 0,
-        };
+        })
+    }
+
+    fn connect(
+        launch: &Launch,
+        cwd: &str,
+        running: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<Self> {
+        let mut client = Self::start(launch, cwd)?;
+        client.wait_for_tui(running, Instant::now() + TUI_FIRST_WAIT)?;
         let init = client.request(
             "initialize",
             json!({
@@ -343,6 +353,33 @@ impl Client {
         }
         log_info("native", "grok.acp.connected", "");
         Ok(client)
+    }
+
+    /// Wait until Grok's own TUI has initialized the leader.
+    ///
+    /// The leader keeps the settings of whichever client initializes it first,
+    /// and starts every session with them: `--rules` (hcom's bootstrap), a
+    /// system prompt override, capabilities. Were hcom first, the TUI's would be
+    /// silently dropped. Listing sessions needs no `initialize`, and only an
+    /// initialized client can open the resident session this waits for.
+    fn wait_for_tui(&mut self, running: &AtomicBool, until: Instant) -> Result<()> {
+        while running.load(Ordering::Acquire) && Instant::now() < until {
+            let result = match self.request("_x.ai/sessions/list", json!({}), running, until) {
+                Ok(result) => result,
+                // No answer in time: connect without the TUI rather than not at all.
+                Err(_) if Instant::now() >= until => break,
+                Err(error) => return Err(error),
+            };
+            if roster_sessions(&result)
+                .iter()
+                .any(|session| session["resident"] == true)
+            {
+                return Ok(());
+            }
+            std::thread::sleep(POLL);
+        }
+        log_warn("native", "grok.acp.no_tui_session", "");
+        Ok(())
     }
 
     fn send(&mut self, method: &str, params: Value) -> Result<u64> {
@@ -2276,6 +2313,65 @@ while IFS= read -r line; do
   esac
 done
 "#;
+
+    /// A stand-in for the bridge process, running `script`.
+    #[cfg(unix)]
+    fn fake_bridge(script: &str) -> (tempfile::TempDir, Launch) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = dir.path().join("grok");
+        std::fs::write(&bridge, script).unwrap();
+        std::fs::set_permissions(&bridge, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let launch = Launch {
+            command: bridge.to_string_lossy().into_owned(),
+            prefix: Vec::new(),
+            socket: dir.path().join("s").to_string_lossy().into_owned(),
+            no_subagents: false,
+        };
+        (dir, launch)
+    }
+
+    /// The leader starts every session with the settings of its first client, so
+    /// hcom must not initialize before the TUI has a session open.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial] // the script needs PATH
+    fn connects_only_after_the_tui_opened_a_session() {
+        const BRIDGE: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *sessions/list*)
+      echo list >> "$dir/log"
+      resident=false
+      [ "$(grep -c list "$dir/log")" -ge 3 ] && resident=true
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"result\":{\"sessions\":[{\"sessionId\":\"s1\",\"resident\":$resident}]}}}" ;;
+    *'"method":"initialize"'*)
+      echo initialize >> "$dir/log"
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+  esac
+done
+"#;
+        let (dir, launch) = fake_bridge(BRIDGE);
+        let cwd = dir.path().to_string_lossy();
+        let running = AtomicBool::new(true);
+        Client::connect(&launch, &cwd, &running, Instant::now() + SETUP_TIMEOUT).unwrap();
+        let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+        assert_eq!(log, "list\nlist\nlist\ninitialize\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial] // the script needs PATH
+    fn an_unanswered_session_list_does_not_fail_the_connection() {
+        let (dir, launch) = fake_bridge("#!/bin/sh\ncat > /dev/null\n");
+        let mut client = Client::start(&launch, &dir.path().to_string_lossy()).unwrap();
+        let until = Instant::now() + Duration::from_millis(300);
+        client
+            .wait_for_tui(&AtomicBool::new(true), until)
+            .expect("falls back to connecting without the TUI");
+    }
 
     /// Runs one delivery through the fake bridge with the given flag files
     /// until the batch is acked or 30 s pass. Returns whether it was acked,

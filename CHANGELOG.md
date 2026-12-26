@@ -12,6 +12,7 @@ UTC release dates from [PyPI](https://pypi.org/project/hcom/#history).
 - Added `hcom send --no-wake`. An idle agent isn't woken and reads the message on its next turn or tool call; `hcom list` shows it as held [#204](https://github.com/aannoo/hcom/issues/204).
 - Added `hcom config wake on|off|<intents>` to choose which messages wake idle agents, e.g. `hcom config wake request,ack`. The rest wait for the agent's next turn or tool call. A change applies to running agents and wakes those with messages it now allows.
 - Added `hcom send --file -` to read a message from stdin.
+- Added the model and context usage of Grok agents to `hcom list <name> --json`.
 
 ### Changed
 
@@ -29,6 +30,8 @@ UTC release dates from [PyPI](https://pypi.org/project/hcom/#history).
 ### Fixed
 
 - Fixed Antigravity repeating hcom's instructions before every model call, which added about 1,400 tokens to the context each time. They are now sent once, and again after a compaction.
+- Fixed most Grok agents starting without hcom's instructions or your `--rules` and `--system-prompt` settings. Sessions started without them stay that way when resumed; start a new agent.
+- Fixed forks of a Grok agent sending messages under the original agent's name.
 - Fixed the first `hcom send` of an Antigravity agent failing in Antigravity's sandbox. With `auto_approve` on, hcom adds a rule to Antigravity's settings that lets it write to `~/.hcom`.
 - Fixed Antigravity and Kimi asking whether to trust the folder with `auto_trust_workspace` on.
 - Fixed Antigravity transcripts missing tool calls, results, model and token usage, and showing Antigravity's own metadata as part of the prompt.

@@ -19,9 +19,9 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::shared::{
-    Exchange, TokenUsage, ToolUse, Transcript, UsageCollector, capture_tool_output, display_path,
-    final_segment, finalize_action_text, normalize_tool_name, read_file_lossy, tool_input_file,
-    truncate_str,
+    Exchange, SessionUsage, TokenUsage, ToolUse, Transcript, UsageCollector, capture_tool_output,
+    display_path, final_segment, finalize_action_text, normalize_tool_name, read_file_lossy,
+    tool_input_file, truncate_str,
 };
 
 /// `$GROK_HOME` if set, else `~/.grok`.
@@ -353,7 +353,34 @@ pub(crate) fn parse_grok_updates_jsonl_with_usage(
     if cost_unknown && let Some(usage) = transcript.usage.as_mut() {
         usage.cost_usd = None;
     }
+    if let Some(usage) = transcript.usage.as_mut() {
+        add_session_signals(path, usage);
+    }
     Ok(transcript)
+}
+
+/// Model and context from the session's `signals.json`; the updates log records
+/// only token counts.
+fn add_session_signals(updates: &Path, usage: &mut SessionUsage) {
+    let Some(signals) = std::fs::read(updates.with_file_name("signals.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    else {
+        return;
+    };
+    let count = |key: &str| signals.get(key).and_then(Value::as_u64).filter(|n| *n > 0);
+    if usage.context_tokens.is_none() {
+        usage.context_tokens = count("contextTokensUsed");
+    }
+    if usage.context_window.is_none() {
+        usage.context_window = count("contextWindowTokens");
+    }
+    if usage.model.is_none() {
+        usage.model = signals
+            .get("primaryModelId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+    }
 }
 
 #[cfg(test)]
@@ -505,6 +532,32 @@ mod tests {
             home.path().join("sessions/%2Fa%20b/s2/updates.jsonl")
         );
     }
+    #[test]
+    fn model_and_context_come_from_session_signals() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("updates.jsonl");
+        let update = json!({"params": {"update": {"sessionUpdate": "turn_completed",
+            "usage": {"inputTokens": 100, "outputTokens": 9}}}});
+        std::fs::write(&path, update.to_string()).unwrap();
+        let usage = || {
+            parse_grok_updates_jsonl_with_usage(&path, false)
+                .unwrap()
+                .usage
+                .unwrap()
+        };
+        assert_eq!((usage().model, usage().context_window), (None, None));
+
+        std::fs::write(
+            dir.path().join("signals.json"),
+            r#"{"contextTokensUsed":18135,"contextWindowTokens":200000,"primaryModelId":"openrouter/free"}"#,
+        )
+        .unwrap();
+        let usage = usage();
+        assert_eq!(usage.model.as_deref(), Some("openrouter/free"));
+        assert_eq!(usage.context_tokens, Some(18135));
+        assert_eq!(usage.context_window, Some(200000));
+    }
+
     #[test]
     fn normalizes_turn_usage_and_checks_cost_completeness() {
         let f = tempfile::NamedTempFile::new().unwrap();

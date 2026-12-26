@@ -921,10 +921,13 @@ fn build_resume_prompts(input: ResumePromptInput<'_>) -> (Option<String>, Option
         custom_initial_prompt,
     } = input;
 
-    // Codex and Qoder fork identity resets belong in the initial prompt.
-    // Qoder must preserve its saved system prompt across resume/fork.
+    // These tools' forks learn their new name from the initial prompt. Qoder must
+    // preserve its saved system prompt across resume/fork, and Grok keeps the
+    // parent's, old name included, whatever `--rules` the fork is given.
     // Adoption-fork has no prior hcom identity, so normal bootstrap handles it.
-    let initial_prompt = if fork && matches!(tool, Tool::Codex | Tool::Qoder) && !is_adoption {
+    let resets_identity =
+        fork && matches!(tool, Tool::Codex | Tool::Qoder | Tool::Grok) && !is_adoption;
+    let initial_prompt = if resets_identity {
         let child_name = child_name.expect("tracked fork child name should be available");
         let child_display = effective_tag
             .map(|tag| format!("{tag}-{child_name}"))
@@ -969,9 +972,8 @@ fn build_resume_prompts(input: ResumePromptInput<'_>) -> (Option<String>, Option
         (None, _) => None,
     };
 
-    // Codex tracked-instance fork uses initial_prompt for an identity reset;
-    // don't dilute it with a reply-handoff suffix. Adoption-fork has no reset.
-    let append_reply_handoff = !(fork && matches!(tool, Tool::Codex | Tool::Qoder) && !is_adoption);
+    // Don't dilute an identity reset with a reply-handoff suffix.
+    let append_reply_handoff = !resets_identity;
     (system_prompt, initial_prompt, append_reply_handoff)
 }
 
@@ -3679,6 +3681,27 @@ mod tests {
                 .as_deref()
                 .unwrap_or("")
                 .contains(&format!("Your hcom name is {reserved_name}."))
+        );
+    }
+
+    /// Grok keeps the parent's system prompt in a fork, and the parent's name with it.
+    #[test]
+    fn a_grok_fork_learns_its_name_from_the_initial_prompt() {
+        let db = test_db();
+        let mut data = serde_json::Map::new();
+        data.insert("session_id".into(), json!("session-123"));
+        data.insert("tool".into(), json!("grok"));
+        data.insert("status".into(), json!("listening"));
+        data.insert("created_at".into(), json!(1.0));
+        db.save_instance_named("luna", &data).unwrap();
+
+        let plan = prepare_resume_plan(&db, "luna", true, &[], &GlobalFlags::default()).unwrap();
+        let launch = prepare_launch_for_execution(&db, &plan).unwrap();
+        let name = launch.name.as_deref().expect("reserved name");
+        let prompt = launch.initial_prompt.as_deref().unwrap_or("");
+        assert!(
+            prompt.contains(&format!("Your hcom name is {name}.")),
+            "{prompt}"
         );
     }
 
