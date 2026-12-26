@@ -2206,9 +2206,10 @@ pub static COPILOT: IntegrationSpec = IntegrationSpec {
         notes: &[],
     },
     status_detail: StatusDetailSpec {
-        bash: &["bash", "powershell"],
-        file: &["create", "edit", "apply_patch"],
-        delegate: &["task"],
+        // PascalCase hook events, which hcom registers, report Claude tool names.
+        bash: &["Bash"],
+        file: &["Write", "Edit"],
+        delegate: &["Agent"],
     },
 };
 

@@ -29,6 +29,7 @@ pub fn extract_tool_detail(tool: &str, tool_name: &str, tool_input: &serde_json:
             .get("file_path")
             .or_else(|| tool_input.get("filePath")) // opencode/kilo
             .or_else(|| tool_input.get("notebook_path")) // claude NotebookEdit
+            .or_else(|| tool_input.get("Path")) // antigravity
             .or_else(|| tool_input.get("TargetFile")) // antigravity
             .or_else(|| tool_input.get("path")) // cursor/copilot
             .and_then(|v| v.as_str())
@@ -51,12 +52,14 @@ pub fn extract_tool_detail(tool: &str, tool_name: &str, tool_input: &serde_json:
 }
 
 /// Files an `apply_patch` envelope writes, in order. Codex passes the patch as
-/// `{"command": patch}`, OpenCode/Kilo as `{"patchText": patch}`.
+/// `{"command": patch}`, OpenCode/Kilo as `{"patchText": patch}`, Copilot as the
+/// bare patch.
 pub fn patch_files(tool_input: &serde_json::Value) -> Vec<&str> {
     let Some(patch) = tool_input
         .get("command")
         .or_else(|| tool_input.get("patchText"))
-        .and_then(|v| v.as_str())
+        .unwrap_or(tool_input)
+        .as_str()
     else {
         return Vec::new();
     };
@@ -200,6 +203,15 @@ mod tests {
     }
 
     #[test]
+    fn test_extract_tool_detail_antigravity_path() {
+        let write = serde_json::json!({"Path": "/work/a.txt", "Content": "ok"});
+        for tool_name in ["write_file", "edit_file"] {
+            let detail = extract_tool_detail("antigravity", tool_name, &write);
+            assert_eq!(detail, "/work/a.txt", "{tool_name}");
+        }
+    }
+
+    #[test]
     fn test_extract_tool_detail_antigravity_file() {
         let input = serde_json::json!({"TargetFile": "/src/main.rs"});
         assert_eq!(
@@ -321,40 +333,21 @@ mod tests {
         assert_eq!(extract_tool_detail("cursor", "Edit", &edit), "");
     }
 
+    /// PascalCase hook events, which hcom registers, report Claude's tool names.
     #[test]
     fn test_extract_tool_detail_copilot() {
-        // Shell (bash/powershell) → command field.
+        let detail = |name: &str, input| extract_tool_detail("copilot", name, &input);
         let shell = serde_json::json!({"command": "cargo build"});
-        assert_eq!(
-            extract_tool_detail("copilot", "bash", &shell),
-            "cargo build"
-        );
-        assert_eq!(
-            extract_tool_detail("copilot", "powershell", &shell),
-            "cargo build"
-        );
-        // File tools (create/edit/apply_patch) → `path` field (copilot uses `path`).
-        let edit = serde_json::json!({"path": "/src/main.rs"});
-        assert_eq!(
-            extract_tool_detail("copilot", "edit", &edit),
-            "/src/main.rs"
-        );
-        assert_eq!(
-            extract_tool_detail("copilot", "create", &edit),
-            "/src/main.rs"
-        );
-        assert_eq!(
-            extract_tool_detail("copilot", "apply_patch", &edit),
-            "/src/main.rs"
-        );
-        // Delegate (task) → prompt field.
+        assert_eq!(detail("Bash", shell.clone()), "cargo build");
+        let file = serde_json::json!({"path": "/src/main.rs"});
+        assert_eq!(detail("Edit", file.clone()), "/src/main.rs");
+        assert_eq!(detail("Write", file), "/src/main.rs");
+        // apply_patch's input is the bare patch text.
+        let patch = "*** Begin Patch\n*** Add File: a.txt\n+ok\n*** End Patch\n";
+        assert_eq!(detail("Edit", serde_json::json!(patch)), "a.txt");
         let task = serde_json::json!({"prompt": "explore the codebase"});
-        assert_eq!(
-            extract_tool_detail("copilot", "task", &task),
-            "explore the codebase"
-        );
-        // Claude-style names are never emitted by copilot → no detail.
-        assert_eq!(extract_tool_detail("copilot", "Bash", &shell), "");
+        assert_eq!(detail("Agent", task), "explore the codebase");
+        assert_eq!(detail("bash", shell), "");
     }
 
     #[test]

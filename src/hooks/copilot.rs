@@ -662,6 +662,7 @@ fn handle_permissionrequest(_db: &HcomDb, _ctx: &HcomContext, payload: &HookPayl
         .or_else(|| payload.tool_input.get("script"))
         .and_then(Value::as_str)
         .unwrap_or("");
+    // This event keeps Copilot's own tool names; PreToolUse sends Claude's.
     // POSIX shells only: the check parses POSIX quoting, and PowerShell
     // reads a backslash-escaped `;` as a statement separator.
     if (payload.tool_name == "bash" || (payload.tool_name == "shell" && !cfg!(windows)))
@@ -1299,6 +1300,31 @@ mod tests {
 
         end("resumed-sid");
         assert!(db.get_instance_full("memo").unwrap().is_none());
+    }
+
+    /// Payloads as Copilot 1.0.129 sends them: `PermissionRequest` in camelCase
+    /// with its own tool names, unlike `PreToolUse`.
+    #[test]
+    fn permission_request_approves_only_hcom_commands() {
+        let (_dir, db, ctx, _) = ext_test_db();
+        let approved = |tool: &str, input: Value| {
+            let payload = HookPayload::from_copilot_native(
+                "PermissionRequest",
+                json!({"hookName": "permissionRequest", "sessionId": "s", "toolName": tool,
+                       "toolInput": input, "permissionSuggestions": []}),
+            );
+            handle_permissionrequest(&db, &ctx, &payload)["behavior"] == "allow"
+        };
+        assert!(approved(
+            "bash",
+            json!({"command": "hcom send @luna -- hi"})
+        ));
+        assert!(!approved("bash", json!({"command": "hcom list; rm -rf x"})));
+        assert!(!approved("bash", json!({"command": "ls"})));
+        assert!(!approved(
+            "edit",
+            json!({"file_path": "/work/a.txt", "diff": ""})
+        ));
     }
 
     #[test]

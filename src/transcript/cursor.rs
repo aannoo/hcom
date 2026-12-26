@@ -17,7 +17,8 @@
 //! - **No timestamps, no `sessionId`/`cwd`, no `id` on tool_use blocks.**
 //! - **Tool outputs are not recorded** (no `tool_result` blocks), so error
 //!   detection has nothing to read — every tool use is reported non-error.
-//! - User prompts are wrapped in `<user_query>…</user_query>`; we unwrap it.
+//! - User prompts are wrapped in `<user_query>…</user_query>`, after a
+//!   `<timestamp>…</timestamp>` block; we keep only the prompt.
 
 use std::path::Path;
 
@@ -44,17 +45,16 @@ fn normalize_cursor_tool(name: &str) -> &str {
     }
 }
 
-/// Strip cursor's `<user_query>…</user_query>` wrapper from a user prompt,
-/// returning the inner text trimmed. Leaves unwrapped text untouched.
+/// The prompt inside cursor's `<user_query>…</user_query>`, without the
+/// `<timestamp>` block (and any other context) written before it. Text without
+/// the wrapper is returned as is.
 fn unwrap_user_query(text: &str) -> String {
     let trimmed = text.trim();
-    if let Some(inner) = trimmed
-        .strip_prefix("<user_query>")
-        .and_then(|s| s.strip_suffix("</user_query>"))
-    {
-        return inner.trim().to_string();
-    }
-    trimmed.to_string()
+    trimmed
+        .strip_suffix("</user_query>")
+        .and_then(|s| s.split_once("<user_query>"))
+        .map_or(trimmed, |(_, query)| query.trim())
+        .to_string()
 }
 
 /// Join the text blocks of a `message.content` array, skipping non-text blocks
@@ -287,7 +287,7 @@ mod tests {
     fn parses_user_query_unwrap_and_tool_use() {
         let (_d, path) = write_jsonl(&[
             json!({"role": "user", "message": {"content": [
-                {"type": "text", "text": "<user_query>\nfix the parser\n</user_query>"}
+                {"type": "text", "text": "<timestamp>Saturday, Dec 26, 2026, 4:09 PM (UTC)</timestamp>\n<user_query>\nfix the parser\n</user_query>"}
             ]}}),
             json!({"role": "assistant", "message": {"content": [
                 {"type": "text", "text": "On it."},

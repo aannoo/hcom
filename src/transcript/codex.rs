@@ -7,10 +7,10 @@ use serde_json::{Value, json};
 use super::shared::{
     Exchange, TokenUsage, ToolUse, Transcript, UsageCollector, capture_tool_output, codex_is_error,
     collapse_codex_duplicate_exchanges, dedup_sorted_capped, display_path,
-    extract_codex_event_message_text, extract_text_content, final_segment, finalize_action_text,
-    is_codex_system_injected_user_text, is_no_response_action, normalize_tool_name,
-    read_file_lossy, same_trimmed_text, token_counter, tool_call_detail, tool_input_file,
-    truncate_str,
+    extract_codex_event_message_text, extract_content_text, extract_text_content, final_segment,
+    finalize_action_text, is_codex_system_injected_user_text, is_no_response_action,
+    normalize_tool_name, read_file_lossy, same_trimmed_text, token_counter, tool_call_detail,
+    tool_input_file, truncate_str,
 };
 
 /// Extract plain text from a `function_call_output.output` value.
@@ -123,6 +123,60 @@ fn codex_tokens(raw: &Value) -> TokenUsage {
     }
 }
 
+/// The tool call in an `item_completed` event, the files it changed and its output.
+fn codex_item_tool(item: &Value, cwd: Option<&str>) -> Option<(ToolUse, Vec<String>, String)> {
+    let text = |key: &str| item.get(key).and_then(Value::as_str).unwrap_or("");
+    let failed = matches!(text("status"), "failed" | "declined");
+    let mut files = Vec::new();
+    let (name, command, output) = match text("type") {
+        "CommandExecution" => {
+            let argv: Vec<&str> = item["command"]
+                .as_array()?
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            // `[shell, "-lc", script]`: the script is the command.
+            let command = match argv.as_slice() {
+                [_, flag, script] if flag.starts_with('-') => script.to_string(),
+                _ => argv.join(" "),
+            };
+            ("Bash", Some(command), text("aggregated_output").to_string())
+        }
+        "FileChange" => {
+            files.extend(
+                item["changes"]
+                    .as_object()?
+                    .keys()
+                    .map(|file| display_path(file, cwd)),
+            );
+            let output = [text("stdout"), text("stderr")].concat();
+            ("Edit", None, output)
+        }
+        "McpToolCall" => {
+            let output = extract_content_text(item.pointer("/result/content"));
+            (text("tool"), None, output)
+        }
+        "Extension" if text("kind") == "web.search" => {
+            ("WebSearch", Some(text("query").to_string()), String::new())
+        }
+        _ => return None,
+    };
+    let is_error = failed
+        || item
+            .get("exit_code")
+            .and_then(Value::as_i64)
+            .is_some_and(|code| code != 0)
+        || item.pointer("/result/isError").and_then(Value::as_bool) == Some(true);
+    let tool = ToolUse {
+        name: name.to_string(),
+        is_error,
+        file: files.first().cloned(),
+        command,
+        output: capture_tool_output(&output),
+    };
+    Some((tool, files, output))
+}
+
 /// Parse Codex JSONL transcript.
 /// Handles both response_item (older) and event_msg (newer) formats.
 #[cfg(test)]
@@ -147,6 +201,8 @@ pub(crate) fn parse_codex_jsonl_with_usage(
     let mut call_outputs: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
     let mut parsed_lines: Vec<Value> = Vec::new();
+    // Calls the model made directly. Their `item_completed` event has the same id.
+    let mut direct_calls: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for entry in entries {
         let payload = entry.get("payload").cloned().unwrap_or(entry.clone());
@@ -159,6 +215,11 @@ pub(crate) fn parse_codex_jsonl_with_usage(
                 .to_string();
             let output = codex_output_text(payload.get("output"));
             call_outputs.insert(call_id, output);
+        }
+        if payload_type == "function_call"
+            && let Some(call_id) = payload.get("call_id").and_then(Value::as_str)
+        {
+            direct_calls.insert(call_id.to_string());
         }
         parsed_lines.push(entry);
     }
@@ -466,6 +527,32 @@ pub(crate) fn parse_codex_jsonl_with_usage(
                         current_assistant_chunks.push(text);
                     }
                 }
+                // Code mode wraps every tool in one `exec` script; what ran is only
+                // recorded here. Also covers freeform `apply_patch` calls.
+                "item_completed" => {
+                    let item = &payload["item"];
+                    let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+                    if direct_calls.contains(id) {
+                        continue;
+                    }
+                    let Some((tool, files, output)) = codex_item_tool(item, cwd.as_deref()) else {
+                        continue;
+                    };
+                    tool_since_text = true;
+                    for file in files {
+                        if !current_files.contains(&file) {
+                            current_files.push(file);
+                        }
+                    }
+                    current_last_was_error = tool.is_error;
+                    if tool.is_error {
+                        current_errors.push(json!({
+                            "tool": tool.name,
+                            "content": truncate_str(&output, 300),
+                        }));
+                    }
+                    current_tools.push(tool);
+                }
                 _ => {} // token_count, agent_reasoning, etc — skip
             }
         }
@@ -683,6 +770,61 @@ mod tests {
         );
         assert_eq!(exchanges[1].user, "event only user");
         assert_eq!(exchanges[1].action, "event only assistant");
+    }
+
+    /// Code mode (Codex >= 0.161): the model calls `exec` with a script, and the
+    /// commands and edits it made appear only as `item_completed` events. A
+    /// direct call has both, under one id, and must not be listed twice.
+    #[test]
+    fn code_mode_tools_come_from_completed_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        let item = |item: Value| json!({"type": "event_msg", "payload": {"type": "item_completed", "item": item}});
+        let lines = [
+            json!({"type": "session_meta", "payload": {"cwd": "/work"}}),
+            json!({"type": "response_item", "payload": {"type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": "go"}]}}),
+            json!({"type": "response_item", "payload": {"type": "custom_tool_call", "name": "exec",
+                "call_id": "call_1", "input": "await tools.exec_command({cmd:\"ls\"})"}}),
+            item(
+                json!({"type": "CommandExecution", "id": "exec-1", "status": "completed",
+                "command": ["/bin/zsh", "-lc", "ls"], "aggregated_output": "a.txt\n", "exit_code": 0}),
+            ),
+            item(
+                json!({"type": "FileChange", "id": "exec-2", "status": "completed",
+                "changes": {"/work/b.txt": {"type": "add", "content": "ok"}}, "stdout": "Success.", "stderr": ""}),
+            ),
+            json!({"type": "response_item", "payload": {"type": "function_call", "name": "exec_command",
+                "call_id": "call_2", "arguments": "{}"}}),
+            item(
+                json!({"type": "CommandExecution", "id": "call_2", "status": "completed",
+                "command": ["/bin/zsh", "-lc", "pwd"], "aggregated_output": "/work", "exit_code": 0}),
+            ),
+            item(
+                json!({"type": "CommandExecution", "id": "exec-3", "status": "failed",
+                "command": ["/bin/zsh", "-lc", "false"], "aggregated_output": "boom", "exit_code": 1}),
+            ),
+        ];
+        let body: Vec<String> = lines.iter().map(Value::to_string).collect();
+        fs::write(&path, body.join("\n")).unwrap();
+
+        let exchanges = parse_codex_jsonl(&path, 10, true).unwrap();
+        let tools: Vec<_> = exchanges[0]
+            .tools
+            .iter()
+            .map(|t| (t.name.as_str(), t.command.as_deref(), t.is_error))
+            .collect();
+        assert_eq!(
+            tools,
+            [
+                ("Bash", Some("ls"), false),
+                ("Edit", None, false),
+                ("exec_command", None, false),
+                ("Bash", Some("false"), true),
+            ]
+        );
+        assert_eq!(exchanges[0].files, ["b.txt"]);
+        assert!(exchanges[0].ended_on_error);
     }
 
     #[test]

@@ -253,6 +253,18 @@ pub(crate) fn parse_copilot_jsonl_with_usage(
                     .unwrap_or("")
                     .to_string();
                 if let Some(&idx) = call_index.get(id) {
+                    // A patch call names its files only here.
+                    for path in data
+                        .get("fileEdits")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|edit| edit.get("path")?.as_str())
+                    {
+                        let file = display_path(path, None);
+                        current_tools[idx].file.get_or_insert_with(|| file.clone());
+                        current_files.push(file);
+                    }
                     current_tools[idx].is_error = !success;
                     current_tools[idx].output = capture_tool_output(&output);
                     if !success {
@@ -291,6 +303,26 @@ pub(crate) fn parse_copilot_jsonl_with_usage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `apply_patch` takes its input as text; the files are in the result.
+    #[test]
+    fn patch_files_come_from_the_result() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let lines = [
+            json!({"type": "user.message", "data": {"text": "go"}}),
+            json!({"type": "tool.execution_start", "data": {"toolCallId": "c", "toolName": "apply_patch",
+                "arguments": "*** Begin Patch\n*** Add File: a.txt\n+ok\n*** End Patch\n"}}),
+            json!({"type": "tool.execution_complete", "data": {"toolCallId": "c", "success": true,
+                "fileEdits": [{"path": "/work/a.txt", "kind": "create"}, {"path": "/work/b.txt", "kind": "edit"}],
+                "result": {"content": "Added"}}}),
+        ];
+        let body: Vec<String> = lines.iter().map(Value::to_string).collect();
+        std::fs::write(file.path(), body.join("\n")).unwrap();
+
+        let exchanges = parse_copilot_jsonl(file.path(), 10, false).unwrap();
+        assert_eq!(exchanges[0].files, ["/work/a.txt", "/work/b.txt"]);
+        assert_eq!(exchanges[0].tools[0].file.as_deref(), Some("/work/a.txt"));
+    }
 
     #[test]
     fn parses_basic_copilot_events_jsonl() {
