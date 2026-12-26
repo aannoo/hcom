@@ -1367,7 +1367,8 @@ fn command_help_raw(name: &str) -> String {
         let blurb = format!(
             "Creates a new agent that continues from the forked session.\n\
              Supported tools: {}.\n\
-             Remote fork (`:<device>`) requires --dir to pin the target cwd.",
+             Remote fork (`:<device>`) requires --dir to pin the target cwd.\n\
+             A Codex fork runs in its parent's directory; Codex accepts no other.",
             forkable_tool_names().replace('/', ", ")
         );
         let see_also = "hcom r <target>                   Resume a stopped agent";
