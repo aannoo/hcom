@@ -179,8 +179,10 @@ fn apply_isolated_env_ctx(
         // Windows PowerShell and cmd are OS components, not user state.
         // Clearing SystemRoot/WINDIR can make powershell.exe fail before it
         // reads the generated runner; PATHEXT/COMSPEC are required for npm
-        // .cmd shims. Keep user-writable profile/temp locations isolated.
-        for key in ["SystemRoot", "WINDIR", "COMSPEC", "PATHEXT"] {
+        // .cmd shims. Without PSModulePath, PowerShell scans every installed
+        // module on each launch (12-22 s on GitHub's runners).
+        // Keep user-writable profile/temp locations isolated.
+        for key in ["SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "PSModulePath"] {
             if let Some(value) = std::env::var_os(key) {
                 command.env(key, value);
             }
@@ -364,6 +366,12 @@ impl Hcom {
         ] {
             fs::create_dir_all(dir)
                 .unwrap_or_else(|e| panic!("create isolated directory {}: {e}", dir.display()));
+        }
+        // Windows reports no local data folder unless it exists, and hcom then
+        // falls back from its bundled ConPTY to the inbox one.
+        #[cfg(windows)]
+        for dir in ["AppData/Local", "AppData/Roaming"] {
+            fs::create_dir_all(home.join(dir)).expect("create isolated AppData");
         }
         // A fresh empty update flag means "checked just now, nothing newer", so
         // no command spawns the detached GitHub check, which outlives the

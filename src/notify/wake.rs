@@ -215,7 +215,6 @@ mod tests {
     use std::io::ErrorKind;
     use std::net::TcpListener;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
     /// Bind a non-blocking listener on an OS-assigned localhost port.
@@ -244,14 +243,7 @@ mod tests {
     }
 
     fn temp_db_path(tag: &str) -> PathBuf {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
-            "hcom_wake_test_{}_{}_{}.db",
-            std::process::id(),
-            id,
-            tag
-        ))
+        crate::hooks::test_helpers::test_dir().join(format!("{tag}.db"))
     }
 
     fn open_db_with_endpoints(path: &std::path::Path) -> HcomDb {
@@ -290,7 +282,6 @@ mod tests {
         assert!(db.has_notify_endpoint_kind("live", "launch_wait"));
         assert!(await_connect(&live, Duration::from_millis(500)));
         assert!(!await_connect(&unrelated, Duration::from_millis(50)));
-        let _ = std::fs::remove_file(db_path);
     }
 
     #[test]
@@ -353,7 +344,6 @@ mod tests {
             wake_launch_waiters(&db, Some("new-batch"));
             assert!(!db.has_notify_endpoint_kind(&reused, "launch_wait"));
         }
-        let _ = std::fs::remove_file(db_path);
     }
 
     #[test]
@@ -370,7 +360,6 @@ mod tests {
         assert!(await_connect(&delivery, Duration::from_millis(500)));
         assert!(!crate::sys::net::wait_readable(&launch, Duration::ZERO));
         assert!(db.has_notify_endpoint_kind("waiter", "launch_wait"));
-        let _ = std::fs::remove_file(db_path);
     }
 
     /// Bug fix: `wake_all` must NOT connect to inject ports — they speak a
@@ -401,8 +390,6 @@ mod tests {
             !await_connect(&inject_probe, Duration::from_millis(200)),
             "wake_all must not connect to inject ports (RPC protocol, not wake)"
         );
-
-        let _ = std::fs::remove_file(db_path);
     }
 
     /// `wake(instance, &[])` (empty kinds = "all wake kinds") must also skip inject.
@@ -431,8 +418,6 @@ mod tests {
             !await_connect(&inject_probe, Duration::from_millis(200)),
             "wake(empty kinds) must not connect to inject ports"
         );
-
-        let _ = std::fs::remove_file(db_path);
     }
 
     /// `wake(instance, &[Kind])` must wake only the requested kind.
@@ -460,8 +445,6 @@ mod tests {
             !await_connect(&pty_probe, Duration::from_millis(200)),
             "wake(Hook) must not connect to the pty port"
         );
-
-        let _ = std::fs::remove_file(db_path);
     }
 
     /// `snapshot_wake_ports` is the API used by finalize_instance_inner to
@@ -482,7 +465,5 @@ mod tests {
             vec![9001, 9002],
             "snapshot must include wake kinds (pty, hook) and exclude inject"
         );
-
-        let _ = std::fs::remove_file(db_path);
     }
 }

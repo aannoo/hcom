@@ -834,6 +834,7 @@ pub fn set_relay_status(db: &HcomDb, status: &str, error: Option<&str>, is_worke
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hooks::test_helpers::test_db;
 
     #[test]
     fn a_long_detail_becomes_a_marked_preview_naming_its_fetch_command() {
@@ -1289,14 +1290,6 @@ mod tests {
     }
 
     // ── disable clears runtime KV, preserves activity watermarks ────
-
-    fn test_db() -> HcomDb {
-        let dir = tempfile::tempdir().unwrap();
-        let db = HcomDb::open_raw(&dir.path().join("test.db")).unwrap();
-        db.init_db().unwrap();
-        std::mem::forget(dir);
-        db
-    }
 
     #[test]
     fn clear_runtime_relay_kv_nukes_runtime_health_fields() {

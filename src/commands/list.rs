@@ -1236,6 +1236,7 @@ fn get_recently_stopped(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hooks::test_helpers::test_db;
 
     #[test]
     fn named_usage_reads_whole_session_and_preserves_missing_data() {
@@ -1258,14 +1259,6 @@ mod tests {
         assert!(read_usage("", "claude", None, None).is_none());
         std::fs::write(&path, "").unwrap();
         assert!(read_usage(path.to_str().unwrap(), "claude", None, None).is_none());
-    }
-
-    fn test_db() -> HcomDb {
-        let dir = tempfile::tempdir().unwrap();
-        let db = HcomDb::open_raw(&dir.path().join("test.db")).unwrap();
-        db.init_db().unwrap();
-        std::mem::forget(dir);
-        db
     }
 
     #[test]

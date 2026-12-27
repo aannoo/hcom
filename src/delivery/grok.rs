@@ -71,7 +71,7 @@ const ROSTER_FAST_WINDOW: Duration = Duration::from_secs(5);
 const ROSTER_SLOW_POLL: Duration = Duration::from_secs(15);
 /// Wait before re-queueing a batch whose prompt was dropped before it ran
 /// (user removed it from the queue, prompt error, transport lost).
-const REQUEUE_DELAY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+const REQUEUE_DELAY: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 10_000 });
 /// Wait before retrying a failed live-event subscription.
 const SUBSCRIBE_RETRY_DELAY: Duration = Duration::from_secs(2);
 /// Grok Build 2.0 (the `unified` channel) runs sessions in a background service
@@ -935,7 +935,7 @@ struct InFlight {
 const MERGE_EVIDENCE_WAIT: Duration = Duration::from_secs(2);
 /// How long a batch whose connection dropped waits for a queue snapshot
 /// before the transcript decides, once its session is idle.
-const DETACHED_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
+const DETACHED_WAIT: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 30_000 });
 
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
@@ -2308,7 +2308,7 @@ while IFS= read -r line; do
         if [ -f "$dir/turn" ]; then
           # The turn ends and the held batch runs.
           held=$(cat "$dir/prompt")
-          (sleep 4; rm -f "$dir/turn"; echo "{\"jsonrpc\":\"2.0\",\"method\":\"_x.ai/queue/changed\",\"params\":{\"sessionId\":\"s1\",\"runningPromptId\":\"$held\",\"runningKind\":\"prompt\",\"entries\":[]}}") &
+          (sleep 2; echo "{\"jsonrpc\":\"2.0\",\"method\":\"_x.ai/queue/changed\",\"params\":{\"sessionId\":\"s1\",\"runningPromptId\":\"$held\",\"runningKind\":\"prompt\",\"entries\":[]}}"; rm -f "$dir/turn") &
         fi;;
       esac ;;
     *'"method":"_x.ai/sessions/list"'*)

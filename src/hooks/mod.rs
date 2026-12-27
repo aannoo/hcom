@@ -172,6 +172,40 @@ pub mod test_helpers {
         }
     }
 
+    thread_local! {
+        static TEST_DIRS: std::cell::RefCell<Vec<tempfile::TempDir>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// A temp dir removed when the calling test ends, pass or fail: each test
+    /// runs on its own thread, which owns the dir.
+    pub fn test_dir() -> PathBuf {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        TEST_DIRS.with_borrow_mut(|dirs| dirs.push(dir));
+        path
+    }
+
+    /// An empty hcom DB in a [`test_dir`].
+    pub fn test_db() -> crate::db::HcomDb {
+        let db = crate::db::HcomDb::open_raw(&test_dir().join("test.db")).unwrap();
+        db.init_db().unwrap();
+        db
+    }
+
+    /// Session lookups search the tools' folders under HOME, so a test that
+    /// reaches one must not see the developer's own sessions. Checks the serial
+    /// lock too: without it, HOME may be another test's.
+    #[track_caller]
+    pub fn assert_isolated_home() {
+        assert_serial();
+        let home = crate::runtime_env::tool_home();
+        assert!(
+            crate::paths::test_roots::is_registered(&home),
+            "this test searches the real home directory: use isolated_test_env()"
+        );
+    }
+
     /// Create an isolated test env: tempdir with .hcom dir, env vars set.
     /// Returns (tempdir, hcom_dir, test_home, guard).
     #[track_caller]

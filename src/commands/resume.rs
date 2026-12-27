@@ -1169,6 +1169,8 @@ fn compose_resume_args(
 /// Returns `Ok(Some(uuid))` on a unique match, `Ok(None)` if no tool
 /// recognizes the name, or `Err` on within-tool or cross-tool ambiguity.
 fn resolve_thread_name(name: &str) -> Result<Option<String>> {
+    #[cfg(test)]
+    crate::hooks::test_helpers::assert_isolated_home();
     let claude_match = resolve_claude_thread_name(name)?;
     let codex_match = resolve_codex_thread_name(name)?;
 
@@ -1440,6 +1442,8 @@ fn lookup_family_session(session_id: &str) -> Option<(Tool, String)> {
 /// - OpenCode family: returns `(tool, None)` — opencode stores sessions
 ///   in SQLite; CWD comes from a separate DB query, not a transcript file.
 fn find_session_on_disk(session_id: &str) -> Option<(Tool, Option<String>)> {
+    #[cfg(test)]
+    crate::hooks::test_helpers::assert_isolated_home();
     // 1. OpenCode family: prefix-scoped, query the SQLite DBs directly.
     if is_opencode_session_id(session_id) {
         if let Some((tool, _)) = lookup_family_session(session_id) {
@@ -2002,6 +2006,7 @@ fn build_adopt_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hooks::test_helpers::test_db;
 
     // Existing fixtures supply the operation selector and overrides together.
     fn merge_resume_args(tool: Tool, original: &[String], resume: &[String]) -> Vec<String> {
@@ -2020,16 +2025,6 @@ mod tests {
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|i| i.to_string()).collect()
-    }
-
-    fn test_db() -> HcomDb {
-        crate::config::Config::init();
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("test.db");
-        let db = HcomDb::open_raw(&db_path).unwrap();
-        db.init_db().unwrap();
-        std::mem::forget(dir);
-        db
     }
 
     #[test]
@@ -2080,7 +2075,9 @@ mod tests {
     /// Issue #166 comment: a session ID selects one stopped snapshot. It must
     /// not collapse to the name and load whichever stop is newest under it.
     #[test]
+    #[serial_test::serial]
     fn session_id_resume_keeps_the_selected_snapshot() {
+        let _env = crate::hooks::test_helpers::isolated_test_env();
         let db = test_db();
         let dir = std::env::temp_dir().to_string_lossy().into_owned();
         let old_sid = "11111111-1111-4111-8111-111111111111";
@@ -3915,6 +3912,7 @@ mod tests {
     /// Point Claude's config dir at `dir` for the duration of `f` by setting
     /// CLAUDE_CONFIG_DIR. Restored on exit. serial_test required.
     fn with_claude_config_dir<T>(dir: &std::path::Path, f: impl FnOnce() -> T) -> T {
+        let _env = crate::hooks::test_helpers::isolated_test_env();
         let _dir = crate::hooks::test_helpers::EnvVarGuard::set("CLAUDE_CONFIG_DIR", dir);
         f()
     }
@@ -4011,11 +4009,13 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_run_local_resume_result_routes_uuid_to_adoption() {
         // Remote-RPC entrypoint must walk the UUID/thread-name resolution
         // chain. A UUID with no on-disk transcript should error with the
         // adoption "Session not found" message (proving we hit find_session_on_disk),
         // not the name-based "No agent named ... to resume" message.
+        let _env = crate::hooks::test_helpers::isolated_test_env();
         let db = test_db();
         let err = run_local_resume_result(
             &db,
@@ -4033,9 +4033,11 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_run_local_resume_result_routes_opencode_uuid_to_adoption() {
         // Sanity: opencode-style IDs also route through adoption, with the
         // opencode-specific error.
+        let _env = crate::hooks::test_helpers::isolated_test_env();
         let db = test_db();
         let err = run_local_resume_result(
             &db,

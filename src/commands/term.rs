@@ -507,18 +507,10 @@ pub fn cmd_term(db: &HcomDb, args: &TermArgs, _ctx: Option<&CommandContext>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hooks::test_helpers::test_db;
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
-
-    fn test_db() -> HcomDb {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("test.db");
-        let db = HcomDb::open_raw(&db_path).unwrap();
-        db.init_db().unwrap();
-        std::mem::forget(dir);
-        db
-    }
 
     #[test]
     fn test_format_screen() {

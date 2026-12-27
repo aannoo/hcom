@@ -1134,6 +1134,7 @@ pub fn cmd_bundle(db: &HcomDb, args: &BundleArgs, ctx: Option<&CommandContext>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hooks::test_helpers::test_db;
     use crate::shared::time::now_epoch_f64;
     use std::fs;
 
@@ -1247,15 +1248,6 @@ mod tests {
     #[test]
     fn test_bundle_list_rejects_bogus() {
         assert!(BundleListArgs::try_parse_from(["list", "--bogus"]).is_err());
-    }
-
-    fn test_db() -> HcomDb {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("test.db");
-        let db = HcomDb::open_raw(&db_path).unwrap();
-        db.init_db().unwrap();
-        std::mem::forget(dir);
-        db
     }
 
     #[test]

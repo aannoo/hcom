@@ -1476,32 +1476,11 @@ fn sha256_hash(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::tests::{cleanup_test_db, setup_full_test_db};
     use rusqlite::params;
     use std::io::ErrorKind;
     use std::net::TcpListener;
-    use std::path::PathBuf;
     use std::time::{Duration, Instant};
-
-    fn setup_full_test_db() -> (HcomDb, PathBuf) {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(10_000);
-
-        let temp_dir = std::env::temp_dir();
-        let test_id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let db_path = temp_dir.join(format!(
-            "test_hcom_subscriptions_{}_{}.db",
-            std::process::id(),
-            test_id
-        ));
-
-        let db = HcomDb::open_raw(&db_path).unwrap();
-        db.init_db().unwrap();
-        (db, db_path)
-    }
-
-    fn cleanup_test_db(path: PathBuf) {
-        let _ = std::fs::remove_file(path);
-    }
 
     fn bind_probe() -> TcpListener {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

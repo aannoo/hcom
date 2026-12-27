@@ -4413,10 +4413,14 @@ binary = "wezterm"
     }
 
     /// Reaches the usage error without contacting Ghostty, so this also proves
-    /// the embedded script parses.
+    /// the embedded script parses. Compiling it needs Ghostty's scripting
+    /// terms, so it only runs where Ghostty is installed.
     #[cfg(target_os = "macos")]
     #[test]
     fn test_ghostty_script_rejects_unknown_command() {
+        if find_macos_app("Ghostty").is_none() {
+            return;
+        }
         let (open, _) = ghostty_script_argv("ghostty");
         let output = Command::new("osascript")
             .args(&open[1..5])
@@ -4424,7 +4428,8 @@ binary = "wezterm"
             .output()
             .unwrap();
         assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("Usage: open"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("Usage: open"), "{stderr}");
     }
 
     #[test]

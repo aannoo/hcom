@@ -1553,18 +1553,10 @@ fn parse_range(s: &str) -> Result<ExchangeRange, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hooks::test_helpers::test_db;
     use crate::transcript::shared::finalize_action_text;
     use crate::transcript::{ToolUse, summarize_action};
     use std::fs;
-
-    fn test_db() -> HcomDb {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("test.db");
-        let db = HcomDb::open_raw(&db_path).unwrap();
-        db.init_db().unwrap();
-        std::mem::forget(dir);
-        db
-    }
 
     #[test]
     fn known_agent_without_transcript_points_to_transport_history() {

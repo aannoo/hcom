@@ -1450,6 +1450,7 @@ pub fn handle_control_events(
 mod tests {
     use super::*;
     use crate::hooks::test_helpers::isolated_test_env;
+    use crate::hooks::test_helpers::test_db;
     use serde_json::json;
 
     /// A live peer on an older hcom holds the publish budget at 112 KiB.
@@ -1459,15 +1460,6 @@ mod tests {
             "relay_sync_time_legacy-peer",
             Some(&crate::shared::time::now_epoch_f64().to_string()),
         );
-    }
-
-    fn test_db() -> HcomDb {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("test.db");
-        let db = HcomDb::open_raw(&db_path).unwrap();
-        db.init_db().unwrap();
-        std::mem::forget(dir);
-        db
     }
 
     fn latest_rpc_result(db: &HcomDb) -> serde_json::Value {

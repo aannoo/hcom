@@ -1874,7 +1874,6 @@ mod tests {
     use anyhow::anyhow;
     use rusqlite::Connection;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     #[cfg(unix)]
     #[test]
@@ -1929,15 +1928,7 @@ mod tests {
     }
 
     fn setup_test_db(with_notify_endpoints: bool) -> PathBuf {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-        let temp_dir = std::env::temp_dir();
-        let test_id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let db_path = temp_dir.join(format!(
-            "test_hcom_pty_{}_{}.db",
-            std::process::id(),
-            test_id
-        ));
+        let db_path = crate::hooks::test_helpers::test_dir().join("test.db");
 
         if with_notify_endpoints {
             crate::db::HcomDb::open_at(&db_path).unwrap();
@@ -1946,10 +1937,6 @@ mod tests {
         }
 
         db_path
-    }
-
-    fn cleanup_test_db(path: PathBuf) {
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -2053,8 +2040,6 @@ mod tests {
             err.to_string().contains("Failed to create notify server"),
             "missing context: {err:#}"
         );
-
-        cleanup_test_db(db_path);
     }
 
     #[test]
@@ -2075,8 +2060,6 @@ mod tests {
             err.to_string().contains("Failed to register notify port"),
             "missing context: {err:#}"
         );
-
-        cleanup_test_db(db_path);
     }
 
     #[test]
@@ -2103,8 +2086,6 @@ mod tests {
             .unwrap();
         assert_eq!(kind, "pty");
         assert_eq!(port, notify_port as i64);
-
-        cleanup_test_db(db_path);
     }
 
     // ---- pending_utf8_bytes tests ----

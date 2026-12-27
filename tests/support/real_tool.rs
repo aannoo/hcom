@@ -500,6 +500,18 @@ pub fn run_full_lifecycle<C: ToolCase>(case: C) {
             Ok(None)
         }
     });
+    // Users get the bundled ConPTY, so the lifecycle must run on it too.
+    #[cfg(windows)]
+    {
+        let log =
+            std::fs::read_to_string(h.hcom_dir.join(".tmp/logs/hcom.log")).expect("read hcom.log");
+        assert!(
+            !log.contains("using inbox ConPTY"),
+            "hcom fell back to the inbox ConPTY:\n{log}"
+        );
+        let bundled = h.home.join("AppData/Local/hcom/conpty");
+        assert!(bundled.is_dir(), "{} was not created", bundled.display());
+    }
     let session_id = bound["session_id"]
         .as_str()
         .expect("bound session id")
