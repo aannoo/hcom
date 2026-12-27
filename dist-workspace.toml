@@ -33,6 +33,10 @@ install-path = "~/.local/bin"
 # Whether to install an updater program
 install-updater = false
 
+# dist's default, macos-14, is no longer offered by GitHub.
+[dist.github-custom-runners.aarch64-apple-darwin]
+runner = "macos-latest"
+
 [dist.github-custom-runners.aarch64-linux-android]
 runner = "ubuntu-22.04"
 host = "x86_64-unknown-linux-gnu"
