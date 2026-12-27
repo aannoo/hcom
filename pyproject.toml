@@ -4,12 +4,12 @@ build-backend = "maturin"
 
 [project]
 name = "hcom"
-version = "0.7.31"
-description = "Let AI agents message, watch, and spawn each other across terminals. Claude Code, Gemini CLI, Codex, OpenCode, Kilo Code, Pi, Oh My Pi, Antigravity, Cursor, Kimi, Copilot, Qoder CLI, Grok Build."
+version = "0.7.32"
+description = "CLI for coding agents to message, inspect and control other agents across terminals"
 readme = "README.md"
 license = "MIT"
 authors = [{name = "aannoo"}]
-keywords = ["claude", "claude-code", "gemini", "codex", "opencode", "kilo", "kilocode", "pi", "omp", "oh-my-pi", "antigravity", "cursor", "kimi", "copilot", "qoder", "grok", "grok-build", "hooks", "agents", "cli", "multi-agent", "orchestration", "terminal"]
+keywords = ["claude", "claude-code", "gemini", "codex", "opencode", "kilo", "kilocode", "pi", "omp", "oh-my-pi", "antigravity", "cursor", "kimi", "copilot", "qoder", "vibe", "mistral-vibe", "grok", "grok-build", "hermes", "hermes-agent", "hooks", "agents", "cli", "multi-agent", "orchestration", "terminal"]
 dependencies = []
 classifiers = [
     "Development Status :: 4 - Beta",

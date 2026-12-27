@@ -2,7 +2,7 @@
 
 UTC release dates from [PyPI](https://pypi.org/project/hcom/#history).
 
-## Unreleased
+## 0.7.32 — 2026-12-27
 
 ### Added
 

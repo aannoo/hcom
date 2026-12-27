@@ -2,9 +2,9 @@
   "$schema": "https://www.schemastore.org/claude-code-marketplace.json",
   "name": "hcom",
   "version": "1.0.0",
-  "description": "Let AI agents message, watch, and spawn each other across terminals. Claude Code, Gemini CLI, Codex, OpenCode, Kilo Code, Pi, Oh My Pi, Antigravity, Cursor, Kimi, Copilot, Qoder CLI, Grok Build.",
+  "description": "CLI for coding agents to message, inspect and control other agents across terminals",
   "metadata": {
-    "description": "Let AI agents message, watch, and spawn each other across terminals. Claude Code, Gemini CLI, Codex, OpenCode, Kilo Code, Pi, Oh My Pi, Antigravity, Cursor, Kimi, Copilot, Qoder CLI, Grok Build."
+    "description": "CLI for coding agents to message, inspect and control other agents across terminals"
   },
   "owner": {
     "name": "aannoo"
@@ -13,7 +13,7 @@
     {
       "name": "hcom",
       "source": "./plugin/hcom",
-      "description": "Let AI agents message, watch, and spawn each other across terminals. Claude Code, Gemini CLI, Codex, OpenCode, Kilo Code, Pi, Oh My Pi, Antigravity, Cursor, Kimi, Copilot, Qoder CLI, Grok Build.",
+      "description": "CLI for coding agents to message, inspect and control other agents across terminals",
       "category": "productivity",
       "homepage": "https://github.com/aannoo/hcom"
     }
