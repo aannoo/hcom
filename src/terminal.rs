@@ -753,13 +753,50 @@ fn which_in_fallback_dirs(home: &Path, name: &str) -> Option<String> {
         .map(|candidate| candidate.to_string_lossy().to_string())
 }
 
+/// The PATH that binary lookups search.
+pub(crate) fn search_path() -> Option<std::ffi::OsString> {
+    #[cfg(test)]
+    if let Some(path) = test_search_path::current() {
+        return Some(path);
+    }
+    std::env::var_os("PATH")
+}
+
+/// Points binary lookups on this thread at another PATH. Changing the real one
+/// breaks any test running in parallel that spawns `sh`, `sleep` or `ps`.
+#[cfg(test)]
+pub(crate) mod test_search_path {
+    use std::cell::RefCell;
+    use std::ffi::OsString;
+
+    thread_local! {
+        static OVERRIDE: RefCell<Option<OsString>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn current() -> Option<OsString> {
+        OVERRIDE.with_borrow(Clone::clone)
+    }
+
+    pub(crate) struct Guard(Option<OsString>);
+
+    pub(crate) fn set(path: impl Into<OsString>) -> Guard {
+        Guard(OVERRIDE.replace(Some(path.into())))
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            OVERRIDE.set(self.0.take());
+        }
+    }
+}
+
 /// Simple `which` implementation — find binary in PATH.
 pub fn which_bin(name: &str) -> Option<String> {
     // `split_paths` uses the platform separator (`;` on Windows, `:` elsewhere),
     // which also avoids splitting Windows drive letters like `C:`. PATH being
     // entirely unset (rather than merely lacking `name`) still falls through
     // to the well-known-location fallbacks below.
-    if let Some(path_var) = std::env::var_os("PATH") {
+    if let Some(path_var) = search_path() {
         for dir in std::env::split_paths(&path_var) {
             for candidate in which_candidates(&dir, name) {
                 if candidate.is_file() {
@@ -3897,10 +3934,8 @@ binary = "wezterm"
         assert!(!content.contains("exec bash"));
     }
 
-    // Serial: other tests empty PATH, and this one needs bash on it.
     #[cfg(unix)]
     #[test]
-    #[serial]
     fn closing_window_preserves_tool_status_and_removes_script() {
         let tmp = tempfile::tempdir().unwrap();
         let script = tmp.path().join("launch with spaces.sh");
@@ -4148,11 +4183,10 @@ binary = "wezterm"
     fn auto_detected_kitty_without_remote_control_opens_a_window() {
         let _env = EnvVarGuard::remove(TERMINAL_CONTEXT_VARS);
         let _detect = EnvVarGuard::remove(DETECT_ONLY_VARS);
-        let _path = EnvVarGuard::unset("PATH");
         let empty_path = tempfile::tempdir().unwrap();
+        let _path = test_search_path::set(empty_path.path());
         unsafe {
             std::env::set_var("KITTY_WINDOW_ID", "1");
-            std::env::set_var("PATH", empty_path.path());
         }
         // No kitten, so no kitty can answer. (macOS may still find kitty.app,
         // where the result depends on the host; only check the no-kitty case.)
@@ -4380,10 +4414,8 @@ binary = "wezterm"
 
     /// Reaches the usage error without contacting Ghostty, so this also proves
     /// the embedded script parses.
-    // Serial: other tests empty PATH, and this one needs osascript on it.
     #[cfg(target_os = "macos")]
     #[test]
-    #[serial]
     fn test_ghostty_script_rejects_unknown_command() {
         let (open, _) = ghostty_script_argv("ghostty");
         let output = Command::new("osascript")
@@ -4477,11 +4509,10 @@ binary = "wezterm"
     fn test_auto_detected_ptyxis_requires_host_launcher_for_new_window() {
         let _env = EnvVarGuard::remove(TERMINAL_CONTEXT_VARS);
         let _detect = EnvVarGuard::remove(DETECT_ONLY_VARS);
-        let _path = EnvVarGuard::unset("PATH");
         let empty_path = tempfile::tempdir().unwrap();
+        let _path = test_search_path::set(empty_path.path());
         unsafe {
             std::env::set_var("PTYXIS_VERSION", "50.1");
-            std::env::set_var("PATH", empty_path.path());
         }
 
         let (mode, kitty) = normalize_terminal_mode_for_launch("default".to_string(), true, false);
