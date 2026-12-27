@@ -7,6 +7,7 @@
 use rumqttc::Packet;
 use rumqttc::QoS;
 use rumqttc::TlsConfiguration;
+use rumqttc::mqttbytes::v5::SubscribeReasonCode;
 use rumqttc::{Client, Connection, Event, MqttOptions, PublishOptions};
 use rustls::RootCertStore;
 use rustls_native_certs::load_native_certs;
@@ -112,6 +113,14 @@ pub struct MqttRelay {
     cmd_rx: mpsc::Receiver<RelayCommand>,
     /// Push interval (seconds between automatic push cycles).
     push_interval: Duration,
+}
+
+/// Why the broker refused a subscription, if it did.
+fn refused_subscription(codes: &[SubscribeReasonCode]) -> Option<String> {
+    codes
+        .iter()
+        .find(|code| !matches!(code, SubscribeReasonCode::Success(_)))
+        .map(|code| format!("broker refused the subscription: {code:?}"))
 }
 
 impl MqttRelay {
@@ -569,7 +578,15 @@ impl MqttRelay {
                     log::log_info("relay", "relay.disconnected", "server disconnect");
                     false
                 }
-                _ => false, // PingResp, SubAck, PubAck — ignore
+                Packet::SubAck(suback) => {
+                    // Refused: still connected and pushing, but peers' updates
+                    // never arrive.
+                    if let Some(refused) = refused_subscription(&suback.return_codes) {
+                        log::log_warn("relay", "relay.subscribe_refused", &refused);
+                    }
+                    false
+                }
+                _ => false, // PingResp, PubAck — ignore
             },
             Event::Outgoing(_) | Event::Auth(_) => false, // Outgoing/enhanced-auth events — ignore
         }
@@ -918,7 +935,9 @@ impl EphemeralClient {
 /// The returned EphemeralClient tracks PUBACK so callers can wait for delivery confirmation.
 pub fn create_ephemeral_client(config: &HcomConfig) -> Option<EphemeralClient> {
     let (host, port, use_tls) = super::get_broker_from_config(config)?;
-    let client_id = format!("hcom-ephemeral-{}", std::process::id());
+    // Unique on a public broker: a second client with the same ID disconnects
+    // the first, and process IDs repeat across machines.
+    let client_id = format!("hcom-ephemeral-{}", uuid::Uuid::new_v4());
     let mut mqttoptions = MqttOptions::new(&client_id, (&host, port));
     mqttoptions.set_keep_alive(10);
     mqttoptions.set_clean_start(true);
@@ -1146,6 +1165,19 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("shutdown blocked on the full MQTT queue");
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn only_a_refused_subscription_is_reported() {
+        assert_eq!(
+            refused_subscription(&[SubscribeReasonCode::Success(QoS::AtLeastOnce)]),
+            None
+        );
+        assert!(
+            refused_subscription(&[SubscribeReasonCode::QuotaExceeded])
+                .unwrap()
+                .contains("QuotaExceeded")
+        );
     }
 
     #[test]
