@@ -487,9 +487,9 @@ fn route_claude_hook(
     }
     if hook_type == HOOK_POST && is_subagent_tool(tool_name) {
         let task_start = Instant::now();
-        let stdout = end_task(db, instance_name, &payload.raw).unwrap_or_default();
+        let (stdout, ack) = end_task(db, instance_name, &payload.raw);
         timing.task_ms = Some(task_start.elapsed().as_secs_f64() * 1000.0);
-        return (0, stdout, None, timing);
+        return (0, stdout, ack, timing);
     }
 
     if hook_type == HOOK_USERPROMPTSUBMIT {
@@ -617,8 +617,8 @@ fn route_subagent_actor_hook(
         return (0, String::new(), None);
     }
     if hook_type == HOOK_POST && is_subagent_tool(tool_name) {
-        let stdout = end_task(db, &subagent_instance, &payload.raw).unwrap_or_default();
-        return (0, stdout, None);
+        let (stdout, ack) = end_task(db, &subagent_instance, &payload.raw);
+        return (0, stdout, ack);
     }
 
     match hook_type {
@@ -1385,9 +1385,10 @@ fn bind_and_bootstrap(
 /// PostToolUse Task: deliver freeze-period messages for `instance_name` — the
 /// acting instance's own row.
 ///
-/// Returns Option<String> — JSON stdout if messages were delivered.
-/// Dispatcher writes this to stdout before returning exit code.
-fn end_task(db: &HcomDb, instance_name: &str, raw: &Value) -> Option<String> {
+/// Returns the JSON for stdout, empty if there is nothing to show, and the ack
+/// the dispatcher commits once that is written: a hook killed before then
+/// leaves the messages unread.
+fn end_task(db: &HcomDb, instance_name: &str, raw: &Value) -> (String, Option<DeliveryAck>) {
     // Since Claude Code 2.1.198, Agent/Task calls background by default: this
     // PostToolUse fires immediately with tool_response.status="async_launched"
     // when the call is merely dispatched to the background, not when the
@@ -1403,32 +1404,51 @@ fn end_task(db: &HcomDb, instance_name: &str, raw: &Value) -> Option<String> {
         .and_then(|v| v.as_str())
         == Some("async_launched");
     if is_async_launch {
-        return None;
+        return (String::new(), None);
     }
 
     let instance_data = match db.get_instance_full(instance_name) {
         Ok(Some(data)) => data,
-        _ => return None,
+        _ => return (String::new(), None),
     };
 
-    let freeze_event_id = instance_data.last_event_id;
-    let (last_event_id, stdout) = deliver_freeze_messages(db, instance_name, freeze_event_id);
+    let (last_event_id, shown) =
+        deliver_freeze_messages(db, instance_name, instance_data.last_event_id);
+    let created_at = Some(instance_data.created_at);
+    if let Some(shown) = shown {
+        let ack = DeliveryAck {
+            instance_name: instance_name.to_string(),
+            created_at,
+            last_event_id,
+            status_context: format!("deliver:{}", shown.newest_sender),
+            msg_ts: shown.newest_ts,
+            mark_announced: false,
+        };
+        return (shown.stdout, Some(ack));
+    }
+    // Everything was for others: nothing to lose, and no status to change.
+    if last_event_id > instance_data.last_event_id
+        && let Err(e) = db.ack_hook_delivery(instance_name, last_event_id, false, created_at)
+    {
+        log::log_warn("hooks", "claude.end_task_cursor", &format!("{e}"));
+    }
+    (String::new(), None)
+}
 
-    let mut updates = serde_json::Map::new();
-    updates.insert("last_event_id".into(), serde_json::json!(last_event_id));
-    instances::update_instance_position(db, instance_name, &updates);
-
-    stdout
+struct FreezeMessages {
+    stdout: String,
+    newest_sender: String,
+    newest_ts: String,
 }
 
 /// Deliver messages from Task freeze period.
 ///
-/// Returns (last_event_id, Option<stdout_json>). Caller writes stdout.
+/// Returns the newest event looked at and what to show, if anything.
 fn deliver_freeze_messages(
     db: &HcomDb,
     instance_name: &str,
     freeze_event_id: i64,
-) -> (i64, Option<String>) {
+) -> (i64, Option<FreezeMessages>) {
     let events = match db.get_events_since(freeze_event_id, Some("message"), None) {
         Ok(events) => events,
         Err(_) => return (freeze_event_id, None),
@@ -1530,9 +1550,11 @@ fn deliver_freeze_messages(
         ta.cmp(tb)
     });
 
-    if all_relevant.is_empty() {
+    let Some(newest) = all_relevant.last() else {
         return (last_id, None);
-    }
+    };
+    let field = |name: &str| newest[name].as_str().unwrap_or("").to_string();
+    let (newest_sender, newest_ts) = (field("from"), field("timestamp"));
 
     let formatted: Vec<String> = all_relevant
         .iter()
@@ -1582,7 +1604,11 @@ fn deliver_freeze_messages(
 
     (
         last_id,
-        Some(serde_json::to_string(&output).unwrap_or_default()),
+        Some(FreezeMessages {
+            stdout: output.to_string(),
+            newest_sender,
+            newest_ts,
+        }),
     )
 }
 
@@ -6086,13 +6112,53 @@ mod tests {
             "tool_response": {"status": "completed"},
         });
         let mut payload_done = HookPayload::from_claude(raw_done);
-        let (_exit_code, stdout_done, _ack, _timing) =
+        let (_exit_code, stdout_done, ack, _timing) =
             route_claude_hook(&db, &ctx, HOOK_POST, &mut payload_done);
         assert!(
             stdout_done.contains("hello"),
             "a foreground Task completion must deliver freeze messages, got: {stdout_done}"
         );
-        assert!(delivery_cursor(&db) > 0);
+        assert_eq!(
+            delivery_cursor(&db),
+            0,
+            "messages stay unread until the output is written"
+        );
+        let ack = ack.expect("shown messages are acknowledged");
+        assert!(ack.status_context.starts_with("deliver:"));
+
+        // Another hook got further in the meantime.
+        let newer = ack.last_event_id + 5;
+        db.ack_hook_delivery("nova", newer, false, None).unwrap();
+        common::commit_delivery_ack(&db, &ack);
+        assert_eq!(delivery_cursor(&db), newer);
+    }
+
+    #[test]
+    #[serial]
+    fn task_end_with_messages_for_others_only_moves_the_cursor() {
+        crate::config::Config::init();
+        let (_dir, _guard, db) = make_isolated_test_db();
+        db.conn()
+            .execute(
+                "INSERT INTO instances (name, session_id, tool, status, status_context, status_time, created_at, last_event_id)
+                 VALUES ('nova', 'sess-1', 'claude', 'listening', 'start', 0, 0, 0)",
+                [],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO events (type, timestamp, instance, data)
+                 VALUES ('message', '2026-01-01T00:00:00Z', 'luna', '{\"from\":\"luna\",\"text\":\"for kira\",\"scope\":\"mentions\",\"mentions\":[\"kira\"]}')",
+                [],
+            )
+            .unwrap();
+        let newest = db.get_last_event_id();
+        let done = serde_json::json!({"tool_response": {"status": "completed"}});
+        assert_eq!(end_task(&db, "nova", &done), (String::new(), None));
+        let row = db.get_instance_full("nova").unwrap().unwrap();
+        assert_eq!(row.last_event_id, newest);
+        assert_eq!(row.status, ST_LISTENING);
+        assert_eq!(end_task(&db, "nova", &done), (String::new(), None));
     }
 
     /// Property: Bash PostToolUse delivery uses Claude's verified `agent_id`,
