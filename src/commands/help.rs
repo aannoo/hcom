@@ -1219,6 +1219,7 @@ pub const COMMAND_NAMES: &[&str] = &[
     "qoder",
     "qodercli",
     "vibe",
+    "genie",
     "grok",
     "grok-build",
     "hermes",
@@ -1809,12 +1810,12 @@ mod tests {
     fn top_level_help_scopes_fork_to_supported_tools() {
         let help = get_help_text();
         assert!(help.contains(
-            "hcom f <target>                       Fork agent session (claude/codex/opencode/kilo/pi/omp/qoder/grok)"
+            "hcom f <target>                       Fork agent session (claude/codex/genie/opencode/kilo/pi/omp/qoder/grok)"
         ));
         assert!(!help.contains("Fork agent session (claude/codex/opencode/kilo/pi/omp/kimi)"));
         assert_eq!(
             forkable_tool_names(),
-            "claude/codex/opencode/kilo/pi/omp/qoder/grok"
+            "claude/codex/genie/opencode/kilo/pi/omp/qoder/grok"
         );
     }
 }

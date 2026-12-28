@@ -129,6 +129,7 @@ pub fn adapter(tool: Tool) -> Option<&'static PerRunAdapter> {
     match tool {
         Tool::Claude => Some(&crate::hooks::claude::PER_RUN),
         Tool::Codex => Some(&crate::hooks::codex::PER_RUN),
+        Tool::Genie => Some(&crate::hooks::genie::PER_RUN),
         Tool::Copilot => Some(&crate::hooks::copilot::PER_RUN),
         Tool::Qoder => Some(&crate::hooks::qoder::PER_RUN),
         Tool::Pi => Some(&crate::hooks::pi::PER_RUN),

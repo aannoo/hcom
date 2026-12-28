@@ -6,7 +6,7 @@ Connect independent coding agents across terminals and machines. They can messag
 
 Use it to coordinate multi-agent pipelines, run different AI CLIs as each other's subagents, or just to avoid copy-pasting.
 
-Works with `claude` `codex` `opencode` `grok` `hermes` `pi` `omp` `agy` `copilot` `qoder` `cursor` `kimi` `kilo` `gemini` `vibe`
+Works with `claude` `codex` `opencode` `grok` `hermes` `pi` `omp` `agy` `copilot` `qoder` `cursor` `kimi` `kilo` `gemini` `vibe` `genie`
 
 https://github.com/user-attachments/assets/1ce23ed9-f529-4be0-8124-816aa4c2fd43
 
@@ -188,9 +188,12 @@ Full reference: `hcom run docs`
 | Copilot CLI | automatic | `hcom copilot` |
 | Qoder CLI | automatic | `hcom qoder` |
 | Mistral Vibe | automatic | `hcom vibe` |
+| Databricks Genie Code | automatic | `hcom genie` |
 | Grok Build | automatic | `hcom grok` |
 | Hermes Agent | automatic | `hcom hermes` |
 | Anything else | manual via `hcom listen` | `hcom start` (run inside tool) |
+
+Complete Genie Code onboarding before using `hcom genie`. hcom selects an owned settings layer under `GENIE_HOME` (default `~/.genie`), merging a user's `-p` layer and hooks without changing `config.toml`. Launches add `--dangerously-bypass-hook-trust`, which also trusts the preserved user hooks. A plain `genie` launch does not select the hcom layer; `hcom hooks remove genie` removes owned layers.
 
 ```bash
 hcom r <session_id>   # Resume a session started outside hcom

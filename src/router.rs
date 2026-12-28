@@ -131,6 +131,10 @@ fn dispatch_hook_for_tool(tool: Tool, hook: &str, args: &[String]) -> (i32, Stri
             crate::hooks::codex::dispatch_codex_hook_native(hook),
             String::new(),
         ),
+        Tool::Genie => (
+            crate::hooks::codex::dispatch_genie_hook_native(hook),
+            String::new(),
+        ),
         Tool::OpenCode => crate::hooks::opencode::dispatch_opencode_hook(hook, args),
         Tool::Kilo => crate::hooks::opencode::dispatch_opencode_hook(hook, args),
         Tool::Pi => crate::hooks::pi::dispatch_pi_hook(hook, args),

@@ -184,9 +184,14 @@ pub(super) fn update_delivery_state(
         // redraws (Codex does this on focus changes). Latch positive detection
         // until the scrape stays negative (or output goes quiet on a negative
         // frame) so a partial frame cannot clear blocked status.
-        let scrape_latched_tool = matches!(target.known_tool(), Some(Tool::Codex | Tool::Cursor));
+        let scrape_latched_tool = matches!(
+            target.known_tool(),
+            Some(Tool::Codex | Tool::Genie | Tool::Cursor)
+        );
         let scraped_approval = match target.known_tool() {
-            Some(Tool::Codex) => screen.is_waiting_approval() || screen.is_codex_approval_visible(),
+            Some(Tool::Codex | Tool::Genie) => {
+                screen.is_waiting_approval() || screen.is_codex_approval_visible()
+            }
             Some(Tool::Cursor) => screen.is_cursor_approval_visible(),
             _ => false,
         };
@@ -229,7 +234,7 @@ pub(super) fn update_delivery_state(
                 screen.is_claude_subagent_nav_visible()
                     || screen.is_claude_session_switcher_visible()
             }
-            Some(Tool::Codex) => screen.is_codex_side_chat_visible(),
+            Some(Tool::Codex | Tool::Genie) => screen.is_codex_side_chat_visible(),
             _ => false,
         };
         state.menu_since = (matches!(target.known_tool(), Some(Tool::Claude))
@@ -240,10 +245,10 @@ pub(super) fn update_delivery_state(
         // The gate must not mistake it for a user draft.
         state.leftover_wake = match target.known_tool() {
             Some(Tool::Claude) => screen.is_claude_leftover_wake(),
-            Some(Tool::Codex) => screen.is_codex_leftover_wake(),
+            Some(Tool::Codex | Tool::Genie) => screen.is_codex_leftover_wake(),
             _ => false,
         };
-        state.startup_loading = matches!(target.known_tool(), Some(Tool::Codex))
+        state.startup_loading = matches!(target.known_tool(), Some(Tool::Codex | Tool::Genie))
             && launch_phase_active.load(Ordering::Acquire)
             && screen.is_codex_startup_loading();
         // visible_tail is only consumed by the launch-blocked heuristic;
@@ -279,7 +284,7 @@ pub(super) fn clear_injected_approval_state(
     screen_state: &Arc<RwLock<ScreenState>>,
     publish: &dyn Fn(bool),
 ) -> bool {
-    if matches!(target.name(), "cursor" | "codex") {
+    if matches!(target.name(), "cursor" | "codex" | "genie") {
         return false;
     }
     let approval_cleared = match screen_state.write() {
@@ -312,7 +317,7 @@ pub(super) fn note_user_keystroke(
     screen_state: &Arc<RwLock<ScreenState>>,
     publish: &dyn Fn(bool),
 ) -> bool {
-    let screen_authoritative = matches!(target.name(), "cursor" | "codex");
+    let screen_authoritative = matches!(target.name(), "cursor" | "codex" | "genie");
     let mut approval_cleared = false;
     if let Ok(mut state) = screen_state.write() {
         state.last_user_input = Instant::now();

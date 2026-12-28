@@ -92,7 +92,10 @@ fn string_array(value: &toml::Value) -> Option<Vec<String>> {
 /// Top-level `sandbox_workspace_write.writable_roots` from `config.toml`.
 fn config_writable_roots(codex_home: &Path) -> Option<Vec<String>> {
     let text = std::fs::read_to_string(codex_home.join("config.toml")).ok()?;
-    let table: toml::Table = toml::from_str(&text).ok()?;
+    table_writable_roots(&toml::from_str(&text).ok()?, codex_home)
+}
+
+pub(crate) fn table_writable_roots(table: &toml::Table, home: &Path) -> Option<Vec<String>> {
     let roots = string_array(
         table
             .get("sandbox_workspace_write")?
@@ -102,7 +105,7 @@ fn config_writable_roots(codex_home: &Path) -> Option<Vec<String>> {
     Some(
         roots
             .into_iter()
-            .map(|root| codex_home.join(root).to_string_lossy().into_owned())
+            .map(|root| home.join(root).to_string_lossy().into_owned())
             .collect(),
     )
 }

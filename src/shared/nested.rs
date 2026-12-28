@@ -32,6 +32,8 @@ fn shell_only_markers(tool: Tool) -> &'static [&'static str] {
     match tool {
         // Verified: codex hooks get neither; its shell commands get both.
         Tool::Codex => &["CODEX_SESSION_ID", "CODEX_THREAD_ID"],
+        // Verified on 0.6.0: Genie's hooks get neither; its shell commands get both.
+        Tool::Genie => &["GENIE_SESSION_ID", "GENIE_THREAD_ID"],
         // gemini-cli sets it only in shellExecutionService and MCP server envs.
         Tool::Gemini => &["GEMINI_CLI"],
         // Grok sets it on agent terminal children only (`apply_grok_agent_marker`).
@@ -156,6 +158,11 @@ mod tests {
 
     #[test]
     fn parent_own_hooks_are_not_nested() {
+        assert_eq!(detect(&launched("genie", &[]), Tool::Genie), None);
+        // Genie runs Codex's hook handlers, but a Codex under it is its own agent.
+        assert!(detect(&launched("genie", &[]), Tool::Codex).is_some());
+        let in_shell = launched("genie", &[("GENIE_THREAD_ID", "thread")]);
+        assert!(detect(&in_shell, Tool::Genie).is_some());
         assert_eq!(
             detect(&launched("claude", &[("CLAUDECODE", "1")]), Tool::Claude),
             None

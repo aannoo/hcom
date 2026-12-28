@@ -845,19 +845,31 @@ pub fn executable_command(name: &str) -> Command {
     Command::new(resolved)
 }
 
-/// Bypass npm's Windows `codex.cmd` shim when launching the interactive tool.
+/// Bypass the Windows `codex.cmd` and `genie.cmd` shims when launching the tool.
 ///
 /// The shim expands `%*` through cmd.exe, which corrupts quote-bearing config
-/// values such as the multiline `developer_instructions` bootstrap. Invoking
-/// the package's Node entrypoint directly preserves Rust's argv boundaries.
+/// values such as the multiline `developer_instructions` bootstrap, and drops
+/// every argument after a newline in a prompt. Invoking the program behind the
+/// shim directly preserves Rust's argv boundaries.
 #[cfg(windows)]
 pub fn resolve_windows_tool_launcher(tool: &str, resolved: &str) -> Option<(String, Vec<String>)> {
-    if tool != "codex"
-        || !Path::new(resolved)
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd"))
+    if !Path::new(resolved)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd"))
     {
+        return None;
+    }
+    if tool == "genie" {
+        // The installer's shim names the program: `"C:\...\bin\genie.exe" %*`.
+        let shim = std::fs::read_to_string(resolved).ok()?;
+        let program = shim.lines().find_map(|line| {
+            let (program, args) = line.trim().strip_prefix('"')?.split_once('"')?;
+            (args.trim() == "%*" && Path::new(program).is_file()).then(|| program.to_string())
+        })?;
+        return Some((program, Vec::new()));
+    }
+    if tool != "codex" {
         return None;
     }
     let prefix = Path::new(resolved).parent()?;
@@ -5446,6 +5458,26 @@ binary = "wezterm"
         );
         assert_eq!(args, vec![entrypoint.to_string_lossy().into_owned()]);
         assert!(resolve_windows_tool_launcher("claude", shim.to_str().unwrap()).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_genie_launcher_bypasses_cmd_shim() {
+        let temp = tempfile::tempdir().unwrap();
+        let program = temp.path().join("genie.exe");
+        let shim = temp.path().join("genie.cmd");
+        let text = format!(
+            "@echo off\r\n\"{}\" %*\r\nexit /b %ERRORLEVEL%\r\n",
+            program.display()
+        );
+        std::fs::write(&shim, text).unwrap();
+        let resolve = || resolve_windows_tool_launcher("genie", shim.to_str().unwrap());
+        assert!(resolve().is_none(), "the program does not exist yet");
+        std::fs::write(&program, "").unwrap();
+        assert_eq!(
+            resolve(),
+            Some((program.to_string_lossy().into_owned(), Vec::new()))
+        );
     }
 
     #[test]

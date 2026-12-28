@@ -1707,6 +1707,7 @@ View transport messages with: hcom events --remote-fetch --device ABCD --partici
                 "gemini",
             ),
             ("/home/user/.codex/sessions/x/rollout.jsonl", "codex"),
+            ("/home/user/.genie/sessions/x/rollout.jsonl", "genie"),
             ("/home/user/.local/share/opencode/opencode.db", "opencode"),
             ("/home/user/.local/share/kilo/kilo.db", "kilo"),
             (

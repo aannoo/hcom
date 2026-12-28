@@ -14,6 +14,7 @@ pub enum Tool {
     Claude,
     Gemini,
     Codex,
+    Genie,
     OpenCode,
     Kilo,
     Antigravity,
@@ -128,6 +129,7 @@ impl Tool {
             Tool::Hermes => {
                 crate::hooks::hermes::remove_hermes_plugin().map_err(|e| format!("{e:#}"))
             }
+            Tool::Genie => crate::hooks::genie::remove().map_err(|e| format!("{e:#}")),
             // Per-run from the start: never installed anything globally.
             Tool::Qoder | Tool::Grok => Ok(false),
             Tool::Gemini => persistent(installed(), crate::hooks::gemini::remove_gemini_hooks),

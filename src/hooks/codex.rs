@@ -648,10 +648,25 @@ pub fn derive_codex_transcript_path(session_id: &str) -> Option<String> {
             .unwrap_or_default()
     });
 
-    let sessions_dir = PathBuf::from(&codex_base).join("sessions");
+    derive_transcript_path_at(session_id, Path::new(&codex_base))
+}
+
+/// Escape a directory for a glob. The `?` in a Windows `\\?\` prefix is part of the path root.
+fn escape_glob_dir(dir: &str) -> String {
+    match dir.strip_prefix(r"\\?\") {
+        Some(rest) => format!(r"\\?\{}", glob::Pattern::escape(rest)),
+        None => glob::Pattern::escape(dir),
+    }
+}
+
+pub(crate) fn derive_transcript_path_at(session_id: &str, home: &Path) -> Option<String> {
+    if session_id.is_empty() || session_id.contains(['/', '\\', '*', '?', '[', ']']) {
+        return None;
+    }
+    let sessions_dir = home.join("sessions");
     let pattern = format!(
         "{}/**/rollout-*-{}.jsonl",
-        sessions_dir.display(),
+        escape_glob_dir(&sessions_dir.to_string_lossy()),
         session_id
     );
 
@@ -733,10 +748,13 @@ fn update_codex_position(
         updates.insert("session_id".into(), Value::String(session_id.clone()));
     }
     let transcript_path = payload.transcript_path.clone().or_else(|| {
-        payload
-            .session_id
-            .as_deref()
-            .and_then(derive_codex_transcript_path)
+        payload.session_id.as_deref().and_then(|sid| {
+            if payload.tool == "genie" {
+                derive_transcript_path_at(sid, &crate::hooks::genie::home_for_hook(ctx))
+            } else {
+                derive_codex_transcript_path(sid)
+            }
+        })
     });
     if let Some(tp) = transcript_path {
         updates.insert(
@@ -880,7 +898,7 @@ fn handle_sessionstart(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) ->
                 ctx,
                 &instance_name,
                 launched,
-                "codex",
+                &payload.tool,
             )),
             system_message: None,
             delivery_ack: None,
@@ -1069,6 +1087,18 @@ fn dispatch_result_to_stdout(db: &HcomDb, hook_name: &str, result: HookResult) -
 
 /// Main entry point for native Codex hooks.
 pub fn dispatch_codex_hook_native(hook_name: &str) -> i32 {
+    dispatch_native(crate::tool::Tool::Codex, hook_name)
+}
+
+/// Genie sends Codex's events and payloads under its own hook names.
+pub fn dispatch_genie_hook_native(hook_name: &str) -> i32 {
+    dispatch_native(
+        crate::tool::Tool::Genie,
+        &hook_name.replacen("genie", "codex", 1),
+    )
+}
+
+fn dispatch_native(tool: crate::tool::Tool, hook_name: &str) -> i32 {
     let start = std::time::Instant::now();
     let raw: Value = match serde_json::from_reader(std::io::stdin().lock()) {
         Ok(v) => v,
@@ -1099,7 +1129,8 @@ pub fn dispatch_codex_hook_native(hook_name: &str) -> i32 {
         return 0;
     }
 
-    let payload = HookPayload::from_codex_native(codex_event_name(hook_name), raw);
+    let mut payload = HookPayload::from_codex_native(codex_event_name(hook_name), raw);
+    payload.tool = tool.as_str().to_string();
     let result = common::dispatch_with_panic_guard("codex", hook_name, hook_noop(), || {
         get_codex_handler(hook_name)
             .map(|handler| handler(&db, &ctx, &payload))
@@ -1228,6 +1259,11 @@ fn build_codex_hook_command(command: &str) -> String {
 }
 
 fn build_expected_hook_json() -> Value {
+    hook_json_for("codex")
+}
+
+/// Hook config whose commands are `<hcom prefix> <tool>-<event>`.
+pub(crate) fn hook_json_for(tool: &str) -> Value {
     let mut hooks = serde_json::Map::new();
     for (event, command, matcher) in CODEX_HOOK_COMMANDS {
         let mut group = serde_json::Map::new();
@@ -1238,7 +1274,7 @@ fn build_expected_hook_json() -> Value {
             "hooks".into(),
             Value::Array(vec![serde_json::json!({
                 "type": "command",
-                "command": build_codex_hook_command(command),
+                "command": build_codex_hook_command(&command.replacen("codex", tool, 1)),
             })]),
         );
         hooks.insert(
