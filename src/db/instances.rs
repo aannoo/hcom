@@ -770,7 +770,7 @@ impl HcomDb {
             }
             tx.execute(
                 "DELETE FROM kv
-                 WHERE key LIKE 'events_sub:%'
+                 WHERE key >= 'events_sub:' AND key < 'events_sub;'
                    AND json_extract(value, '$.caller') = ?
                    AND COALESCE(json_extract(value, '$.delivery_only'), 0) != 1",
                 params![name],

@@ -1285,7 +1285,7 @@ fn handle_remote_sub_list(
 ) -> Result<Value, String> {
     let rows: Vec<String> = db
         .conn()
-        .prepare("SELECT value FROM kv WHERE key LIKE 'events_sub:%'")
+        .prepare("SELECT value FROM kv WHERE key >= 'events_sub:' AND key < 'events_sub;'")
         .map_err(|e| format!("sql error: {e}"))?
         .query_map([], |row| row.get::<_, String>(0))
         .map_err(|e| format!("sql error: {e}"))?

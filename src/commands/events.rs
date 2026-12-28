@@ -272,7 +272,7 @@ fn query_events(
 fn events_sub_list(db: &HcomDb) -> i32 {
     let rows: Vec<(String, String)> = db
         .conn()
-        .prepare("SELECT key, value FROM kv WHERE key LIKE 'events_sub:%'")
+        .prepare("SELECT key, value FROM kv WHERE key >= 'events_sub:' AND key < 'events_sub;'")
         .ok()
         .map(|mut stmt| {
             stmt.query_map([], |row| {

@@ -122,7 +122,8 @@ pub(crate) fn create_filter_subscription(
         sub_data["caller_kind"] = json!(resolve_caller_kind(db, caller));
     }
 
-    let _ = db.kv_set(&sub_key, Some(&sub_data.to_string()));
+    db.kv_set(&sub_key, Some(&sub_data.to_string()))
+        .map_err(|e| format!("Failed to save the subscription: {e}"))?;
 
     Ok(SubCreateOutcome::Created {
         id: sub_id,
@@ -171,7 +172,8 @@ pub(crate) fn build_and_insert_sql_subscription(
         sub_data["caller_kind"] = json!(resolve_caller_kind(db, caller));
     }
 
-    let _ = db.kv_set(&sub_key, Some(&sub_data.to_string()));
+    db.kv_set(&sub_key, Some(&sub_data.to_string()))
+        .map_err(|e| format!("Failed to save the subscription: {e}"))?;
 
     Ok(SubCreateOutcome::Created {
         id: sub_id,
@@ -221,6 +223,55 @@ fn kv_store_sub(db: &HcomDb, key: &str, sub: &serde_json::Value) {
     }
 }
 
+/// Change a stored subscription in place. Returns false if it is gone: whoever
+/// removed it decided so, and writing back a copy would bring it to life again.
+fn change_sub(db: &HcomDb, key: &str, new_value: &str, args: &[&dyn rusqlite::ToSql]) -> bool {
+    let mut params = args.to_vec();
+    params.push(&key);
+    let sql = format!(
+        "UPDATE kv SET value = {new_value} WHERE key = ?{}",
+        params.len()
+    );
+    match db.conn.execute(&sql, params.as_slice()) {
+        Ok(changed) => changed == 1,
+        Err(e) => {
+            crate::log::log_error("db", "subscription.change", &format!("{e}"));
+            false
+        }
+    }
+}
+
+/// Note that a subscription has seen an event. Never moves back.
+fn advance_sub(db: &HcomDb, key: &str, event_id: i64) -> bool {
+    change_sub(
+        db,
+        key,
+        "json_set(value, '$.last_id', MAX(COALESCE(json_extract(value, '$.last_id'), 0), ?1))",
+        &[&event_id],
+    )
+}
+
+/// Claim a hit before acting on it, so that a removed subscription stays silent
+/// and a one-time one fires once however many processes match it together.
+/// `stored` is the row as read: one created since, under the same key, is not
+/// the one that matched.
+fn claim_sub_hit(db: &HcomDb, key: &str, stored: &str, once: bool, event_id: i64) -> bool {
+    if !once {
+        return advance_sub(db, key, event_id);
+    }
+    match db.conn.execute(
+        "DELETE FROM kv WHERE key = ?1
+           AND json_extract(value, '$.created') IS json_extract(?2, '$.created')",
+        params![key, stored],
+    ) {
+        Ok(deleted) => deleted == 1,
+        Err(e) => {
+            crate::log::log_error("db", "subscription.claim", &format!("{e}"));
+            false
+        }
+    }
+}
+
 /// Clear agy grace timers when the target is working again (deliver/tool/active).
 fn clear_agy_reqwatch_idle_grace(db: &HcomDb, target: &str, only: Option<&HashSet<String>>) {
     for (key, sub, filters) in load_reqwatch_subs(db, only) {
@@ -233,12 +284,12 @@ fn clear_agy_reqwatch_idle_grace(db: &HcomDb, target: &str, only: Option<&HashSe
         if sub.get("idle_grace_until").is_none() {
             continue;
         }
-        let mut sub_mut = sub.clone();
-        if let Some(obj) = sub_mut.as_object_mut() {
-            obj.remove("idle_grace_until");
-            obj.remove("idle_grace_event_id");
-            kv_store_sub(db, &key, &sub_mut);
-        }
+        change_sub(
+            db,
+            &key,
+            "json_remove(value, '$.idle_grace_until', '$.idle_grace_event_id')",
+            &[],
+        );
     }
 }
 
@@ -396,10 +447,13 @@ pub(crate) fn create_request_watches(
 }
 
 /// Remove all event subscriptions owned by an instance.
+///
+/// Subscriptions are looked up by key range everywhere, because `LIKE` ignores
+/// case and so can't use the key's index: `;` is the character after `:`.
 pub(crate) fn cleanup_subscriptions(db: &HcomDb, name: &str) -> Result<u32> {
     let deleted = db.conn.execute(
         "DELETE FROM kv
-         WHERE key LIKE 'events_sub:%'
+         WHERE key >= 'events_sub:' AND key < 'events_sub;'
            AND json_extract(value, '$.caller') = ?
            AND COALESCE(json_extract(value, '$.delivery_only'), 0) != 1",
         params![name],
@@ -419,7 +473,7 @@ fn owned_subscriptions(db: &HcomDb, name: &str) -> Result<Vec<serde_json::Value>
     let newest = db.get_last_event_id();
     let mut stmt = db.conn.prepare(
         "SELECT value FROM kv
-         WHERE key LIKE 'events_sub:%'
+         WHERE key >= 'events_sub:' AND key < 'events_sub;'
            AND json_extract(value, '$.caller') = ?",
     )?;
     let rows = stmt.query_map(params![name], |row| row.get::<_, String>(0))?;
@@ -569,7 +623,7 @@ pub(crate) fn restore_stopped_subscriptions(db: &HcomDb, name: &str) -> Result<u
 pub(crate) fn cleanup_thread_memberships_for_name_reuse(db: &HcomDb, name: &str) -> Result<u32> {
     let deleted = db.conn.execute(
         "DELETE FROM kv
-         WHERE key LIKE 'events_sub:%'
+         WHERE key >= 'events_sub:' AND key < 'events_sub;'
            AND json_extract(value, '$.caller') = ?
            AND json_extract(value, '$.auto_thread_member') = 1
            AND COALESCE(json_extract(value, '$.delivery_only'), 0) = 1",
@@ -598,7 +652,7 @@ pub(crate) fn get_thread_members(db: &HcomDb, thread: &str) -> Vec<String> {
         .conn()
         .prepare(
             "SELECT value FROM kv
-             WHERE key LIKE 'events_sub:%'
+             WHERE key >= 'events_sub:' AND key < 'events_sub;'
                AND json_extract(value, '$.auto_thread_member') = 1
                AND json_extract(value, '$.thread_name') = ?
              ORDER BY json_extract(value, '$.created') ASC, key ASC",
@@ -789,7 +843,7 @@ fn fire_matching_subscriptions(
 ) {
     let rows: Vec<(String, String)> = match db.conn.prepare_cached(
         "SELECT key, value FROM kv
-         WHERE key LIKE 'events_sub:%'
+         WHERE key >= 'events_sub:' AND key < 'events_sub;'
            AND COALESCE(json_extract(value, '$.delivery_only'), 0) != 1
            AND COALESCE(json_extract(value, '$.delivery_only'), 'false') != 'true'",
     ) {
@@ -938,9 +992,7 @@ fn fire_matching_subscriptions(
                     )
                     .unwrap_or(0);
                 if waterline < request_id {
-                    let mut sub_mut = sub.clone();
-                    sub_mut["last_id"] = serde_json::json!(event_id);
-                    kv_store_sub(db, key, &sub_mut);
+                    advance_sub(db, key, event_id);
                     continue;
                 }
 
@@ -971,14 +1023,16 @@ fn fire_matching_subscriptions(
                     super::reqwatch_policy::ReqwatchNotifyDecision::Defer {
                         set_grace_if_absent,
                     } => {
-                        let mut sub_mut = sub.clone();
-                        sub_mut["last_id"] = serde_json::json!(event_id);
                         if set_grace_if_absent {
-                            sub_mut["idle_grace_until"] =
-                                serde_json::json!(now + AGY_REQWATCH_IDLE_GRACE_SEC);
-                            sub_mut["idle_grace_event_id"] = serde_json::json!(event_id);
+                            change_sub(
+                                db,
+                                key,
+                                "json_set(value, '$.idle_grace_until', ?1, \
+                                 '$.idle_grace_event_id', ?2)",
+                                &[&(now + AGY_REQWATCH_IDLE_GRACE_SEC), &event_id],
+                            );
                         }
-                        kv_store_sub(db, key, &sub_mut);
+                        advance_sub(db, key, event_id);
                         continue;
                     }
                     super::reqwatch_policy::ReqwatchNotifyDecision::Proceed => {}
@@ -986,16 +1040,12 @@ fn fire_matching_subscriptions(
             }
         }
 
-        let still_exists: bool = db
-            .conn
-            .query_row("SELECT 1 FROM kv WHERE key = ?", params![key], |_| Ok(true))
-            .unwrap_or(false);
-        if !still_exists {
-            continue;
-        }
-
         let caller = sub.get("caller").and_then(|v| v.as_str()).unwrap_or("");
         if caller.is_empty() {
+            continue;
+        }
+        let once = sub.get("once").and_then(|v| v.as_bool()).unwrap_or(false);
+        if !claim_sub_hit(db, key, value, once, event_id) {
             continue;
         }
 
@@ -1029,37 +1079,6 @@ fn fire_matching_subscriptions(
                 None => reaction.send(db),
             }
         }
-
-        if sub.get("once").and_then(|v| v.as_bool()).unwrap_or(false) {
-            if let Err(e) = db.kv_set(key, None) {
-                crate::log::log_error(
-                    "db",
-                    "check_event_subscriptions.kv_set_once",
-                    &format!("{e}"),
-                );
-            }
-        } else {
-            let mut sub_mut = sub.clone();
-            sub_mut["last_id"] = serde_json::json!(event_id);
-            match serde_json::to_string(&sub_mut) {
-                Ok(json) => {
-                    if let Err(e) = db.kv_set(key, Some(&json)) {
-                        crate::log::log_error(
-                            "db",
-                            "check_event_subscriptions.kv_set_cursor",
-                            &format!("{e}"),
-                        );
-                    }
-                }
-                Err(e) => {
-                    crate::log::log_error(
-                        "db",
-                        "check_event_subscriptions.serialize_cursor",
-                        &format!("{e}"),
-                    );
-                }
-            }
-        }
     }
 }
 
@@ -1070,7 +1089,7 @@ pub(crate) fn load_reqwatch_subs(
 ) -> Vec<(String, serde_json::Value, serde_json::Value)> {
     let rows: Vec<(String, String)> = match db
         .conn
-        .prepare_cached("SELECT key, value FROM kv WHERE key LIKE 'events_sub:reqwatch-%'")
+        .prepare_cached("SELECT key, value FROM kv WHERE key >= 'events_sub:reqwatch-' AND key < 'events_sub:reqwatch.'")
     {
         Ok(mut stmt) => stmt
             .query_map([], |row| {
@@ -3508,5 +3527,130 @@ mod tests {
         );
 
         cleanup_test_db(db_path);
+    }
+
+    fn stored_sub(db: &HcomDb, once: bool, extra: serde_json::Value) -> (String, String) {
+        let mut sub = json!({
+            "id": "sub-1", "caller": "luna", "sql": "type = 'life'",
+            "created": 1.5, "last_id": 0, "once": once,
+        });
+        sub.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let value = sub.to_string();
+        db.kv_set("events_sub:sub-1", Some(&value)).unwrap();
+        ("events_sub:sub-1".to_string(), value)
+    }
+
+    fn notifications(db: &HcomDb) -> i64 {
+        db.conn()
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE type = 'message' AND data LIKE '%sub-1%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn a_one_time_subscription_is_claimed_once() {
+        let (db, path) = setup_full_test_db();
+        let other = HcomDb::open_raw(&path).unwrap();
+        let (key, value) = stored_sub(&db, true, json!({}));
+        // Something else about the row changed since it was read.
+        assert!(advance_sub(&other, &key, 3));
+        assert!(claim_sub_hit(&db, &key, &value, true, 7));
+        assert!(!claim_sub_hit(&other, &key, &value, true, 7));
+
+        // The user subscribed again meanwhile: that one has yet to fire.
+        stored_sub(&db, true, json!({"created": 2.5}));
+        assert!(!claim_sub_hit(&other, &key, &value, true, 7));
+        assert!(db.kv_get(&key).unwrap().is_some());
+        cleanup_test_db(path);
+    }
+
+    #[test]
+    fn a_removed_subscription_is_not_brought_back() {
+        let (db, path) = setup_full_test_db();
+        let (key, value) = stored_sub(&db, false, json!({}));
+        assert!(claim_sub_hit(&db, &key, &value, false, 7));
+        // An older event handled late still counts, without moving back.
+        assert!(claim_sub_hit(&db, &key, &value, false, 5));
+        let sub: serde_json::Value =
+            serde_json::from_str(&db.kv_get(&key).unwrap().unwrap()).unwrap();
+        assert_eq!(sub["last_id"], 7);
+        assert_eq!(sub["caller"], "luna");
+
+        db.kv_set(&key, None).unwrap();
+        assert!(!claim_sub_hit(&db, &key, &value, false, 8));
+        assert!(!advance_sub(&db, &key, 8));
+        assert_eq!(db.kv_get(&key).unwrap(), None);
+        cleanup_test_db(path);
+    }
+
+    #[test]
+    fn concurrent_events_fire_a_one_time_subscription_once() {
+        let (db, path) = setup_full_test_db();
+        db.conn()
+            .execute(
+                "INSERT INTO instances (name, created_at) VALUES ('luna', 1.0)",
+                [],
+            )
+            .unwrap();
+        for round in 1..=5 {
+            stored_sub(&db, true, json!({}));
+            let barrier = std::sync::Barrier::new(4);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        let db = HcomDb::open_raw(&path).unwrap();
+                        barrier.wait();
+                        db.log_event("life", "nova", &json!({"action": "ready"}))
+                            .unwrap();
+                    });
+                }
+            });
+            assert_eq!(notifications(&db), round);
+        }
+        cleanup_test_db(path);
+    }
+
+    #[test]
+    fn subscription_lookups_use_the_key_index() {
+        let (db, path) = setup_full_test_db();
+        for key in [
+            "events_sub",
+            "events_sub:reqwatch-1",
+            "events_sub:sub-1",
+            "events_sub;x",
+            "events_suc:x",
+        ] {
+            db.kv_set(key, Some("{}")).unwrap();
+        }
+        for (range, expected) in [
+            (
+                "key >= 'events_sub:' AND key < 'events_sub;'",
+                vec!["events_sub:reqwatch-1", "events_sub:sub-1"],
+            ),
+            (
+                "key >= 'events_sub:reqwatch-' AND key < 'events_sub:reqwatch.'",
+                vec!["events_sub:reqwatch-1"],
+            ),
+        ] {
+            let strings = |sql: String, column: usize| -> Vec<String> {
+                db.conn()
+                    .prepare(&sql)
+                    .unwrap()
+                    .query_map([], |row| row.get(column))
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect()
+            };
+            let query = format!("SELECT key, value FROM kv WHERE {range} ORDER BY key");
+            assert_eq!(strings(query.clone(), 0), expected);
+            let plan = strings(format!("EXPLAIN QUERY PLAN {query}"), 3).join("\n");
+            assert!(plan.contains("SEARCH") && !plan.contains("SCAN"), "{plan}");
+        }
+        cleanup_test_db(path);
     }
 }

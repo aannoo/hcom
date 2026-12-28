@@ -518,7 +518,10 @@ fn listen_with_filter(
         "last_id": db.get_last_event_id(),
         "created": now_ts,
     });
-    let _ = db.kv_set(&sub_key, Some(&sub_data.to_string()));
+    if let Err(e) = db.kv_set(&sub_key, Some(&sub_data.to_string())) {
+        eprintln!("Error: Failed to save the subscription: {e}");
+        return 1;
+    }
 
     // Setup notify
     let notify_server = NotifyServer::new().ok();
