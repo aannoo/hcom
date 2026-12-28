@@ -99,7 +99,7 @@ const EVENTS_FOLLOW: &[HelpEntry] = &[
     ),
     (
         "",
-        "A {\"db_reset\": true} line means hcom reset ran and ids restarted",
+        "A {\"db_reset\": true} line means hcom reset archived all earlier events",
     ),
 ];
 

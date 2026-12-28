@@ -17,7 +17,8 @@ use crate::shared::ST_ACTIVE;
 
 // An open SQLite connection continues to address an unlinked database on Unix.
 // Keep the file identity from when the connection was opened so the TUI can
-// reconnect after `hcom reset` replaces hcom.db from another terminal.
+// reconnect after another process replaces a damaged hcom.db, or an older hcom
+// resets it. A normal `hcom reset` clears it in place.
 #[cfg(unix)]
 type DbFileId = (u64, u64);
 
@@ -29,8 +30,7 @@ fn db_file_id(path: &std::path::Path) -> Option<DbFileId> {
     Some((metadata.dev(), metadata.ino()))
 }
 
-// On Windows reset cannot replace a database while another process holds it
-// open: remove_file reports the lock error and leaves the original DB intact.
+// Windows can't replace a database that we hold open.
 #[cfg(not(unix))]
 type DbFileId = ();
 
@@ -154,10 +154,10 @@ impl DbDataSource {
         self.conn.as_ref()
     }
 
-    /// Drop a connection to a database that `hcom reset` has replaced.
+    /// Drop a connection to a database file that has been replaced.
     ///
-    /// A missing file is intentionally ignored: reset briefly removes the old
-    /// file before bootstrapping the new one, and opening it during that window
+    /// A missing file is intentionally ignored: replacing it briefly
+    /// removes the old file before creating the new one, and opening it during that window
     /// would create an empty database from the read-only TUI process.
     fn reconnect_if_database_replaced(&mut self) -> bool {
         #[cfg(unix)]

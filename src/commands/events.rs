@@ -16,10 +16,10 @@ use serde_json::{Value, json};
 
 use crate::core::filters::{EventFilterArgs, build_sql_from_flags, resolve_filter_names};
 use crate::core::launch_status::wait_for_launch;
-use crate::db::HcomDb;
 use crate::db::subscriptions::{
     SubCreateOutcome, build_and_insert_sql_subscription, create_filter_subscription,
 };
+use crate::db::{DbReset, HcomDb};
 use crate::shared::CommandContext;
 
 /// Parsed arguments for `hcom events`.
@@ -873,9 +873,9 @@ fn write_event_line(out: &mut impl std::io::Write, value: &Value) -> bool {
 /// Starts at the newest event, or after `after_id`; `last` first replays that
 /// many recent matches. Polls on a short tick instead of registering a wake
 /// endpoint, because a follower normally ends with Ctrl-C and would strand the
-/// endpoint row. When the DB file is replaced (`hcom reset`), the stream
-/// reopens it and prints `{"db_reset": true}`: event ids restart, so saved
-/// cursors are no longer valid.
+/// endpoint row. When the conversation is reset (`hcom reset`), the stream
+/// prints `{"db_reset": true}` and goes on with the new one. Event ids continue,
+/// except when the DB file itself had to be replaced: then they restart.
 fn events_follow(
     filter_query: &str,
     last: Option<usize>,
@@ -929,55 +929,27 @@ fn events_follow(
 
     let query = format!("SELECT * FROM events_v WHERE id > ?{filter_query} ORDER BY id LIMIT ?");
     loop {
-        if db.reconnect_if_stale() {
-            cursor = 0;
-            if !write_event_line(&mut out, &json!({"db_reset": true})) {
-                return 0;
-            }
-        }
-
-        let mut fetched = 0;
-        let mut stmt = match db.conn().prepare(&query) {
-            Ok(stmt) => stmt,
-            Err(e) => {
-                eprintln!("Error in SQL WHERE clause: {e}");
-                return 2;
-            }
-        };
         // Query errors are fatal: a bad --sql (e.g. an unbound `?`) would
         // otherwise poll forever with no output. The caller can restart from
         // the last id it saw.
-        let mut rows = match stmt.query(rusqlite::params![cursor, FOLLOW_BATCH]) {
-            Ok(rows) => rows,
+        let (reset, rows) = match next_follow_batch(&mut db, &query, &mut cursor) {
+            Ok(batch) => batch,
             Err(e) => {
                 eprintln!("Error in SQL WHERE clause: {e}");
                 return 2;
             }
         };
-        loop {
-            let row = match rows.next() {
-                Ok(Some(row)) => row,
-                Ok(None) => break,
-                Err(e) => {
-                    eprintln!("Error reading events: {e}");
-                    return 2;
-                }
-            };
-            fetched += 1;
-            // Advance past unparseable rows too, or the stream would stall on them.
-            if let Ok(id) = row.get::<_, i64>("id") {
-                cursor = id;
-            }
-            if let Ok(event) = parse_event_row(row)
-                && !write_event_line(&mut out, &render(&event))
-            {
+        if reset && !write_event_line(&mut out, &json!({"db_reset": true})) {
+            return 0;
+        }
+        let fetched = rows.len();
+        for event in rows.into_iter().flatten() {
+            if !write_event_line(&mut out, &render(&event)) {
                 return 0;
             }
         }
-        drop(rows);
-        drop(stmt);
 
-        if fetched < FOLLOW_BATCH {
+        if fetched < FOLLOW_BATCH as usize {
             // Like `tail -f`: when the reader is gone (`| head -1` done), exit
             // now rather than on the next matching event, which may never come.
             if crate::sys::io::stdout_reader_gone() {
@@ -986,6 +958,40 @@ fn events_follow(
             std::thread::sleep(FOLLOW_POLL_INTERVAL);
         }
     }
+}
+
+/// Read the events after `cursor` and move it past them. Also returns whether
+/// the conversation was reset since the last call, before any of these events.
+/// Rows that can't be parsed are `None`: they count, or the stream would stall.
+fn next_follow_batch(
+    db: &mut HcomDb,
+    query: &str,
+    cursor: &mut i64,
+) -> rusqlite::Result<(bool, Vec<Option<Value>>)> {
+    // One read transaction, so a reset can't slip in between the two reads. It
+    // ends before anything is printed: a slow reader must not hold it open.
+    db.conn().execute_batch("BEGIN")?;
+    let reset = db.reconnect_if_stale();
+    if reset == Some(DbReset::Replaced) {
+        *cursor = 0;
+    }
+    let read = (|| -> rusqlite::Result<_> {
+        let mut stmt = db.conn().prepare(query)?;
+        let mut rows = stmt.query(rusqlite::params![*cursor, FOLLOW_BATCH])?;
+        let mut events = Vec::new();
+        while let Some(row) = rows.next()? {
+            if let Ok(id) = row.get::<_, i64>("id") {
+                *cursor = id;
+            }
+            events.push(parse_event_row(row).ok());
+        }
+        Ok(events)
+    })();
+    // A replaced file came with a new connection, which has no transaction.
+    if !db.conn().is_autocommit() {
+        db.conn().execute_batch("COMMIT")?;
+    }
+    Ok((reset.is_some(), read?))
 }
 
 // ── Wait Mode ────────────────────────────────────────────────────────────
@@ -1475,6 +1481,34 @@ pub fn cmd_events(db: &HcomDb, args: &EventsArgs, ctx: Option<&CommandContext>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn follow_reports_a_reset_with_the_events_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || HcomDb::open_at(&dir.path().join("hcom.db")).unwrap();
+        let say = |text: &str| {
+            let data = json!({"from": "luna", "text": text});
+            open().log_event("message", "luna", &data).unwrap()
+        };
+        let query = "SELECT * FROM events_v WHERE id > ? ORDER BY id LIMIT ?";
+        let mut db = open();
+        let mut cursor = 0;
+        let mut next = || {
+            let (reset, rows) = next_follow_batch(&mut db, query, &mut cursor).unwrap();
+            let ids: Vec<i64> = rows
+                .into_iter()
+                .map(|event| event.unwrap()["id"].as_i64().unwrap())
+                .collect();
+            (reset, ids)
+        };
+
+        let first = say("before");
+        assert_eq!(next(), (false, vec![first]));
+        open().reset(false).unwrap();
+        let last = say("after");
+        assert_eq!(next(), (true, vec![last - 1, last]));
+        assert_eq!(next(), (false, vec![]));
+    }
 
     #[test]
     fn remote_truncation_is_reported_with_counts_and_cut_events() {

@@ -27,6 +27,7 @@ mod instances;
 mod kv;
 mod notify;
 pub(crate) mod reqwatch_policy;
+mod reset;
 mod sessions;
 pub(crate) mod subscriptions;
 
@@ -35,6 +36,7 @@ pub use instances::InstanceRow;
 #[allow(unused_imports)]
 pub use instances::InstanceStatus;
 pub use instances::observe_pid_identity;
+pub use reset::DbReset;
 
 /// Schema version - bump on any schema change.
 const SCHEMA_VERSION: i32 = 20;
@@ -102,6 +104,8 @@ pub struct HcomDb {
     conn: Connection,
     db_path: std::path::PathBuf,
     db_inode: u64,
+    /// Resets of this file seen so far (see `reset`).
+    reset_count: i64,
     settings: ConnSettings,
 }
 
@@ -307,11 +311,13 @@ impl HcomDb {
         let conn = Self::open_connection(db_path, &settings)?;
 
         let inode = get_inode(db_path);
+        let reset_count = reset::read_reset_count(&conn).unwrap_or(0);
 
         Ok(Self {
             conn,
             db_path: db_path.to_path_buf(),
             db_inode: inode,
+            reset_count,
             settings,
         })
     }
@@ -343,14 +349,18 @@ impl HcomDb {
         }
     }
 
-    /// Reconnect if the DB file was replaced (e.g., by hcom reset / schema bump).
-    /// Long-lived threads (PTY delivery, listeners) hold an open connection to the
-    /// old inode; this moves them onto the new DB file.
-    /// Returns true if reconnection happened.
-    pub fn reconnect_if_stale(&mut self) -> bool {
+    /// Notice that the conversation was reset since the last call, for threads
+    /// that hold a connection for long (PTY delivery, listeners). If the file
+    /// itself was replaced (a damaged or unmigratable database, or a reset by
+    /// an older hcom), this also moves the connection onto the new one.
+    pub fn reconnect_if_stale(&mut self) -> Option<DbReset> {
         let current_inode = get_inode(&self.db_path);
         if current_inode == 0 || current_inode == self.db_inode {
-            return false;
+            // Unreadable right now says nothing; ask again next time.
+            let count = self.read_reset_count().ok()?;
+            let was_reset = count != self.reset_count;
+            self.reset_count = count;
+            return was_reset.then_some(DbReset::Cleared);
         }
         // DB file replaced — reconnect
         use crate::log::{log_error, log_info};
@@ -385,7 +395,8 @@ impl HcomDb {
                 );
                 self.conn = new_conn;
                 self.db_inode = current_inode;
-                true
+                self.reset_count = self.read_reset_count().unwrap_or(0);
+                Some(DbReset::Replaced)
             }
             Err(e) => {
                 log_error(
@@ -393,7 +404,7 @@ impl HcomDb {
                     "db.reconnect_fail",
                     &format!("Failed to reconnect: {}", e),
                 );
-                false
+                None
             }
         }
     }
@@ -685,6 +696,7 @@ impl HcomDb {
     fn reopen(&mut self) -> Result<()> {
         self.conn = Self::open_connection(&self.db_path, &self.settings)?;
         self.db_inode = get_inode(&self.db_path);
+        self.reset_count = self.read_reset_count().unwrap_or(0);
         Ok(())
     }
 
@@ -935,27 +947,10 @@ impl HcomDb {
     /// Archive current database at a given path.
     /// WAL checkpoint, copy to archive dir (sibling archive/ directory), delete original.
     ///
-    /// Known, deliberately deferred limitation on Windows: the `remove_file`
-    /// below can fail even though the caller already released its own
-    /// connection (see `ensure_schema`). Windows only allows deleting a file
-    /// while other handles remain open if *every* one of those handles was
-    /// opened with `FILE_SHARE_DELETE` — and SQLite's Windows VFS (and thus
-    /// rusqlite's default `Connection::open`) does not request that flag.
-    /// Unix has no equivalent restriction; `unlink` on an open file always
-    /// succeeds there, which is why this asymmetry doesn't show up in the
-    /// Unix path at all.
-    ///
-    /// In practice this only bites when a schema-version mismatch forces an
-    /// archive-and-reset (rare) while some other hcom process — another agent
-    /// instance, a relay worker, a hook invocation — still has the same DB
-    /// file open anywhere on the machine. When that happens, this call
-    /// returns a real, un-recoverable-in-place `Err`; there is no retry that
-    /// helps within this function. A proper fix would need a different
-    /// strategy entirely — e.g. copying the live file's contents into a fresh
-    /// DB and resetting schema in place, rather than deleting the original —
-    /// so no cross-process handle-closing coordination is required. That is a
-    /// larger change than this narrow Windows-support pass and is deferred
-    /// given how rare schema mismatches are in practice.
+    /// Only for a database that can't be kept: `hcom reset` clears a healthy one
+    /// in place. On Windows this fails, leaving the database alone, while any
+    /// other process has the file open: SQLite doesn't open it with
+    /// `FILE_SHARE_DELETE`.
     fn archive_db_at(db_path: &std::path::Path) -> Result<Option<String>> {
         if !db_path.exists() {
             return Ok(None);
@@ -969,23 +964,7 @@ impl HcomDb {
             let _ = temp_conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE)");
         }
 
-        // Create archive directory next to the DB file
-        let parent = db_path
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new("."));
-        let timestamp = crate::commands::reset_ops::get_archive_timestamp();
-        let archive_root = parent.join("archive");
-        std::fs::create_dir_all(&archive_root)?;
-        // Two archives in one second must not overwrite each other.
-        let mut archive_dir = archive_root.join(format!("session-{timestamp}"));
-        let mut copy = 1;
-        while let Err(e) = std::fs::create_dir(&archive_dir) {
-            if e.kind() != std::io::ErrorKind::AlreadyExists {
-                return Err(e.into());
-            }
-            copy += 1;
-            archive_dir = archive_root.join(format!("session-{timestamp}-{copy}"));
-        }
+        let archive_dir = reset::new_archive_dir(db_path)?;
 
         // Copy DB files to archive
         let db_name = db_path
@@ -1002,9 +981,7 @@ impl HcomDb {
         }
 
         // Delete original
-        std::fs::remove_file(db_path)?;
-        let _ = std::fs::remove_file(&db_wal);
-        let _ = std::fs::remove_file(&db_shm);
+        reset::remove_database_files(db_path)?;
 
         Ok(Some(archive_dir.to_string_lossy().to_string()))
     }
@@ -1093,7 +1070,7 @@ impl HcomDb {
             .db_path
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."));
-        let device_id = std::fs::read_to_string(hcom_dir.join(".tmp").join("device_uuid"))
+        let device_id = std::fs::read_to_string(hcom_dir.join(".tmp").join("device_id"))
             .unwrap_or_else(|_| "unknown".to_string())
             .trim()
             .to_string();
@@ -1300,7 +1277,7 @@ pub(super) mod tests {
         drop(HcomDb::open_raw(&db_path).unwrap());
         std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
 
-        assert!(db.reconnect_if_stale());
+        assert_eq!(db.reconnect_if_stale(), Some(DbReset::Replaced));
         assert_eq!(mode(&db_path), 0o600);
     }
 
@@ -1355,12 +1332,12 @@ pub(super) mod tests {
         let _ = std::fs::remove_file(crate::paths::sidecar_path(&path, "-wal"));
         let _ = std::fs::remove_file(crate::paths::sidecar_path(&path, "-shm"));
 
-        assert!(kept.reconnect_if_stale());
+        assert_eq!(kept.reconnect_if_stale(), Some(DbReset::Replaced));
         assert_eq!(pragma_i64(&kept, "synchronous"), 1);
         assert_eq!(pragma_i64(&kept, "busy_timeout"), 7000);
 
         // Negative control: a handle that was never relaxed stays FULL / 5000.
-        assert!(plain.reconnect_if_stale());
+        assert_eq!(plain.reconnect_if_stale(), Some(DbReset::Replaced));
         assert_eq!(pragma_i64(&plain, "synchronous"), 2);
         assert_eq!(pragma_i64(&plain, "busy_timeout"), 5000);
 
@@ -1371,7 +1348,7 @@ pub(super) mod tests {
         std::fs::rename(&staged, &path).unwrap();
         let _ = std::fs::remove_file(crate::paths::sidecar_path(&path, "-wal"));
         let _ = std::fs::remove_file(crate::paths::sidecar_path(&path, "-shm"));
-        assert!(kept.reconnect_if_stale());
+        assert_eq!(kept.reconnect_if_stale(), Some(DbReset::Replaced));
         assert_eq!(pragma_i64(&kept, "busy_timeout"), 8000);
         assert_eq!(pragma_i64(&kept, "synchronous"), 1);
     }

@@ -31,7 +31,7 @@ pub fn cmd_reset(db: HcomDb, args: &ResetArgs, ctx: Option<&CommandContext>) -> 
     cmd_reset_database(db, args, ctx)
 }
 
-/// Handle reset modes that do not replace the database.
+/// Handle reset modes that do not clear the database.
 ///
 /// The router calls this first so it can retain its connection and perform
 /// normal post-command delivery. `cmd_reset` also calls it for direct callers.
@@ -72,24 +72,14 @@ fn cmd_reset_database(db: HcomDb, args: &ResetArgs, ctx: Option<&CommandContext>
     // Clean temp files
     super::reset_ops::clean_temp_files();
 
-    // Explicitly release command-owned database connection before archive/clear.
-    // On Windows, SQLite's open file handle prevents deleting hcom.db, hcom.db-wal, and hcom.db-shm.
-    drop(db);
-
-    // Archive and clear database
-    let archive_exit =
-        super::reset_ops::print_archive_result(super::reset_ops::archive_and_clear_db());
+    let archive_exit = super::reset_ops::print_archive_result(db.reset(target.is_none()));
     if archive_exit != 0 {
         return archive_exit;
     }
 
-    // For reset all: clear pidtrack before recovery can trigger
     if target == Some(ResetTarget::All) {
         super::reset_ops::clear_full_reset_artifacts();
     }
-
-    // Log reset event to fresh DB
-    super::reset_ops::bootstrap_fresh_db();
 
     // Respawn relay worker (was stopped above) and push reset event to remote devices.
     // ensure_worker re-reads config, so this is a no-op when relay is not configured.

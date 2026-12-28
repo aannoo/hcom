@@ -2135,8 +2135,8 @@ pub fn run_delivery_loop(
                         .is_ok_and(|s| !s.ready || s.before_cursor.is_none());
             }
 
-            // Detect DB file replacement (hcom reset / schema bump) and reconnect
-            if db.reconnect_if_stale() {
+            // Detect hcom reset / DB file replacement, and reconnect if needed
+            if db.reconnect_if_stale().is_some() {
                 liveness.invalidate();
             }
 
@@ -2284,8 +2284,8 @@ pub fn run_delivery_loop(
                         );
                     }
 
-                    // Detect DB file replacement (hcom reset / schema bump) and reconnect
-                    if db.reconnect_if_stale() {
+                    // Detect hcom reset / DB file replacement, and reconnect if needed
+                    if db.reconnect_if_stale().is_some() {
                         liveness.invalidate();
                     }
 
@@ -2980,7 +2980,7 @@ pub fn run_delivery_loop(
                         break;
                     }
 
-                    if db.reconnect_if_stale() {
+                    if db.reconnect_if_stale().is_some() {
                         liveness.invalidate();
                     }
                     liveness.refresh(

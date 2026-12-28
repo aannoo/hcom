@@ -104,7 +104,7 @@ fn render_reset_all_preview(state: &ResetPreviewState) -> String {
          Actions:\n  \
          1. Stop all {instance_count} local instances (kills processes, logs snapshots)\n  \
          2. Archive database to {archive}/session-<timestamp>/\n  \
-         3. Delete database (hcom.db)\n  \
+         3. Clear database (hcom.db)\n  \
          4. Remove hooks and legacy installs ({hook_labels})\n  \
          5. Archive and delete config.toml + env\n  \
          6. Clear device identity (new UUID on next relay)\n  \
@@ -131,8 +131,8 @@ fn render_reset_preview(state: &ResetPreviewState) -> String {
          \u{2022} {event_count} events in database\n\n\
          Actions:\n  \
          1. Archive database to {archive}/session-<timestamp>/\n  \
-         2. Delete database (hcom.db, hcom.db-wal, hcom.db-shm)\n  \
-         3. Log reset event to fresh database\n  \
+         2. Clear database (hcom.db)\n  \
+         3. Log reset event\n  \
          4. Sync with relay (push reset, pull fresh state)\n\n\
          Note: Instance rows are deleted but snapshots preserved in archive.\n      \
          Query archived sessions with: {hcom_cmd} archive\n\n\
