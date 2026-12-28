@@ -71,6 +71,22 @@ impl PidEntry {
     fn reused(&self, pid: u32) -> bool {
         crate::sys::process::is_reused(pid, non_empty(&self.pid_identity))
     }
+
+    /// Whether `other`, recorded under the same number and running now, is not
+    /// the process this entry is about.
+    fn is_other_process(&self, pid: u32, other: &PidEntry) -> bool {
+        let differ = |a: &str, b: &str| !a.is_empty() && !b.is_empty() && a != b;
+        if differ(&self.pid_identity, &other.pid_identity)
+            || differ(&self.pid_namespace, &other.pid_namespace)
+        {
+            return true;
+        }
+        // Without an identity to compare with, ask the process itself. That
+        // says nothing about a number from another namespace.
+        other.pid_identity.is_empty()
+            && !self.in_foreign_namespace(crate::sys::process::own_pid_namespace().as_deref())
+            && self.reused(pid)
+    }
 }
 
 fn non_empty(value: &str) -> Option<&str> {
@@ -397,7 +413,49 @@ pub fn record_pid(rec: &PidRecord<'_>) {
     });
 }
 
-    write_raw(hcom_dir, &data);
+/// Track agents whose rows are about to be archived. An entry that is already
+/// there keeps what `running` doesn't know, such as its terminal pane.
+pub fn track_running(hcom_dir: &Path, running: Vec<(u32, PidEntry)>) {
+    if running.is_empty() {
+        return;
+    }
+    edit_pidfile(hcom_dir, |data| {
+        for (pid, new) in running {
+            let key = pid.to_string();
+            let Some(entry) = data
+                .get_mut(&key)
+                .filter(|entry| !entry.is_other_process(pid, &new))
+            else {
+                data.insert(key, new);
+                continue;
+            };
+            // Recovery reuses the last name.
+            for name in new.names {
+                entry.names.retain(|known| *known != name);
+                entry.names.push(name);
+            }
+            for (known, value) in [
+                (&mut entry.tool, new.tool),
+                (&mut entry.directory, new.directory),
+                (&mut entry.process_id, new.process_id),
+                (&mut entry.session_id, new.session_id),
+                (&mut entry.pid_identity, new.pid_identity),
+                (&mut entry.pid_namespace, new.pid_namespace),
+            ] {
+                if !value.is_empty() {
+                    *known = value;
+                }
+            }
+            for (known, value) in [
+                (&mut entry.notify_port, new.notify_port),
+                (&mut entry.inject_port, new.inject_port),
+            ] {
+                if value != 0 {
+                    *known = value;
+                }
+            }
+        }
+    });
 }
 
 /// Tracked processes that run now and can be judged from here, for display:
@@ -792,6 +850,38 @@ mod tests {
         assert!(read_running(dir.path()).unwrap().is_empty());
         assert!(get_orphan_processes(dir.path(), None).is_empty());
         assert_eq!(read_raw(dir.path()).len(), 1);
+    }
+
+    #[test]
+    fn tracking_a_running_agent_compares_it_with_the_recorded_one() {
+        let own = crate::sys::process::identity(std::process::id()).unwrap();
+        // (recorded identity and namespace, incoming ones, same process)
+        for (recorded, incoming, same) in [
+            // Not a process here: what our PID says is beside the point.
+            (("theirs", "pid:[1]"), ("theirs", "pid:[1]"), true),
+            (("theirs", "pid:[1]"), ("", ""), true),
+            (("theirs", "pid:[1]"), ("other", "pid:[1]"), false),
+            (("theirs", "pid:[1]"), ("theirs", "pid:[2]"), false),
+            ((own.as_str(), ""), ("", ""), true),
+            (("gone", ""), ("", ""), false),
+            (("", ""), (own.as_str(), ""), true),
+        ] {
+            let dir = make_temp_dir();
+            let pid = track_self(dir.path(), recorded.0, recorded.1);
+            edit_pidfile(dir.path(), |data| {
+                data.get_mut(&pid.to_string()).unwrap().pane_id = "pane-1".into();
+            });
+            let new = PidEntry {
+                names: vec!["nova".into()],
+                pid_identity: incoming.0.into(),
+                pid_namespace: incoming.1.into(),
+                ..Default::default()
+            };
+            track_running(dir.path(), vec![(pid, new)]);
+            let entry = &read_raw(dir.path())[&pid.to_string()];
+            let expected = if same { "pane-1" } else { "" };
+            assert_eq!(entry.pane_id, expected, "{recorded:?} {incoming:?}");
+        }
     }
 
     #[test]

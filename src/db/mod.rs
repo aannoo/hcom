@@ -17,7 +17,6 @@
 //! - Registering notify endpoints
 
 use anyhow::{Context, Result};
-use chrono::Utc;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 use crate::shared::time::now_epoch_f64;
@@ -147,6 +146,28 @@ impl ConnSettings {
         ))?;
         Ok(())
     }
+}
+
+/// Whether SQLite failed to reach or lock the database, as opposed to finding
+/// something wrong in it. Says nothing about whether the database is usable.
+fn is_access_error(error: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode::*;
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<rusqlite::Error>())
+        .filter_map(|e| e.sqlite_error_code())
+        .any(|code| {
+            matches!(
+                code,
+                DatabaseBusy
+                    | DatabaseLocked
+                    | DiskFull
+                    | ReadOnly
+                    | SystemIoFailure
+                    | CannotOpen
+                    | PermissionDenied
+            )
+        })
 }
 
 fn get_inode(path: &std::path::Path) -> u64 {
@@ -582,74 +603,89 @@ impl HcomDb {
                 self.init_db()?;
                 Ok(())
             }
-            SchemaCompat::NeedsArchive(reason, old_version) => {
-                if let Some(version) = old_version {
-                    // A DB can be stamped at some version yet be missing columns
-                    // an earlier migration should have added ("stamped without
-                    // migration"). The stamp alone can't tell us how far back to
-                    // start, so key off the columns actually present.
-                    let migrate_from = self.repair_migrate_from(version);
-                    match self.try_apply_migrations(migrate_from) {
-                        Ok(true) => return Ok(()),
-                        Ok(false) => {}
-                        Err(e) => {
-                            crate::log::log_warn(
-                                "db",
-                                "schema.migration_failed",
-                                &format!("v{} -> v{} failed: {}", migrate_from, SCHEMA_VERSION, e),
-                            );
-                        }
+            SchemaCompat::NeedsArchive(reason, _) => {
+                match self.try_apply_migrations() {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    // The database is fine, this process just couldn't get at
+                    // it: archiving would take it away from everyone.
+                    Err(e) if is_access_error(&e) => {
+                        return Err(e.context(format!("could not migrate the database ({reason})")));
+                    }
+                    Err(e) => {
+                        crate::log::log_warn(
+                            "db",
+                            "schema.migration_failed",
+                            &format!("{reason}: migrating to v{SCHEMA_VERSION} failed: {e}"),
+                        );
                     }
                 }
-                eprintln!("hcom: {}, archiving...", reason);
-
-                // Snapshot running instances to pidtrack before archive so orphan
-                // recovery can re-register them into the fresh DB.
-                self.snapshot_running_to_pidtrack();
-
-                // Release our handle to the old DB file before archiving. Windows
-                // refuses to delete a file that still has an open handle; Unix
-                // unlinks an open file fine, so this is a no-op there.
-                //
-                // This only releases *our own* connection. If any other hcom
-                // process — another agent instance, a relay worker, a hook
-                // invocation — has the same DB file open at this moment, the
-                // `remove_file` inside `archive_db_at` below can still fail on
-                // Windows; see the doc comment there for why closing our own
-                // handle isn't sufficient in general.
-                self.conn = Connection::open_in_memory()?;
-
-                // Archive the old DB
-                let archive_path = Self::archive_db_at(&self.db_path)?;
-                if let Some(ref path) = archive_path {
-                    eprintln!("hcom: Archived to {}", path);
-                    eprintln!("       Query with: hcom archive 1");
-                }
-
-                // Reconnect to fresh DB file
-                let new_conn =
-                    Self::open_connection(&self.db_path, &self.settings).with_context(|| {
-                        format!(
-                            "Failed to reopen DB after archive: {}",
-                            self.db_path.display()
-                        )
-                    })?;
-                self.conn = new_conn;
-                self.db_inode = get_inode(&self.db_path);
-
-                // Init fresh schema
-                self.init_db()?;
-
-                // Log reset event to fresh DB
-                self.log_reset_event()?;
-
-                Ok(())
+                self.archive_and_recreate()
             }
             SchemaCompat::StaleProcess => {
                 // DB is newer than our code — work with it, don't archive
                 Ok(())
             }
         }
+    }
+
+    /// Move an unusable database to the archive and start a fresh one. One
+    /// process at a time: whoever waited here finds the replacement in place.
+    fn archive_and_recreate(&mut self) -> Result<()> {
+        let mut lock_path = self.db_path.as_os_str().to_os_string();
+        lock_path.push(".archive.lock");
+        // Held until this function returns.
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .context("Failed to open the database archive lock")?;
+        crate::sys::fs::lock_exclusive(&lock).context("Failed to lock the database archive")?;
+
+        self.reopen()?;
+        let reason = match self.check_schema_compat()? {
+            SchemaCompat::Ok => return self.init_db(),
+            SchemaCompat::StaleProcess => return Ok(()),
+            SchemaCompat::NeedsArchive(reason, _) => reason,
+        };
+        eprintln!("hcom: {}, archiving...", reason);
+
+        // Snapshot running instances to pidtrack before archive so orphan
+        // recovery can re-register them into the fresh DB.
+        self.snapshot_running_to_pidtrack();
+
+        // Release our handle to the old DB file before archiving. Windows
+        // refuses to delete a file that still has an open handle; Unix
+        // unlinks an open file fine, so this is a no-op there.
+        //
+        // This only releases *our own* connection. If any other hcom
+        // process — another agent instance, a relay worker, a hook
+        // invocation — has the same DB file open at this moment, the
+        // `remove_file` inside `archive_db_at` below can still fail on
+        // Windows; see the doc comment there for why closing our own
+        // handle isn't sufficient in general.
+        self.conn = Connection::open_in_memory()?;
+
+        // Archive the old DB
+        let archive_path = Self::archive_db_at(&self.db_path)?;
+        if let Some(ref path) = archive_path {
+            eprintln!("hcom: Archived to {}", path);
+            eprintln!("       Query with: hcom archive 1");
+        }
+
+        self.reopen()?;
+        self.init_db()?;
+
+        // Log reset event to fresh DB
+        self.log_reset_event()
+    }
+
+    /// Point this handle at whatever file is at the path now.
+    fn reopen(&mut self) -> Result<()> {
+        self.conn = Self::open_connection(&self.db_path, &self.settings)?;
+        self.db_inode = get_inode(&self.db_path);
+        Ok(())
     }
 
     /// Internal: check schema compatibility without taking action.
@@ -708,28 +744,28 @@ impl HcomDb {
                     );
                     return Ok(SchemaCompat::StaleProcess);
                 }
+                if resolved_version != 0 {
+                    // Not ours to judge by the unversioned read above.
+                    return Ok(SchemaCompat::NeedsArchive(
+                        format!(
+                            "DB version mismatch (DB v{resolved_version}, code v{SCHEMA_VERSION})"
+                        ),
+                        Some(resolved_version),
+                    ));
+                }
                 // Timeout exhausted — another process is still initializing.
                 // Return Ok rather than falling through to NeedsArchive which
                 // would incorrectly archive a valid in-progress DB.
-                if resolved_version == 0 {
-                    crate::log::log_warn(
-                        "db",
-                        "schema.init_timeout",
-                        "Concurrent init poll timed out, assuming OK",
-                    );
-                    return Ok(SchemaCompat::Ok);
-                }
+                crate::log::log_warn(
+                    "db",
+                    "schema.init_timeout",
+                    "Concurrent init poll timed out, assuming OK",
+                );
+                return Ok(SchemaCompat::Ok);
             }
             // Fresh DB (no tables) - safe to initialize
             if tables.is_empty() {
                 return Ok(SchemaCompat::Ok);
-            }
-            // Pre-versioned DB with our tables - needs archive
-            if required.iter().any(|t| tables.contains(*t)) {
-                return Ok(SchemaCompat::NeedsArchive(
-                    "Pre-versioned DB found".to_string(),
-                    None,
-                ));
             }
             // Has tables but not ours - fresh enough
             return Ok(SchemaCompat::Ok);
@@ -840,11 +876,22 @@ impl HcomDb {
     ///
     /// Returns `Ok(false)` if any step is missing from `MIGRATIONS`,
     /// causing `ensure_schema()` to fall back to archive+recreate.
-    fn try_apply_migrations(&self, old_version: i32) -> Result<bool> {
+    fn try_apply_migrations(&self) -> Result<bool> {
+        // Take the write lock before judging the schema: another process may
+        // have migrated the database while we waited for it.
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let old_version = match self.check_schema_compat()? {
+            SchemaCompat::Ok | SchemaCompat::StaleProcess => return Ok(true),
+            SchemaCompat::NeedsArchive(_, None) => return Ok(false),
+            // A DB can be stamped at some version yet be missing columns
+            // an earlier migration should have added ("stamped without
+            // migration"). The stamp alone can't tell us how far back to
+            // start, so key off the columns actually present.
+            SchemaCompat::NeedsArchive(_, Some(version)) => self.repair_migrate_from(version),
+        };
         if old_version <= 0 || old_version >= SCHEMA_VERSION {
             return Ok(false);
         }
-        let tx = self.conn.unchecked_transaction()?;
         for next_version in (old_version + 1)..=SCHEMA_VERSION {
             if next_version == 17 {
                 let has_launch_context = tx
@@ -926,11 +973,19 @@ impl HcomDb {
         let parent = db_path
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."));
-        let timestamp = Utc::now().format("%Y-%m-%d_%H%M%S").to_string();
-        let archive_dir = parent
-            .join("archive")
-            .join(format!("session-{}", timestamp));
-        std::fs::create_dir_all(&archive_dir)?;
+        let timestamp = crate::commands::reset_ops::get_archive_timestamp();
+        let archive_root = parent.join("archive");
+        std::fs::create_dir_all(&archive_root)?;
+        // Two archives in one second must not overwrite each other.
+        let mut archive_dir = archive_root.join(format!("session-{timestamp}"));
+        let mut copy = 1;
+        while let Err(e) = std::fs::create_dir(&archive_dir) {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(e.into());
+            }
+            copy += 1;
+            archive_dir = archive_root.join(format!("session-{timestamp}-{copy}"));
+        }
 
         // Copy DB files to archive
         let db_name = db_path
@@ -956,10 +1011,25 @@ impl HcomDb {
 
     /// Snapshot running instances to pidtrack before DB archive.
     ///
-    /// Writes live instances (with their PIDs) to ~/.hcom/.tmp/launched_pids.json
+    /// Tracks live instances (with their PIDs) in ~/.hcom/.tmp/launched_pids.json
     /// so orphan recovery can re-register them into the fresh DB after schema bump.
     fn snapshot_running_to_pidtrack(&self) {
-        let Ok(mut stmt) = self.conn.prepare(
+        let running = match self.running_pid_entries() {
+            Ok(running) => running,
+            Err(e) => {
+                crate::log::log_warn("db", "schema.snapshot_failed", &e.to_string());
+                return;
+            }
+        };
+        let hcom_dir = self
+            .db_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        crate::pidtrack::track_running(hcom_dir, running);
+    }
+
+    fn running_pid_entries(&self) -> Result<Vec<(u32, crate::pidtrack::PidEntry)>> {
+        let mut stmt = self.conn.prepare(
             "SELECT i.name, i.pid, i.tool, i.directory, i.session_id, p.process_id, \
                     n_pty.port AS notify_port, n_inj.port AS inject_port \
              FROM instances i \
@@ -967,65 +1037,53 @@ impl HcomDb {
              LEFT JOIN notify_endpoints n_pty ON i.name = n_pty.instance AND n_pty.kind = 'pty' \
              LEFT JOIN notify_endpoints n_inj ON i.name = n_inj.instance AND n_inj.kind = 'inject' \
              WHERE i.pid IS NOT NULL",
-        ) else {
-            return;
+        )?;
+        let text = |row: &rusqlite::Row<'_>, i| -> rusqlite::Result<String> {
+            Ok(row.get::<_, Option<String>>(i)?.unwrap_or_default())
         };
-
-        let Ok(rows) = stmt.query_map([], |row| {
+        let port = |row: &rusqlite::Row<'_>, i| -> rusqlite::Result<u16> {
+            Ok(row.get::<_, Option<u16>>(i)?.unwrap_or(0))
+        };
+        let rows = stmt.query_map([], |row| {
             Ok((
-                row.get::<_, String>(0)?,         // name
-                row.get::<_, i64>(1)?,            // pid
-                row.get::<_, Option<String>>(2)?, // tool
-                row.get::<_, Option<String>>(3)?, // directory
-                row.get::<_, Option<String>>(4)?, // session_id
-                row.get::<_, Option<String>>(5)?, // process_id
-                row.get::<_, Option<i64>>(6)?,    // notify_port
-                row.get::<_, Option<i64>>(7)?,    // inject_port
+                row.get::<_, u32>(1)?,
+                crate::pidtrack::PidEntry {
+                    names: vec![row.get(0)?],
+                    tool: row
+                        .get::<_, Option<String>>(2)?
+                        .unwrap_or_else(|| "claude".to_string()),
+                    directory: text(row, 3)?,
+                    session_id: text(row, 4)?,
+                    process_id: text(row, 5)?,
+                    notify_port: port(row, 6)?,
+                    inject_port: port(row, 7)?,
+                    launched_at: now_epoch_f64(),
+                    ..Default::default()
+                },
             ))
-        }) else {
-            return;
-        };
+        })?;
 
-        let pidfile_path = self
-            .db_path
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new("."))
-            .join(".tmp")
-            .join("launched_pids.json");
-
-        // Read existing pidfile
-        let mut piddata: serde_json::Map<String, serde_json::Value> =
-            std::fs::read_to_string(&pidfile_path)
+        let mut running = Vec::new();
+        for (pid, mut entry) in rows.flatten() {
+            // Read apart from the rest: an old schema may lack the column.
+            let context = self
+                .conn
+                .query_row(
+                    "SELECT launch_context FROM instances WHERE name = ?1",
+                    [&entry.names[0]],
+                    |row| row.get::<_, Option<String>>(0),
+                )
                 .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
+                .flatten()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
                 .unwrap_or_default();
-
-        for row in rows.flatten() {
-            let (name, pid, tool, directory, session_id, process_id, notify_port, inject_port) =
-                row;
-            let alive = crate::pidtrack::is_alive(pid as u32);
-            if !alive {
-                continue;
+            entry.pid_identity = context["pid_identity"].as_str().unwrap_or("").to_string();
+            entry.pid_namespace = context["pid_namespace"].as_str().unwrap_or("").to_string();
+            if entry.may_be_running(pid) {
+                running.push((pid, entry));
             }
-
-            piddata.insert(
-                pid.to_string(),
-                serde_json::json!({
-                    "tool": tool.unwrap_or_else(|| "claude".to_string()),
-                    "names": [name],
-                    "directory": directory.unwrap_or_default(),
-                    "process_id": process_id.unwrap_or_default(),
-                    "session_id": session_id.unwrap_or_default(),
-                    "notify_port": notify_port.unwrap_or(0),
-                    "inject_port": inject_port.unwrap_or(0),
-                    "launched_at": now_epoch_f64(),
-                }),
-            );
         }
-
-        if let Ok(json) = serde_json::to_string(&piddata) {
-            let _ = std::fs::write(&pidfile_path, json);
-        }
+        Ok(running)
     }
 
     /// Log _device reset event + set relay timestamp. Call after any DB archive/reset.
@@ -1672,6 +1730,160 @@ pub(super) mod tests {
         assert_eq!(version, SCHEMA_VERSION);
 
         assert!(dir.path().join("archive").exists());
+    }
+
+    /// An ordinary database one version behind, with a row and an event in it.
+    fn one_version_behind(db_path: &std::path::Path) {
+        let db = HcomDb::open_at(db_path).unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO instances (name, created_at) VALUES ('luna', 1.0)",
+                [],
+            )
+            .unwrap();
+        db.conn
+            .execute_batch(&format!("PRAGMA user_version = {}", SCHEMA_VERSION - 1))
+            .unwrap();
+    }
+
+    fn assert_migrated_in_place(db: &HcomDb, dir: &std::path::Path) {
+        let version: i32 = db
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert!(db.get_instance_full("luna").unwrap().is_some());
+        assert!(!dir.join("archive").exists());
+    }
+
+    #[test]
+    fn a_locked_database_is_kept_and_migrated_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("hcom.db");
+        one_version_behind(&db_path);
+        let writer = Connection::open(&db_path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let mut db = HcomDb::open_raw(&db_path).unwrap();
+        db.set_busy_timeout(50).unwrap();
+        let err = db.ensure_schema().unwrap_err();
+        assert!(is_access_error(&err), "{err:#}");
+        assert!(!dir.path().join("archive").exists());
+
+        writer.execute_batch("COMMIT").unwrap();
+        db.ensure_schema().unwrap();
+        assert_migrated_in_place(&db, dir.path());
+    }
+
+    #[test]
+    fn a_migration_another_process_finished_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("hcom.db");
+        one_version_behind(&db_path);
+        let late = HcomDb::open_raw(&db_path).unwrap();
+        assert!(matches!(
+            late.check_schema_compat().unwrap(),
+            SchemaCompat::NeedsArchive(..)
+        ));
+        HcomDb::open_at(&db_path).unwrap();
+        assert!(late.try_apply_migrations().unwrap());
+        assert_migrated_in_place(&late, dir.path());
+    }
+
+    #[test]
+    fn concurrent_upgrades_keep_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("hcom.db");
+        one_version_behind(&db_path);
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(|| HcomDb::open_at(&db_path).map(drop).unwrap());
+            }
+        });
+        assert_migrated_in_place(&HcomDb::open_at(&db_path).unwrap(), dir.path());
+    }
+
+    #[test]
+    fn a_database_already_replaced_is_not_archived_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("hcom.db");
+        // Lost the race: this handle judged the old file, the path has a new one.
+        let mut late = HcomDb::open_at(&db_path).unwrap();
+        late.archive_and_recreate().unwrap();
+        assert!(!dir.path().join("archive").exists());
+    }
+
+    #[test]
+    fn only_access_errors_keep_an_unmigratable_database() {
+        let sqlite = |code| {
+            anyhow::Error::from(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                None,
+            ))
+            .context("outer")
+        };
+        for code in [
+            rusqlite::ffi::SQLITE_BUSY,
+            rusqlite::ffi::SQLITE_FULL,
+            rusqlite::ffi::SQLITE_READONLY,
+        ] {
+            assert!(is_access_error(&sqlite(code)), "{code}");
+        }
+        assert!(!is_access_error(&sqlite(rusqlite::ffi::SQLITE_ERROR)));
+        assert!(!is_access_error(&anyhow::anyhow!("other")));
+    }
+
+    #[test]
+    fn archives_in_the_same_second_do_not_overwrite_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("hcom.db");
+        let mut paths = std::collections::HashSet::new();
+        for i in 0..3 {
+            std::fs::write(&db_path, format!("db {i}")).unwrap();
+            let path = HcomDb::archive_db_at(&db_path).unwrap().unwrap();
+            let kept = std::fs::read_to_string(std::path::Path::new(&path).join("hcom.db"));
+            assert_eq!(kept.unwrap(), format!("db {i}"));
+            paths.insert(path);
+        }
+        assert_eq!(paths.len(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_keeps_what_the_pidfile_already_knew() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = HcomDb::open_at(&dir.path().join("hcom.db")).unwrap();
+        let pid = std::process::id();
+        crate::pidtrack::record_pid(&crate::pidtrack::PidRecord {
+            pane_id: "pane-1",
+            tag: "red",
+            ..crate::pidtrack::PidRecord::new(dir.path(), pid, "claude", "old", "/old")
+        });
+        for (name, pid, context) in [
+            ("luna", pid, "{}"),
+            // Its PID passed to another process: not running.
+            (
+                "gone",
+                std::os::unix::process::parent_id(),
+                r#"{"pid_identity":"other"}"#,
+            ),
+        ] {
+            db.conn
+                .execute(
+                    "INSERT INTO instances (name, created_at, pid, directory, launch_context)
+                     VALUES (?1, 1.0, ?2, '/new', ?3)",
+                    rusqlite::params![name, pid, context],
+                )
+                .unwrap();
+        }
+        db.snapshot_running_to_pidtrack();
+
+        let tracked = crate::pidtrack::get_orphan_processes(dir.path(), None);
+        assert_eq!(tracked.len(), 1);
+        assert_eq!(tracked[0].names, vec!["old", "luna"]);
+        assert_eq!(tracked[0].directory, "/new");
+        assert_eq!(tracked[0].pane_id, "pane-1");
+        assert_eq!(tracked[0].tag, "red");
     }
 
     #[test]
