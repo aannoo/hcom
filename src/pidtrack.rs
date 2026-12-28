@@ -714,6 +714,29 @@ fn attach_runtime_state(
     Ok(())
 }
 
+/// Where a recovered agent resumes reading: the cursor saved when it was
+/// stopped, else the newest event. Never 0, which would deliver the whole
+/// broadcast backlog. After a reset event ids start over, so a saved cursor
+/// past the newest event is stale and would hide new messages.
+fn recovered_cursor(db: &crate::db::HcomDb, orphan: &OrphanProcess, name: &str) -> i64 {
+    // Another agent may have used the name since. Either id is enough: the
+    // session in the pidfile can be older than the one the agent stopped with.
+    let is_ours = |snapshot: &serde_json::Value| {
+        let pid = snapshot["pid"].as_i64();
+        let session = snapshot["session_id"].as_str().unwrap_or("");
+        (pid.is_none() && session.is_empty())
+            || pid == Some(i64::from(orphan.pid))
+            || (!session.is_empty() && session == orphan.session_id)
+    };
+    let newest = db.get_last_event_id();
+    db.last_stop_snapshot(name, is_ours)
+        .ok()
+        .flatten()
+        .and_then(|snapshot| snapshot["last_event_id"].as_i64())
+        .filter(|saved| (0..=newest).contains(saved))
+        .unwrap_or(newest)
+}
+
 /// Re-register a single orphan into the DB.
 ///
 /// Creates instance row, sets PID/directory, creates process/session bindings,
@@ -730,6 +753,7 @@ pub fn recover_single_orphan_to_db(
     use crate::shared::constants::ST_LISTENING;
 
     let now = crate::shared::time::now_epoch_i64();
+    let cursor = recovered_cursor(db, orphan, instance_name);
 
     db.conn()
         .execute_batch("SAVEPOINT hcom_recover_orphan")
@@ -738,8 +762,8 @@ pub fn recover_single_orphan_to_db(
         // Create instance row — this is the critical step; fail = abort recovery
         db.conn()
             .execute(
-                "INSERT OR IGNORE INTO instances (name, tool, status, status_context, created_at) VALUES (?1, ?2, 'inactive', 'new', ?3)",
-                rusqlite::params![instance_name, orphan.tool, now],
+                "INSERT OR IGNORE INTO instances (name, tool, status, status_context, created_at, last_event_id) VALUES (?1, ?2, 'inactive', 'new', ?3, ?4)",
+                rusqlite::params![instance_name, orphan.tool, now, cursor],
             )
             .map_err(|e| format!("failed to insert instance '{}': {}", instance_name, e))?;
 

@@ -430,7 +430,7 @@ fn start_rebind(
     };
     let child_links = snapshot_child_links(db, session_id.as_deref())?;
 
-    let target_meta = load_rebind_target_metadata(db, &target_name).ok();
+    let target_meta = load_rebind_target_metadata(db, &target_name)?;
     if let Some(ref meta) = target_meta {
         ensure_rebind_compatible(&target_name, meta, ctx, tool)?;
     }
@@ -626,50 +626,25 @@ fn normalize_path_for_compare(path: &str) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path))
 }
 
-/// Load rebind metadata from the live row first, then the latest stopped snapshot.
-fn load_rebind_target_metadata(db: &HcomDb, name: &str) -> Result<RebindTargetMetadata> {
+/// Load rebind metadata from the live row first, then the latest stopped
+/// snapshot. `None` for a name with no history; a failed lookup is an error, so
+/// it can't pass for one.
+fn load_rebind_target_metadata(db: &HcomDb, name: &str) -> Result<Option<RebindTargetMetadata>> {
     if let Some(inst) = db.get_instance_full(name)? {
-        return Ok(RebindTargetMetadata {
+        return Ok(Some(RebindTargetMetadata {
             tool: inst.tool,
             directory: inst.directory,
             last_event_id: inst.last_event_id,
-        });
+        }));
     }
-
-    let mut stmt = db.conn().prepare(
-        "SELECT data FROM events WHERE type='life' AND instance=? ORDER BY id DESC LIMIT 10",
-    )?;
-
-    let rows: Vec<String> = stmt
-        .query_map(rusqlite::params![name], |row| row.get::<_, String>(0))?
-        .filter_map(|r| r.ok())
-        .collect();
-
-    for data_str in &rows {
-        if let Ok(data) = serde_json::from_str::<serde_json::Value>(data_str)
-            && data.get("action").and_then(|v| v.as_str()) == Some("stopped")
-            && let Some(snapshot) = data.get("snapshot")
-        {
-            return Ok(RebindTargetMetadata {
-                tool: snapshot
-                    .get("tool")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                directory: snapshot
-                    .get("directory")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                last_event_id: snapshot
-                    .get("last_event_id")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0),
-            });
-        }
-    }
-
-    bail!("No rebind metadata found for '{}'", name)
+    let text = |value: &serde_json::Value| value.as_str().unwrap_or("").to_string();
+    Ok(db
+        .last_stop_snapshot(name, |_| true)?
+        .map(|snapshot| RebindTargetMetadata {
+            tool: text(&snapshot["tool"]),
+            directory: text(&snapshot["directory"]),
+            last_event_id: snapshot["last_event_id"].as_i64().unwrap_or(0),
+        }))
 }
 
 /// Resolve the Claude session id visible to a CLI invocation.
@@ -1299,6 +1274,40 @@ mod tests {
 
     #[test]
     #[serial]
+    fn rebind_finds_the_stop_record_behind_later_life_events() {
+        let (_dir, _hcom_dir, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
+        let db = HcomDb::open().unwrap();
+        let later_events = |name: &str| {
+            for _ in 0..15 {
+                db.log_event("life", name, &json!({"action": "ready"}))
+                    .unwrap();
+            }
+        };
+        log_stopped_snapshot(&db, "fama", "codex", "/tmp/other", "sid-fama", 42);
+        later_events("fama");
+        let ctx = make_claude_ctx(None, "/tmp/here");
+        let err = start_rebind(&db, "fama", &ctx, None).unwrap_err();
+        assert!(
+            err.to_string().contains("Refusing to reclaim 'fama'"),
+            "unexpected error: {err}"
+        );
+
+        // The newest of two stop records counts.
+        log_stopped_snapshot(&db, "nova", "codex", "/tmp/other", "sid-old", 3);
+        log_stopped_snapshot(&db, "nova", "claude", "/tmp/here", "sid-nova", 7);
+        later_events("nova");
+        start_rebind(&db, "nova", &ctx, None).unwrap();
+        let nova = db.get_instance_full("nova").unwrap().unwrap();
+        assert_eq!(nova.last_event_id, 7);
+
+        let newest = db.get_last_event_id();
+        start_rebind(&db, "luna", &ctx, None).unwrap();
+        let luna = db.get_instance_full("luna").unwrap().unwrap();
+        assert!(luna.last_event_id >= newest, "{}", luna.last_event_id);
+    }
+
+    #[test]
+    #[serial]
     fn test_start_rebind_allows_matching_stopped_snapshot_reclaim() {
         for session_id in [None, Some("sid-current")] {
             let (_dir, _hcom_dir, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
@@ -1564,6 +1573,105 @@ mod tests {
             Some(pid as i64)
         );
         assert!(!still_tracked(&hcom_dir, pid));
+    }
+
+    fn log_broadcast(db: &HcomDb, text: &str) -> i64 {
+        db.log_event(
+            "message",
+            "nova",
+            &json!({"from": "nova", "text": text, "scope": "broadcast"}),
+        )
+        .unwrap();
+        db.get_last_event_id()
+    }
+
+    /// Recover riko and return the texts it then has unread.
+    fn unread_after_recovery(db: &HcomDb, hcom_dir: &std::path::Path) -> Vec<String> {
+        let pid = track_riko_pty(hcom_dir);
+        let ctx = make_ctx(&[], "/tmp/project");
+        assert_eq!(
+            start_from_orphan(db, hcom_dir, &pid.to_string(), &ctx).unwrap(),
+            0
+        );
+        db.get_unread_messages("riko")
+            .into_iter()
+            .map(|m| m.text)
+            .collect()
+    }
+
+    #[test]
+    #[serial]
+    fn orphan_recovery_without_a_stop_record_skips_the_backlog() {
+        let (_dir, hcom_dir, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
+        let db = HcomDb::open().unwrap();
+        log_broadcast(&db, "one");
+        log_broadcast(&db, "two");
+        assert!(unread_after_recovery(&db, &hcom_dir).is_empty());
+    }
+
+    #[test]
+    #[serial]
+    fn orphan_recovery_resumes_from_the_stopped_cursor() {
+        let (_dir, hcom_dir, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
+        let db = HcomDb::open().unwrap();
+        let read = log_broadcast(&db, "read");
+        db.log_event(
+            "life",
+            "riko",
+            &json!({"action": "stopped", "snapshot": {"last_event_id": read}}),
+        )
+        .unwrap();
+        log_broadcast(&db, "missed");
+        assert_eq!(unread_after_recovery(&db, &hcom_dir), vec!["missed"]);
+    }
+
+    #[test]
+    #[serial]
+    fn orphan_recovery_skips_the_stop_of_a_later_agent_with_its_name() {
+        // Its own record matches by PID or, in the second round, by session.
+        for (own_pid, own_session) in [
+            (json!(std::process::id()), "changed-since"),
+            (json!(null), "sess-riko"),
+        ] {
+            let (_dir, hcom_dir, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
+            let db = HcomDb::open().unwrap();
+            let stop = |pid: &serde_json::Value, session: &str| {
+                let cursor = db.get_last_event_id();
+                let snapshot = json!({
+                    "pid": pid, "session_id": session, "last_event_id": cursor,
+                });
+                db.log_event(
+                    "life",
+                    "riko",
+                    &json!({"action": "stopped", "snapshot": snapshot}),
+                )
+                .unwrap();
+            };
+            log_broadcast(&db, "read");
+            stop(&own_pid, own_session);
+            log_broadcast(&db, "missed");
+            stop(&json!(1), "sess-other");
+            assert_eq!(unread_after_recovery(&db, &hcom_dir), vec!["missed"]);
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn orphan_recovery_ignores_a_cursor_from_before_a_reset() {
+        let (_dir, hcom_dir, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
+        let db = HcomDb::open().unwrap();
+        db.log_event(
+            "life",
+            "riko",
+            &json!({"action": "stopped", "snapshot": {"last_event_id": 9999}}),
+        )
+        .unwrap();
+        log_broadcast(&db, "old");
+        assert!(unread_after_recovery(&db, &hcom_dir).is_empty());
+        log_broadcast(&db, "new");
+        let unread = db.get_unread_messages("riko");
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].text, "new");
     }
 
     #[test]

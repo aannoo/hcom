@@ -1138,6 +1138,31 @@ impl HcomDb {
         Ok(())
     }
 
+    /// What was saved about an agent when it was last stopped, by the newest
+    /// record that `wanted` accepts: names are used again by other agents.
+    pub fn last_stop_snapshot(
+        &self,
+        name: &str,
+        wanted: impl Fn(&serde_json::Value) -> bool,
+    ) -> Result<Option<serde_json::Value>> {
+        // Filtered in SQL: any number of other life events may have followed.
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT json_extract(data, '$.snapshot') FROM events
+             WHERE type = 'life' AND instance = ?1
+               AND json_extract(data, '$.action') = 'stopped'
+               AND json_type(data, '$.snapshot') = 'object'
+             ORDER BY id DESC",
+        )?;
+        let mut rows = stmt.query([name])?;
+        while let Some(row) = rows.next()? {
+            let snapshot = serde_json::from_str(&row.get::<_, String>(0)?)?;
+            if wanted(&snapshot) {
+                return Ok(Some(snapshot));
+            }
+        }
+        Ok(None)
+    }
+
     /// Forward-only cursor advance, optionally marking the name announced, in
     /// one statement. With `created_at`, only that row incarnation advances;
     /// returns whether a row was updated.
