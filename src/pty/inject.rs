@@ -373,7 +373,7 @@ impl InjectServer {
 
 #[cfg(test)]
 mod tests {
-    use super::{InjectAddr, InjectResult, InjectServer, QueryCommand, TEXT_HEADER_LEN};
+    use super::{InjectAddr, InjectResult, InjectServer, QueryCommand};
     use std::io::{Read, Write};
     use std::net::{Shutdown, TcpStream};
     use std::thread;
@@ -436,9 +436,9 @@ mod tests {
                 server.read_client_with_budget(0, 3),
                 InjectResult::Pending
             ));
-            server.clients[0].1.len() == TEXT_HEADER_LEN + 3
+            server.clients[0].1.len() == super::TEXT_HEADER_LEN + 3
         }));
-        assert_eq!(&server.clients[0].1[TEXT_HEADER_LEN..], b"que");
+        assert_eq!(&server.clients[0].1[super::TEXT_HEADER_LEN..], b"que");
         assert!(server.pollable_clients(0).is_empty());
 
         let mut query = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
