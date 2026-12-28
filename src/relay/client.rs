@@ -603,6 +603,19 @@ impl MqttRelay {
             return false; // Not our relay group
         }
         let suffix = &topic[prefix.len()..];
+        if !is_device_topic_suffix(suffix) {
+            // Once per process and without the text: anyone on the broker can
+            // publish these, and they must not be able to fill the log.
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                log::log_warn(
+                    "relay",
+                    "relay.topic_ignored",
+                    "ignored a message on a topic that names no device",
+                );
+            });
+            return false;
+        }
 
         let db = match HcomDb::open() {
             Ok(db) => db,
@@ -613,7 +626,7 @@ impl MqttRelay {
         };
 
         if payload.is_empty() {
-            if !suffix.is_empty() && suffix != "control" {
+            if suffix != "control" {
                 ignore_unauthenticated_empty_state(&db, suffix);
             }
             return false;
@@ -844,6 +857,15 @@ impl MqttRelay {
     pub fn device_uuid(&self) -> &str {
         &self.device_uuid
     }
+}
+
+/// Whether the last topic level can be a device id (or `control`). Ids are
+/// UUIDs; the topic is not authenticated, so nothing else gets further.
+fn is_device_topic_suffix(suffix: &str) -> bool {
+    (1..=64).contains(&suffix.len())
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn ignore_unauthenticated_empty_state(_db: &HcomDb, device_id: &str) {
@@ -1115,6 +1137,21 @@ mod tests {
         ignore_unauthenticated_empty_state(&db, "device-1234");
 
         assert!(db.get_instance_full("luna:ABCD").unwrap().is_some());
+    }
+
+    #[test]
+    fn device_topic_suffix_accepts_ids_and_rejects_everything_else() {
+        for ok in [
+            "0b0ff0b4-9c0e-4f43-a4c5-6d0a8d1b2c3d",
+            "device-1234",
+            "control",
+        ] {
+            assert!(is_device_topic_suffix(ok), "{ok}");
+        }
+        let long = "a".repeat(65);
+        for bad in ["", long.as_str(), "1234567\u{e9}9", "a/b", "a b", "a\n"] {
+            assert!(!is_device_topic_suffix(bad), "{bad:?}");
+        }
     }
 
     #[test]

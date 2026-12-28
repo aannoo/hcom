@@ -705,14 +705,6 @@ fn string_list_param(params: &Value, key: &str) -> Vec<String> {
         .collect()
 }
 
-fn normalize_config_field(field: &str) -> String {
-    if field.starts_with("HCOM_") {
-        field.to_string()
-    } else {
-        format!("HCOM_{}", field.to_uppercase())
-    }
-}
-
 struct RemoteLaunchRequest {
     tool: String,
     count: usize,
@@ -755,16 +747,17 @@ struct PreparedRemoteLaunch {
 fn prepare_remote_launch(
     request: &RemoteLaunchRequest,
     config: &HcomConfig,
-) -> PreparedRemoteLaunch {
+) -> Result<PreparedRemoteLaunch, String> {
+    // A peer on a newer hcom can ask for a tool this version doesn't know.
     let tool = crate::launcher::LaunchTool::from_str(&request.tool)
-        .unwrap_or_else(|_| panic!("validated remote launch tool: {}", request.tool));
+        .map_err(|_| format!("unknown tool '{}' on this device", request.tool))?;
     let (args, background) = crate::commands::launch::prepare_launch_execution(
         &tool,
         &request.args,
         config,
         request.background,
     );
-    PreparedRemoteLaunch { args, background }
+    Ok(PreparedRemoteLaunch { args, background })
 }
 
 struct RemoteResumeRequest {
@@ -792,7 +785,7 @@ fn handle_remote_launch(
     config: &HcomConfig,
 ) -> Result<Value, String> {
     let request = RemoteLaunchRequest::from_params(params)?;
-    let prepared = prepare_remote_launch(&request, config);
+    let prepared = prepare_remote_launch(&request, config)?;
     let cwd = resolve_remote_cwd(request.cwd.as_deref())?;
 
     let result = launcher::launch(
@@ -905,9 +898,8 @@ fn handle_remote_config_get(
     let mut values = serde_json::Map::new();
     for field in fields {
         if let Some(field_str) = field.as_str() {
-            reject_remote_secret_field(field_str)?;
-            let normalized = normalize_config_field(field_str);
-            let (value, source) = crate::commands::config::config_get(&normalized);
+            let known = remote_config_field(field_str)?;
+            let (value, source) = crate::commands::config::config_get(known.env);
             values.insert(
                 field_str.to_string(),
                 json!({"value": value, "source": source}),
@@ -930,30 +922,34 @@ fn handle_remote_config_set(
         return crate::commands::config::config_instance_set(db, instance, field, value);
     }
     let field = required_param(params, "field")?;
-    reject_remote_secret_field(field)?;
+    let known = remote_config_field(field)?;
     let value = required_param(params, "value")?;
-    let normalized = normalize_config_field(field);
-    if normalized == "HCOM_RELAY_ENABLED" {
+    if known.name == "relay_enabled" {
         // Flipping the flag alone leaves the worker running; relay_off stops it.
         return Err("relay_enabled is not remotely settable; use relay off".to_string());
     }
-    crate::commands::config::config_set_and_apply(&normalized, value)?;
-    if normalized == "HCOM_WAKE" {
+    crate::commands::config::config_set_and_apply(known.env, value)?;
+    if known.name == "wake" {
         crate::commands::config::apply_wake(db);
     }
     Ok(json!({"field": field, "value": value}))
 }
 
+/// Refuse the relay's own settings, however the key is spelled.
 fn reject_remote_secret_field(field: &str) -> Result<(), String> {
-    let normalized = normalize_config_field(field);
-    let secret = match normalized.as_str() {
-        "HCOM_RELAY_PSK" => "relay_psk",
-        "HCOM_RELAY_TOKEN" => "relay_token",
-        "HCOM_RELAY_ID" => "relay_id",
-        "HCOM_RELAY" => "relay",
-        _ => return Ok(()),
-    };
-    Err(format!("{secret} is not remotely queryable"))
+    let lower = field.trim().to_ascii_lowercase();
+    let name = lower.strip_prefix("hcom_").unwrap_or(&lower);
+    if matches!(name, "relay" | "relay_id" | "relay_token" | "relay_psk") {
+        return Err(format!("{name} is not remotely queryable"));
+    }
+    Ok(())
+}
+
+/// The setting a peer may get or set under this key. Unknown keys are an error:
+/// `config_get` would answer them from this process's environment.
+fn remote_config_field(field: &str) -> Result<&'static crate::config::ConfigField, String> {
+    reject_remote_secret_field(field)?;
+    crate::config::user_field(field).ok_or_else(|| format!("unknown config field '{field}'"))
 }
 
 pub fn disable_local_relay(config: &HcomConfig, db: &HcomDb) -> Result<bool, String> {
@@ -1614,7 +1610,7 @@ mod tests {
             "background": false,
         }))
         .unwrap();
-        let prepared = prepare_remote_launch(&request, &HcomConfig::default());
+        let prepared = prepare_remote_launch(&request, &HcomConfig::default()).unwrap();
         assert!(!prepared.background);
         assert_eq!(prepared.args, vec!["--model", "gpt-5.4"]);
     }
@@ -1628,7 +1624,7 @@ mod tests {
             "background": false,
         }))
         .unwrap();
-        let prepared = prepare_remote_launch(&request, &HcomConfig::default());
+        let prepared = prepare_remote_launch(&request, &HcomConfig::default()).unwrap();
         assert!(prepared.background);
     }
 
@@ -1644,7 +1640,7 @@ mod tests {
             "initial_prompt": "say hi in hcom",
         }))
         .unwrap();
-        let prepared = prepare_remote_launch(&request, &HcomConfig::default());
+        let prepared = prepare_remote_launch(&request, &HcomConfig::default()).unwrap();
         assert!(prepared.background);
         assert!(prepared.args.iter().any(|arg| arg == "-p"));
         assert!(
@@ -1668,7 +1664,7 @@ mod tests {
             "initial_prompt": "say hi in hcom",
         }))
         .unwrap();
-        let prepared = prepare_remote_launch(&request, &HcomConfig::default());
+        let prepared = prepare_remote_launch(&request, &HcomConfig::default()).unwrap();
         assert!(prepared.background);
         assert!(
             !prepared
@@ -1965,6 +1961,95 @@ mod tests {
                 "sub_unsub",
             ]
         );
+    }
+
+    #[test]
+    fn remote_launch_of_an_unknown_tool_is_an_error() {
+        let db = test_db();
+        let err = handle_remote_launch(
+            &db,
+            &json!({"tool": "tool-from-the-future", "count": 1}),
+            "initiator",
+            &HcomConfig::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err, "unknown tool 'tool-from-the-future' on this device");
+        assert!(db.iter_instances_full().unwrap().is_empty());
+    }
+
+    #[test]
+    fn remote_config_refuses_relay_settings_in_any_spelling() {
+        let db = test_db();
+        let config = HcomConfig::default();
+        for name in ["relay", "relay_id", "relay_token", "relay_psk"] {
+            let upper = name.to_uppercase();
+            for key in [
+                name.to_string(),
+                upper.clone(),
+                format!("HCOM_{upper}"),
+                format!("hcom_{name}"),
+                format!("Hcom_{upper}"),
+                format!("HCOM_{name}"),
+                format!(" HCOM_{name} "),
+            ] {
+                for result in [
+                    handle_remote_config_get(&db, &json!({"fields": [key]}), "p", &config),
+                    handle_remote_config_get(
+                        &db,
+                        &json!({"instance": "luna", "field": key}),
+                        "p",
+                        &config,
+                    ),
+                    handle_remote_config_set(
+                        &db,
+                        &json!({"field": key, "value": "x"}),
+                        "p",
+                        &config,
+                    ),
+                    handle_remote_config_set(
+                        &db,
+                        &json!({"instance": "luna", "field": key, "value": "x"}),
+                        "p",
+                        &config,
+                    ),
+                ] {
+                    assert_eq!(
+                        result.unwrap_err(),
+                        format!("{name} is not remotely queryable"),
+                        "key {key:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn remote_config_get_never_reads_the_environment_for_unknown_names() {
+        let (_dir, _hcom_dir, _home, _guard) = isolated_test_env();
+        let db = test_db();
+        let config = HcomConfig::default();
+        // PATH is always set, so a leak would show up as a value.
+        for key in ["PATH", "HCOM_PATH", "HCOM_DIR"] {
+            let err =
+                handle_remote_config_get(&db, &json!({"fields": [key]}), "p", &config).unwrap_err();
+            assert_eq!(err, format!("unknown config field '{key}'"));
+        }
+        for key in ["tag", "HCOM_TAG", "hcom_tag"] {
+            let got =
+                handle_remote_config_get(&db, &json!({"fields": [key]}), "p", &config).unwrap();
+            assert!(got[key]["value"].is_string(), "{got}");
+        }
+        for key in ["relay_enabled", "HCOM_RELAY_ENABLED", "HCOM_relay_enabled"] {
+            let err = handle_remote_config_set(
+                &db,
+                &json!({"field": key, "value": "false"}),
+                "p",
+                &config,
+            )
+            .unwrap_err();
+            assert!(err.contains("not remotely settable"), "{key}: {err}");
+        }
     }
 
     #[test]

@@ -92,9 +92,10 @@ pub const HEARTBEAT_STALE_SECS: f64 = 10.0;
 pub const ACTION_DEVICE_JOIN: &str = "relay_device_join";
 pub const ACTION_DEVICE_LEAVE: &str = "relay_device_leave";
 
-/// Truncate a device UUID to its first 8 characters for logging.
+/// Truncate a device UUID to its first 8 bytes for logging. The id can come
+/// from an unauthenticated topic, so the cut respects character boundaries.
 pub fn device_id_prefix(device_id: &str) -> &str {
-    &device_id[..8.min(device_id.len())]
+    crate::transcript::shared::truncate_str(device_id, 8)
 }
 
 /// Check if relay is configured AND enabled (relay_id set + relay_enabled flag).
@@ -982,6 +983,14 @@ mod tests {
             Some(second.as_str())
         );
         assert_eq!(device_short_id_for_db(&db, &first), legacy_short);
+    }
+
+    #[test]
+    fn device_id_prefix_cuts_on_a_character_boundary() {
+        assert_eq!(device_id_prefix("0123456789"), "01234567");
+        assert_eq!(device_id_prefix("abc"), "abc");
+        assert_eq!(device_id_prefix(""), "");
+        assert_eq!(device_id_prefix("1234567\u{e9}9"), "1234567");
     }
 
     #[test]

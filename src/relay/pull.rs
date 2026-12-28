@@ -238,7 +238,7 @@ pub fn handle_state_message(
     let short_id = state
         .get("short_id")
         .and_then(|v| v.as_str())
-        .unwrap_or(&device_id[..4.min(device_id.len())])
+        .unwrap_or(crate::transcript::shared::truncate_str(device_id, 4))
         .to_uppercase();
     let reset_ts = state
         .get("reset_ts")
