@@ -158,6 +158,36 @@ fn sigkill_cannot_change_launchers_stdout_flags() {
     );
 }
 
+/// Runs a tool that leaves `leftover` behind, holding the terminal, and exits
+/// with 7. Returns what reached stdout.
+fn output_with_leftover(leftover: &str) -> Vec<u8> {
+    let mut proxy = ProxyRun::spawn(
+        &format!(
+            "head -c 300000 /dev/zero; printf last-words; \
+             trap '' HUP; {leftover} & echo $! > \"$HCOM_TEST_PID\"; exit 7"
+        ),
+        Stdio::piped(),
+    );
+    let reader = proxy.read_stdout();
+    // Well below both the leftover's life and the limit for one that prints.
+    assert_eq!(proxy.wait_exit(Duration::from_secs(8)).code(), Some(7));
+    reader.join().unwrap()
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|part| part == needle)
+}
+
+#[test]
+fn proxy_exits_with_its_child_while_a_leftover_process_holds_the_terminal() {
+    assert!(output_with_leftover("sleep 60").ends_with(b"last-words"));
+}
+
+#[test]
+fn a_leftover_process_that_keeps_printing_cannot_hold_the_proxy() {
+    assert!(contains(&output_with_leftover("yes"), b"last-words"));
+}
+
 #[test]
 fn reset_connections_do_not_end_the_session() {
     let mut proxy = ProxyRun::spawn(

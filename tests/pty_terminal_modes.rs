@@ -1,11 +1,12 @@
 //! The proxy switches off the terminal modes a child left on when it died.
 #![cfg(unix)]
 
-use nix::pty::openpty;
+use nix::pty::{OpenptyResult, Winsize, openpty};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use std::fs::File;
 use std::io::Read;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -13,8 +14,14 @@ use std::time::{Duration, Instant};
 
 /// `hcom pty sh -c script` with a terminal as stdout, and the bytes reaching it.
 fn spawn_proxy(script: &str) -> (Child, mpsc::Receiver<Vec<u8>>, tempfile::TempDir) {
+    spawn_proxy_on(openpty(None, None).unwrap(), script)
+}
+
+fn spawn_proxy_on(
+    pty: OpenptyResult,
+    script: &str,
+) -> (Child, mpsc::Receiver<Vec<u8>>, tempfile::TempDir) {
     let root = tempfile::tempdir().unwrap();
-    let pty = openpty(None, None).unwrap();
     let proxy = Command::new(env!("CARGO_BIN_EXE_hcom"))
         .args(["pty", "sh", "-c", script])
         .env("HCOM_DIR", root.path())
@@ -139,4 +146,44 @@ fn terminated_proxy_restores_without_waiting_for_its_child() {
         waited < Duration::from_secs(3),
         "restore waited {waited:?} for the child to be reaped"
     );
+}
+
+#[test]
+fn the_last_of_two_quick_resizes_reaches_the_child() {
+    let pty = openpty(None, None).unwrap();
+    let terminal: OwnedFd = pty.master.try_clone().unwrap();
+    let (mut proxy, rx, _root) = spawn_proxy_on(
+        pty,
+        "echo ready-marker; while :; do stty size; sleep 0.1; done",
+    );
+    let mut out = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    assert!(read_until(&rx, &mut out, deadline, |o| {
+        find(o, b"ready-marker").is_some()
+    }));
+    for (rows, cols) in [(30, 100), (40, 120)] {
+        let size = Winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: a valid PTY and the struct this request reads.
+        assert_eq!(
+            unsafe { libc::ioctl(terminal.as_raw_fd(), libc::TIOCSWINSZ, &size) },
+            0
+        );
+        kill(Pid::from_raw(proxy.id() as i32), Signal::SIGWINCH).unwrap();
+        // Long enough to be handled apart, short enough to be spaced out.
+        thread::sleep(Duration::from_millis(15));
+    }
+    let resized = read_until(
+        &rx,
+        &mut out,
+        Instant::now() + Duration::from_secs(5),
+        |o| find(o, b"40 120").is_some(),
+    );
+    proxy.kill().unwrap();
+    proxy.wait().unwrap();
+    assert!(resized, "{:?}", String::from_utf8_lossy(&out));
 }

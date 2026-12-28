@@ -648,6 +648,51 @@ impl Default for ProxyConfig {
     }
 }
 
+/// Tells when everything an exited child wrote has been read, for a terminal
+/// that a process it started still holds open, so that EOF never comes.
+#[cfg(unix)]
+#[derive(Default)]
+struct LeftoverOutput {
+    last_read: Option<Instant>,
+    /// Reading stopped because the terminal can't keep up: silence since then
+    /// means nothing.
+    last_paused: Option<Instant>,
+    read_after_exit: usize,
+}
+
+#[cfg(unix)]
+impl LeftoverOutput {
+    const SILENCE: Duration = Duration::from_secs(2);
+    /// For a process that keeps printing.
+    const LIMIT: Duration = Duration::from_secs(10);
+    /// More than a PTY buffers, so the child's own output came before it.
+    const LIMIT_BYTES: usize = WRITE_BATCH;
+
+    fn read(&mut self, bytes: usize, child_exited: bool) {
+        self.last_read = Some(Instant::now());
+        if child_exited {
+            self.read_after_exit += bytes;
+        }
+    }
+
+    fn not_reading(&mut self) {
+        self.last_paused = Some(Instant::now());
+    }
+
+    fn is_all_in(&self, child_exited_at: Instant, nothing_to_read: bool) -> bool {
+        let reading_since = self
+            .last_paused
+            .map_or(child_exited_at, |at| at.max(child_exited_at));
+        let silent_since = self
+            .last_read
+            .map_or(reading_since, |at| at.max(reading_since));
+        self.read_after_exit >= Self::LIMIT_BYTES
+            || nothing_to_read
+                && (silent_since.elapsed() >= Self::SILENCE
+                    || reading_since.elapsed() >= Self::LIMIT)
+    }
+}
+
 /// PTY proxy that manages the child process and I/O forwarding
 #[cfg(unix)]
 pub struct Proxy {
@@ -668,6 +713,8 @@ pub struct Proxy {
     running: Arc<AtomicBool>,
     /// Last resize time for debouncing (fix #3)
     last_resize: Option<Instant>,
+    /// The terminal changed size and the child hasn't been told yet.
+    resize_pending: bool,
     /// Delivery thread handle (for cleanup on drop)
     delivery_handle: Option<std::thread::JoinHandle<()>>,
     /// Notify port for waking delivery thread on shutdown
@@ -842,6 +889,7 @@ impl Proxy {
             launch_phase_active: Arc::new(AtomicBool::new(true)),
             running: Arc::new(AtomicBool::new(true)),
             last_resize: None,
+            resize_pending: false,
             delivery_handle: None,
             notify_port: Arc::new(AtomicU16::new(0)),
             current_name,
@@ -860,7 +908,8 @@ impl Proxy {
         let mut terminal_output = PendingWrite::default();
         let mut child_input = ChildInput::default();
         let mut output_eof = false;
-        let mut child_exited = false;
+        let mut child_exited_at: Option<Instant> = None;
+        let mut leftover_output = LeftoverOutput::default();
 
         // Check if stdout is a TTY before writing escape sequences
         let stdout_is_tty = unsafe { libc::isatty(libc::STDOUT_FILENO) == 1 };
@@ -923,8 +972,9 @@ impl Proxy {
 
         loop {
             // Handle signals
-            if SIGWINCH_RECEIVED.swap(false, Ordering::AcqRel) {
-                self.forward_winsize()?;
+            self.resize_pending |= SIGWINCH_RECEIVED.swap(false, Ordering::AcqRel);
+            if self.resize_pending && self.resize_wait().is_zero() {
+                self.forward_winsize();
             }
             if SIGINT_RECEIVED.swap(false, Ordering::AcqRel) {
                 self.forward_signal(Signal::SIGINT);
@@ -959,7 +1009,10 @@ impl Proxy {
                 "Periodic dump (main loop)",
             );
 
-            child_exited |= self.child.try_wait()?.is_some();
+            if child_exited_at.is_none() && self.child.try_wait()?.is_some() {
+                child_exited_at = Some(Instant::now());
+            }
+            let child_exited = child_exited_at.is_some();
             if output_writer.pump(&mut terminal_output).is_err() {
                 terminal_gone = true;
                 break; // Terminal closed: preserve the existing cleanup path.
@@ -981,8 +1034,12 @@ impl Proxy {
             // Stop reading child output under terminal backpressure, while still
             // servicing input, screen requests, signals, and pending writes.
             let mut master_events = PollFlags::empty();
-            if !output_eof && terminal_output.len() + output_writer.len() < QUEUE_LIMIT {
-                master_events |= PollFlags::POLLIN;
+            if !output_eof {
+                if terminal_output.len() + output_writer.len() < QUEUE_LIMIT {
+                    master_events |= PollFlags::POLLIN;
+                } else {
+                    leftover_output.not_reading();
+                }
             }
             if !child_exited && !child_input.is_empty() {
                 master_events |= PollFlags::POLLOUT;
@@ -1068,6 +1125,10 @@ impl Proxy {
             }
             if child_exited {
                 poll_timeout = poll_timeout.min(100);
+            }
+            if self.resize_pending {
+                // Rounded up, so the wait is over when poll returns.
+                poll_timeout = poll_timeout.min(self.resize_wait().as_millis() as u16 + 1);
             }
             // A latched approval clears on a timer (`APPROVAL_SCRAPE_CLEAR_MS`),
             // and once the dialog is gone the tool may go quiet. Wake to
@@ -1276,6 +1337,9 @@ impl Proxy {
                     if had_title_this_drain {
                         last_written_name.clear();
                     }
+                    if read_bytes > 0 {
+                        leftover_output.read(read_bytes, child_exited);
+                    }
 
                     // Process raw chunks for screen tracking
                     for raw in &raw_chunks {
@@ -1349,6 +1413,24 @@ impl Proxy {
                         bail!("read from pty failed: {}", e);
                     }
                 }
+            }
+
+            // EOF only comes once nothing holds the terminal, and the tool may
+            // have left a server running there. Its own last output is in by
+            // the time the terminal falls silent. Whether it is silent is up to
+            // the poll: the clock also runs while this process is frozen.
+            let nothing_to_read = master_idx.is_some_and(|idx| {
+                poll_fds[idx]
+                    .revents()
+                    .is_some_and(|events| !events.contains(PollFlags::POLLIN))
+            });
+            if !output_eof
+                && child_exited_at.is_some_and(|at| leftover_output.is_all_in(at, nothing_to_read))
+            {
+                output_eof = true;
+                let held = title_filter.flush();
+                terminal_modes.observe(&held);
+                terminal_output.push(&held);
             }
 
             // Handle stdin (only if we're still polling it)
@@ -1602,14 +1684,17 @@ impl Proxy {
         );
     }
 
-    fn forward_winsize(&mut self) -> Result<()> {
-        // Fix #3: Debounce resize signals by 50ms to avoid races during rapid resize
-        const RESIZE_DEBOUNCE_MS: u64 = 50;
-        if let Some(last) = self.last_resize
-            && last.elapsed().as_millis() < RESIZE_DEBOUNCE_MS as u128
-        {
-            return Ok(()); // Skip if too recent
-        }
+    /// How long until the next resize may be passed on. Rapid resizes are
+    /// spaced out (fix #3); the last one always gets through.
+    fn resize_wait(&self) -> Duration {
+        const RESIZE_DEBOUNCE: Duration = Duration::from_millis(50);
+        self.last_resize.map_or(Duration::ZERO, |at| {
+            RESIZE_DEBOUNCE.saturating_sub(at.elapsed())
+        })
+    }
+
+    fn forward_winsize(&mut self) {
+        self.resize_pending = false;
         self.last_resize = Some(Instant::now());
 
         if let Ok(winsize) = terminal::get_terminal_size() {
@@ -1625,7 +1710,6 @@ impl Proxy {
                 libc::ioctl(self.pty_master.as_raw_fd(), libc::TIOCSWINSZ, &winsize);
             }
         }
-        Ok(())
     }
 
     fn forward_signal(&self, signal: Signal) {
@@ -1649,13 +1733,18 @@ impl Proxy {
 
         loop {
             let mut saw_eof = false;
-            loop {
+            let mut drained = 0;
+            // Bounded, so a process left printing can't keep us from the child.
+            while drained < WRITE_BATCH {
                 match nix_read(&self.pty_master, &mut buf) {
                     Ok(0) => {
                         saw_eof = true;
                         break;
                     }
-                    Ok(n) => self.screen.process(&buf[..n]),
+                    Ok(n) => {
+                        drained += n;
+                        self.screen.process(&buf[..n]);
+                    }
                     Err(Errno::EAGAIN) => break,
                     Err(Errno::EIO) => {
                         saw_eof = true;
