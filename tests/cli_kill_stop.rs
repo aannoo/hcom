@@ -232,6 +232,42 @@ fn a_stopped_agents_process_is_still_tracked_after_a_reset() {
     luna_proc.assert_killed();
 }
 
+/// `unshare` gives hcom a PID namespace of its own, as a sandbox does: the
+/// agent's PID means nothing there.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+#[ignore = "needs PID namespaces that an unprivileged user may create"]
+fn a_process_stopped_from_another_pid_namespace_can_still_be_killed() {
+    let h = Hcom::new();
+    let (luna, mut luna_proc) = agent(&h, None);
+    let namespace = std::fs::read_link("/proc/self/ns/pid").expect("PID namespaces");
+    sql(
+        &h,
+        "UPDATE instances SET launch_context = json_object('pid_namespace', ?1) WHERE name = ?2",
+        &[&namespace.to_str().unwrap(), &luna],
+    );
+
+    let output = h
+        .external_cmd("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--pid",
+            "--fork",
+            "--mount-proc",
+        ])
+        .arg(h.cmd().get_program())
+        .args(["stop", &luna])
+        .output()
+        .expect("run unshare");
+    assert!(output.status.success(), "{output:?}");
+    luna_proc.assert_untouched();
+    assert!(!exists(&h, &luna));
+
+    ok(&h, &["kill", &luna]);
+    luna_proc.assert_killed();
+}
+
 #[test]
 fn stop_tag_disconnects_the_tagged_agents_and_leaves_processes_running() {
     let h = Hcom::new();
