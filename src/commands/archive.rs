@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::db::HcomDb;
+use crate::delivery::truncate_chars;
 use crate::paths::{ARCHIVE_DIR, hcom_dir};
 use crate::shared::CommandContext;
 
@@ -63,7 +64,6 @@ fn list_archives(here_filter: bool) -> Vec<serde_json::Value> {
         })
         .unwrap_or_default();
 
-    // Sort newest first
     session_dirs.sort_by(|a, b| b.cmp(a));
 
     let mut archives = Vec::new();
@@ -82,11 +82,9 @@ fn list_archives(here_filter: bool) -> Vec<serde_json::Value> {
 
         let timestamp = dir_name.strip_prefix("session-").unwrap_or("").to_string();
 
-        let (event_count, instance_count) =
-            match query_archive_counts(&db_path, cwd.as_deref(), here_filter) {
-                Some((e, i)) => (Some(e), Some(i)),
-                None => continue, // filtered out by --here, or error
-            };
+        let Some(contents) = query_archive_contents(&db_path, cwd.as_deref(), here_filter) else {
+            continue; // filtered out by --here, or error
+        };
 
         // Get file metadata
         let (size_bytes, created) = match std::fs::metadata(&db_path) {
@@ -101,36 +99,48 @@ fn list_archives(here_filter: bool) -> Vec<serde_json::Value> {
             Err(_) => (0, 0.0),
         };
 
-        archives.push(serde_json::json!({
-            "index": archives.len() + 1,
+        let ended = contents.last_event_at.unwrap_or(created);
+        let archive = serde_json::json!({
             "name": dir_name,
             "path": session_dir.to_string_lossy(),
             "timestamp": timestamp,
             "size_bytes": size_bytes,
             "created": created,
-            "events": event_count,
-            "instances": instance_count,
-        }));
+            "events": contents.events,
+            "instances": contents.instances,
+        });
+        archives.push((ended, archive));
     }
 
-    // Renumber after filtering
-    for (i, a) in archives.iter_mut().enumerate() {
-        a["index"] = serde_json::json!(i + 1);
-    }
-
+    // Newest first, by the last event in each: some names are in local time and
+    // others in UTC, and merely querying an archive can touch its files.
+    archives.sort_by(|(a, _), (b, _)| b.total_cmp(a));
     archives
+        .into_iter()
+        .enumerate()
+        .map(|(i, (_, mut archive))| {
+            archive["index"] = serde_json::json!(i + 1);
+            archive
+        })
+        .collect()
 }
 
 fn limit_archives(archives: &[serde_json::Value], last: Option<usize>) -> &[serde_json::Value] {
     &archives[..archives.len().min(last.unwrap_or(usize::MAX))]
 }
 
-/// Query event/instance counts from an archive DB. Returns None if filtered out.
-fn query_archive_counts(
+struct ArchiveContents {
+    events: i64,
+    instances: i64,
+    last_event_at: Option<f64>,
+}
+
+/// Look into an archive DB. Returns None if filtered out.
+fn query_archive_contents(
     db_path: &Path,
     cwd: Option<&str>,
     here_filter: bool,
-) -> Option<(i64, i64)> {
+) -> Option<ArchiveContents> {
     let conn = rusqlite::Connection::open(db_path).ok()?;
     let event_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
@@ -152,10 +162,24 @@ fn query_archive_counts(
         }
     }
 
-    Some((event_count, instance_count))
+    let last_event_at = conn
+        .query_row(
+            "SELECT timestamp FROM events ORDER BY id DESC LIMIT 1",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|ts| chrono::DateTime::parse_from_rfc3339(&ts).ok())
+        .map(|ts| ts.timestamp_micros() as f64 / 1e6);
+
+    Some(ArchiveContents {
+        events: event_count,
+        instances: instance_count,
+        last_event_at,
+    })
 }
 
-/// Resolve archive by index (1-based) or name prefix.
+/// Resolve archive by index (1-based), name, or part of a name.
 fn resolve_archive<'a>(
     selector: &str,
     archives: &'a [serde_json::Value],
@@ -168,15 +192,16 @@ fn resolve_archive<'a>(
         return Some(&archives[idx - 1]);
     }
 
-    // Try as name or prefix match
-    for archive in archives {
-        let name = archive["name"].as_str().unwrap_or("");
-        if name == selector || name.contains(selector) {
-            return Some(archive);
-        }
-    }
-
-    None
+    // An exact name first: it can be part of another one, `<name>-2`.
+    let name = |archive: &serde_json::Value| archive["name"].as_str().unwrap_or("").to_string();
+    archives
+        .iter()
+        .find(|archive| name(archive) == selector)
+        .or_else(|| {
+            archives
+                .iter()
+                .find(|archive| name(archive).contains(selector))
+        })
 }
 
 /// Query events from an archive database.
@@ -269,6 +294,15 @@ fn query_archive_instances(
 
 use crate::shared::shorten_path;
 
+/// One line of the agents table.
+fn format_agent(inst: &serde_json::Value) -> String {
+    let name = truncate_chars(inst["name"].as_str().unwrap_or("?"), 8);
+    let status = truncate_chars(inst["status"].as_str().unwrap_or("?"), 8);
+    let dir = truncate_chars(&shorten_path(inst["directory"].as_str().unwrap_or("")), 40);
+    let transcript = shorten_path(inst["transcript_path"].as_str().unwrap_or(""));
+    format!("{name:<8} {status:<8} {dir:<40} {transcript}")
+}
+
 pub fn cmd_archive(_db: &HcomDb, args: &ArchiveArgs, _ctx: Option<&CommandContext>) -> i32 {
     let json_output = args.json;
     let here_filter = args.here;
@@ -357,16 +391,7 @@ pub fn cmd_archive(_db: &HcomDb, args: &ArchiveArgs, _ctx: Option<&CommandContex
                         "name", "status", "directory"
                     );
                     for inst in &instances {
-                        let name = inst["name"].as_str().unwrap_or("?");
-                        let status = inst["status"].as_str().unwrap_or("?");
-                        let dir = shorten_path(inst["directory"].as_str().unwrap_or(""));
-                        let transcript =
-                            shorten_path(inst["transcript_path"].as_str().unwrap_or(""));
-                        // Truncate for display
-                        let name = &name[..name.len().min(8)];
-                        let status = &status[..status.len().min(8)];
-                        let dir = if dir.len() > 40 { &dir[..40] } else { &dir };
-                        println!("{name:<8} {status:<8} {dir:<40} {transcript}");
+                        println!("{}", format_agent(inst));
                     }
                 }
                 0
@@ -479,6 +504,56 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
+    fn archives_are_numbered_by_when_they_ended() {
+        let (_dir, hcom_dir, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
+        // The later one was named in a time zone behind the other's.
+        for (name, last_event) in [
+            ("session-2026-01-02_090000", "2026-01-02T08:00:00+00:00"),
+            ("session-2026-01-02_040000", "2026-01-02T09:00:00+00:00"),
+        ] {
+            let dir = hcom_dir.join(ARCHIVE_DIR).join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let db = HcomDb::open_at(&dir.join("hcom.db")).unwrap();
+            db.conn()
+                .execute(
+                    "INSERT INTO events (type, timestamp, instance, data)
+                     VALUES ('life', ?1, 'luna', '{}')",
+                    [last_event],
+                )
+                .unwrap();
+        }
+        let listed = || -> Vec<(i64, String)> {
+            list_archives(false)
+                .iter()
+                .map(|a| {
+                    let name = a["name"].as_str().unwrap().to_string();
+                    (a["index"].as_i64().unwrap(), name)
+                })
+                .collect()
+        };
+        let expected = vec![
+            (1, "session-2026-01-02_040000".to_string()),
+            (2, "session-2026-01-02_090000".to_string()),
+        ];
+        assert_eq!(listed(), expected);
+        let archives = list_archives(false);
+        query_archive_events(&archives[1], None, 5).unwrap();
+        assert_eq!(listed(), expected);
+    }
+
+    #[test]
+    fn long_non_ascii_values_are_cut_between_characters() {
+        let line = format_agent(&serde_json::json!({
+            "name": "ééééééééé",
+            "status": "listening",
+            "directory": "/é".repeat(30),
+            "transcript_path": "t",
+        }));
+        assert_eq!(line, format!("éééééééé listenin {} t", "/é".repeat(20)));
+    }
+
+    #[test]
     fn test_archive_list_limit() {
         let archives = vec![
             serde_json::json!({"index": 1}),
@@ -510,6 +585,17 @@ mod tests {
         let archives = vec![serde_json::json!({"index": 1, "name": "session-2025-01-01_120000"})];
         let result = resolve_archive("2025-01-01", &archives);
         assert!(result.is_some());
+    }
+
+    #[test]
+    fn an_exact_archive_name_wins_over_a_longer_one() {
+        let archives = ["session-2025-01-01_120000-2", "session-2025-01-01_120000"]
+            .map(|name| serde_json::json!({"name": name}));
+        for archive in &archives {
+            let name = archive["name"].as_str().unwrap();
+            assert_eq!(resolve_archive(name, &archives), Some(archive));
+        }
+        assert_eq!(resolve_archive("2025-01-01", &archives), Some(&archives[0]));
     }
 
     #[test]

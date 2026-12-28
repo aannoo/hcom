@@ -262,11 +262,7 @@ fn cmd_bundle_list(db: &HcomDb, args: &BundleListArgs) -> i32 {
         };
 
         // Truncate display
-        let short_id = if bundle_id.len() > 12 {
-            &bundle_id[..12]
-        } else {
-            bundle_id
-        };
+        let short_id = crate::delivery::truncate_chars(bundle_id, 12);
         let short_title = if title.len() > 28 {
             let mut end = 25;
             while end > 0 && !title.is_char_boundary(end) {
