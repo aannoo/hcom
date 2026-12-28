@@ -184,9 +184,7 @@ impl InstanceRow {
     /// so group signals and pane cleanup stay safe there. Rows without a
     /// stored identity can't tell and report `false`, as before identities.
     pub fn pid_reused(&self, pid: u32) -> bool {
-        self.pid_identity().is_some_and(|expected| {
-            crate::sys::process::identity(pid).is_some_and(|current| current != expected)
-        })
+        crate::sys::process::is_reused(pid, self.pid_identity().as_deref())
     }
 }
 

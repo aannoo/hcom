@@ -482,6 +482,23 @@ fn pane_info_str(pane_closed: bool, preset_name: &str, pane_id: &str) -> String 
     }
 }
 
+/// Signal a leftover process and close its pane, unless its PID passed to an
+/// unrelated process after it was listed.
+fn kill_orphan(orphan: &pidtrack::OrphanProcess) -> (terminal::KillResult, bool, Option<String>) {
+    if orphan.pid_reused() {
+        log_info(
+            "kill",
+            "lifecycle.kill_pid_reused",
+            &format!(
+                "orphan pid={} now belongs to another process; not signalling",
+                orphan.pid
+            ),
+        );
+        return (terminal::KillResult::AlreadyDead, false, None);
+    }
+    terminal::kill_process(orphan.pid, &orphan.terminal_info())
+}
+
 /// Kill all instances.
 fn kill_all(
     db: &HcomDb,
@@ -553,8 +570,7 @@ fn kill_all(
     // Kill orphans too
     let orphans = pidtrack::get_orphan_processes(hcom_dir, Some(&active_pids));
     for orphan in &orphans {
-        let (result, pane_closed, pane_retry_command) =
-            terminal::kill_process(orphan.pid, &orphan.terminal_info());
+        let (result, pane_closed, pane_retry_command) = kill_orphan(orphan);
         let names = orphan.names.join(", ");
         let pane_info = pane_info_str(pane_closed, &orphan.terminal_preset, &orphan.pane_id);
         let result = normalize_kill_result(&names, orphan.pid, result, pane_closed);
@@ -689,8 +705,7 @@ fn kill_by_tag(
     let tagged_orphans: Vec<_> = orphans.iter().filter(|o| o.tag == tag).collect();
     for orphan in &tagged_orphans {
         let names = orphan.names.join(", ");
-        let (result, pane_closed, pane_retry_command) =
-            terminal::kill_process(orphan.pid, &orphan.terminal_info());
+        let (result, pane_closed, pane_retry_command) = kill_orphan(orphan);
         let result = normalize_kill_result(&names, orphan.pid, result, pane_closed);
         let pane_info = pane_info_str(pane_closed, &orphan.terminal_preset, &orphan.pane_id);
         match result {
@@ -780,8 +795,7 @@ fn kill_single(
                 );
             }
             if let Some(orphan) = matches.first().copied() {
-                let (result, pane_closed, pane_retry_command) =
-                    terminal::kill_process(orphan.pid, &orphan.terminal_info());
+                let (result, pane_closed, pane_retry_command) = kill_orphan(orphan);
                 let result = normalize_kill_result(target, orphan.pid, result, pane_closed);
                 let pane_info =
                     pane_info_str(pane_closed, &orphan.terminal_preset, &orphan.pane_id);
@@ -1127,7 +1141,24 @@ mod tests {
             notify_port: 0,
             inject_port: 0,
             tag: tag.into(),
+            pid_identity: String::new(),
         }
+    }
+
+    #[test]
+    fn an_orphan_whose_pid_was_reused_is_not_signalled() {
+        // Our own PID: signalling it would end this test run.
+        let mut orphan = orphan("luna", "");
+        orphan.pid = std::process::id();
+        orphan.pid_identity = "some-other-process".into();
+        assert!(
+            orphan.pid_reused(),
+            "no identity here, so it would be signalled"
+        );
+        assert_eq!(
+            kill_orphan(&orphan),
+            (terminal::KillResult::AlreadyDead, false, None)
+        );
     }
 
     #[test]

@@ -53,7 +53,36 @@ fn spawn_lock_path() -> PathBuf {
         .join("relay.spawn.lock")
 }
 
+/// `<pid> <identity>` for the PID in `relay.pid`. A separate file, because older
+/// versions parse `relay.pid` as a bare number and would start a second worker.
+fn pid_identity_path() -> PathBuf {
+    crate::paths::hcom_dir()
+        .join(".tmp")
+        .join("relay.pid.identity")
+}
+
+/// Recorded identity of the worker with this PID, if any.
+fn recorded_identity(pid: u32) -> Option<String> {
+    let content = std::fs::read_to_string(pid_identity_path()).ok()?;
+    let (recorded_pid, identity) = content.trim().split_once(' ')?;
+    (recorded_pid.parse() == Ok(pid)).then(|| identity.to_string())
+}
+
+/// Whether the worker recorded under `pid` is still that process, not one that
+/// got its number after a reboot or crash.
+fn is_recorded_worker(pid: u32) -> bool {
+    crate::sys::process::is_same_process(pid, recorded_identity(pid).as_deref())
+}
+
 fn write_pid_file_for(pid: u32) {
+    match crate::sys::process::identity(pid) {
+        Some(identity) => {
+            crate::paths::atomic_write(&pid_identity_path(), &format!("{pid} {identity}"));
+        }
+        None => {
+            let _ = std::fs::remove_file(pid_identity_path());
+        }
+    }
     crate::paths::atomic_write(&pid_file_path(), &pid.to_string());
     // Seed heartbeat alongside the pidfile so readers in the startup window
     // (before the main loop starts ticking) don't see pid-alive + no-heartbeat
@@ -71,13 +100,11 @@ fn read_pid_file() -> Option<u32> {
     let path = pid_file_path();
     let content = std::fs::read_to_string(&path).ok()?;
     let pid: u32 = content.trim().parse().ok()?;
-    if crate::pidtrack::is_alive(pid) {
+    if is_recorded_worker(pid) {
         // NB: we deliberately do NOT gate this on heartbeat freshness. A
         // heartbeat-stale-but-alive PID may be a wedged worker (e.g. DB
         // contention blocking its tick writes), and forgetting its ownership
-        // here would let a second worker spawn on top of the first and would
-        // let stop_relay_worker SIGTERM the wrong process once the PID gets
-        // reused. Display-layer callers (status, relay) cross-check heartbeat
+        // here would let a second worker spawn on top of the first. Display-layer callers (status, relay) cross-check heartbeat
         // themselves to avoid reporting a false-green "running".
         Some(pid)
     } else {
@@ -91,6 +118,7 @@ fn read_pid_file() -> Option<u32> {
 /// Remove PID file and clear heartbeat KV.
 fn remove_pid_file() {
     let _ = std::fs::remove_file(pid_file_path());
+    let _ = std::fs::remove_file(pid_identity_path());
     if let Ok(db) = HcomDb::open() {
         super::clear_worker_heartbeat(&db);
     }
@@ -108,11 +136,11 @@ pub fn is_relay_worker_running() -> bool {
 /// Returns:
 ///   None           — no pidfile on disk
 ///   Some(pid,true) — pidfile present, PID is alive
-///   Some(pid,false) — pidfile present, PID is dead (stale)
+///   Some(pid,false) — pidfile present, PID is dead or reused (stale)
 pub fn observe_pid_file() -> Option<(u32, bool)> {
     let content = std::fs::read_to_string(pid_file_path()).ok()?;
     let pid: u32 = content.trim().parse().ok()?;
-    Some((pid, crate::pidtrack::is_alive(pid)))
+    Some((pid, is_recorded_worker(pid)))
 }
 
 // ── Drop guard for PID file cleanup ─────────────────────────────────
@@ -600,10 +628,12 @@ pub fn stop_relay_worker_blocking() {
     let Some(pid) = read_pid_file() else {
         return;
     };
+    // Observed now, so a PID reused while we wait is not force-killed.
+    let identity = crate::sys::process::identity(pid);
 
     let _ = stop_relay_worker();
     for _ in 0..50 {
-        if !crate::pidtrack::is_alive(pid) {
+        if !crate::sys::process::is_same_process(pid, identity.as_deref()) {
             remove_pid_file();
             return;
         }
@@ -638,6 +668,36 @@ mod tests {
 
         std::fs::write(&exe, b"the new, longer build").unwrap();
         assert!(binary_replaced(&exe, start), "new file in place");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn relay_pid_of_another_process_is_not_the_worker() {
+        let (_dir, _hcom_dir, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
+        let pid = std::process::id();
+        write_pid_file();
+        assert_eq!(
+            std::fs::read_to_string(pid_file_path()).unwrap(),
+            pid.to_string(),
+            "older versions parse a bare number"
+        );
+        assert_eq!(read_pid_file(), Some(pid));
+        assert_eq!(observe_pid_file(), Some((pid, true)));
+
+        // Written by an older version, or left by an earlier worker.
+        for sibling in [None, Some(format!("{} other", pid + 1))] {
+            let _ = std::fs::remove_file(pid_identity_path());
+            if let Some(sibling) = sibling {
+                std::fs::write(pid_identity_path(), sibling).unwrap();
+            }
+            assert_eq!(read_pid_file(), Some(pid));
+        }
+
+        std::fs::write(pid_identity_path(), format!("{pid} other")).unwrap();
+        assert_eq!(observe_pid_file(), Some((pid, false)));
+        assert!(!stop_relay_worker(), "must not signal the new owner");
+        assert!(!pid_file_path().exists());
+        assert!(!pid_identity_path().exists());
     }
 
     #[test]

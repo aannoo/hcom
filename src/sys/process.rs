@@ -14,6 +14,19 @@ pub fn identity(pid: u32) -> Option<String> {
     process_identity_platform(pid)
 }
 
+/// Whether `pid` is alive and not known to have passed to another process since
+/// `expected` was observed. Without an identity on either side only liveness
+/// can be judged.
+pub fn is_same_process(pid: u32, expected: Option<&str>) -> bool {
+    is_alive(pid) && !is_reused(pid, expected)
+}
+
+/// Whether a *different* live process now holds `pid`. A PID that is simply
+/// gone is not "reused".
+pub fn is_reused(pid: u32, expected: Option<&str>) -> bool {
+    expected.is_some_and(|expected| identity(pid).is_some_and(|current| current != expected))
+}
+
 /// PID namespace the calling process runs in, as the target of
 /// `/proc/self/ns/pid` (e.g. `pid:[4026531836]`).
 ///

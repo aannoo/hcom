@@ -825,49 +825,23 @@ fn load_orphans(conn: &Connection) -> Vec<OrphanProcess> {
 }
 
 fn read_tracked_ptys() -> Option<Vec<TrackedPty>> {
-    let content = std::fs::read_to_string(paths::pidtrack_path()).ok()?;
-    let pidmap: std::collections::HashMap<String, serde_json::Value> =
-        serde_json::from_str(&content).ok()?;
-
-    let mut tracked = Vec::new();
-    for (pid_str, info) in &pidmap {
-        let pid: u32 = match pid_str.parse() {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-        if !crate::pidtrack::is_alive(pid) {
-            continue;
-        }
-
-        let tool_s = json_str(info, "tool", "claude");
-        let names: Vec<String> = info
-            .get("names")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
+    let running = crate::pidtrack::read_running(&paths::hcom_dir())?;
+    Some(
+        running
+            .into_iter()
+            .map(|(pid, entry)| TrackedPty {
+                orphan: OrphanProcess {
+                    pid,
+                    tool: AgentTool::parse(&entry.tool),
+                    names: entry.names,
+                    launched_at: entry.launched_at,
+                    directory: entry.directory,
+                },
+                process_id: entry.process_id,
+                session_id: entry.session_id,
             })
-            .unwrap_or_default();
-        let launched_at = info
-            .get("launched_at")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
-        let directory = json_str(info, "directory", "").to_string();
-
-        tracked.push(TrackedPty {
-            orphan: OrphanProcess {
-                pid,
-                tool: AgentTool::parse(tool_s),
-                names,
-                launched_at,
-                directory,
-            },
-            process_id: json_str(info, "process_id", "").to_string(),
-            session_id: json_str(info, "session_id", "").to_string(),
-        });
-    }
-    Some(tracked)
+            .collect(),
+    )
 }
 
 // ── Timeline ────────────────────────────────────────────────────

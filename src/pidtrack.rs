@@ -10,7 +10,7 @@ use crate::instance_lifecycle as lifecycle;
 const PIDFILE_NAME: &str = ".tmp/launched_pids.json";
 
 /// Tracked process entry.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PidEntry {
     pub tool: String,
     pub names: Vec<String>,
@@ -43,6 +43,38 @@ pub struct PidEntry {
     pub inject_port: u16,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tag: String,
+    /// [`crate::sys::process::identity`] of the process, so a PID that has since
+    /// passed to an unrelated process is recognised. Empty in entries written
+    /// by older versions or where the platform can't tell.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pid_identity: String,
+    /// PID namespace the PID was recorded in, when known.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pid_namespace: String,
+}
+
+impl PidEntry {
+    /// Recorded in a PID namespace other than ours, or in one we can't tell
+    /// apart from ours: the number means nothing here, neither its liveness
+    /// nor as something to signal. See `InstanceRow::pid_in_foreign_namespace`.
+    fn in_foreign_namespace(&self, own: Option<&str>) -> bool {
+        !self.pid_namespace.is_empty() && own != Some(self.pid_namespace.as_str())
+    }
+
+    /// False once the process is known to be gone. A PID from another namespace
+    /// can't be judged from here.
+    pub fn may_be_running(&self, pid: u32) -> bool {
+        self.in_foreign_namespace(crate::sys::process::own_pid_namespace().as_deref())
+            || (is_alive(pid) && !self.reused(pid))
+    }
+
+    fn reused(&self, pid: u32) -> bool {
+        crate::sys::process::is_reused(pid, non_empty(&self.pid_identity))
+    }
+}
+
+fn non_empty(value: &str) -> Option<&str> {
+    (!value.is_empty()).then_some(value)
 }
 
 fn is_zero(v: &u16) -> bool {
@@ -69,9 +101,17 @@ pub struct OrphanProcess {
     pub notify_port: u16,
     pub inject_port: u16,
     pub tag: String,
+    pub pid_identity: String,
 }
 
 impl OrphanProcess {
+    /// Whether the PID passed to another process since this entry was recorded.
+    /// Listing and signalling are separate moments: check right before the
+    /// signal.
+    pub fn pid_reused(&self) -> bool {
+        crate::sys::process::is_reused(self.pid, non_empty(&self.pid_identity))
+    }
+
     /// The terminal pane this process ran in, for closing it.
     pub fn terminal_info(&self) -> crate::terminal::TerminalInfo {
         crate::terminal::TerminalInfo {
@@ -108,6 +148,7 @@ impl From<(u32, &PidEntry)> for OrphanProcess {
             notify_port: entry.notify_port,
             inject_port: entry.inject_port,
             tag: entry.tag.clone(),
+            pid_identity: entry.pid_identity.clone(),
         }
     }
 }
@@ -122,19 +163,70 @@ pub fn is_alive(pid: u32) -> bool {
     crate::sys::process::is_alive(pid)
 }
 
-/// Read raw pidfile data.
-fn read_raw(hcom_dir: &Path) -> HashMap<String, PidEntry> {
-    match std::fs::read_to_string(pidfile_path(hcom_dir)) {
-        Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
-        Err(_) => HashMap::new(),
-    }
+/// Read the pidfile. `None` when it exists but can't be read, so it must not be
+/// written over. A damaged file is moved aside instead of silently dropped.
+fn load(hcom_dir: &Path) -> Option<HashMap<String, PidEntry>> {
+    let path = pidfile_path(hcom_dir);
+    let error = match std::fs::read_to_string(&path) {
+        Ok(content) => match serde_json::from_str(&content) {
+            Ok(data) => return Some(data),
+            Err(e) => e.to_string(),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(HashMap::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => e.to_string(),
+        Err(e) => {
+            crate::log::log_warn("pidtrack", "pidfile.unreadable", &e.to_string());
+            return None;
+        }
+    };
+    let aside = with_suffix(&path, ".corrupt");
+    let moved = std::fs::rename(&path, &aside);
+    crate::log::log_warn(
+        "pidtrack",
+        "pidfile.corrupt",
+        &format!("{error}; moved to {}: {moved:?}", aside.display()),
+    );
+    moved.ok().map(|()| HashMap::new())
 }
 
-/// Write pidfile data atomically (temp + rename).
-fn write_raw(hcom_dir: &Path, data: &HashMap<String, PidEntry>) {
-    if let Ok(content) = serde_json::to_string(data) {
-        crate::paths::atomic_write(&pidfile_path(hcom_dir), &content);
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    name.into()
+}
+
+/// Read, edit and (when changed) write the pidfile under its lock. The lock is
+/// not re-entrant: `edit` must not call back into this module's public
+/// functions.
+fn edit_pidfile<T>(hcom_dir: &Path, edit: impl FnOnce(&mut HashMap<String, PidEntry>) -> T) -> T {
+    let path = pidfile_path(hcom_dir);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
     }
+    // Lock a stable sibling: the pidfile itself is replaced by rename. Losing
+    // the lock only risks a lost update, so carry on without it.
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(with_suffix(&path, ".lock"))
+        .and_then(|file| crate::sys::fs::lock_exclusive(&file).map(|()| file));
+    if let Err(e) = &lock {
+        crate::log::log_warn("pidtrack", "pidfile.lock_failed", &e.to_string());
+    }
+
+    let Some(before) = load(hcom_dir) else {
+        return edit(&mut HashMap::new());
+    };
+    let mut data = before.clone();
+    let result = edit(&mut data);
+    if data != before
+        && let Ok(content) = serde_json::to_string(&data)
+        && let Err(e) = crate::paths::atomic_write_io(&path, &content)
+    {
+        crate::log::log_warn("pidtrack", "pidfile.write_failed", &e.to_string());
+    }
+    result
 }
 
 /// Parameters for recording a launched process.
@@ -214,145 +306,166 @@ pub fn record_pid(rec: &PidRecord<'_>) {
         inject_port,
         tag,
     } = rec;
-    let mut data = read_raw(hcom_dir);
     let key = pid.to_string();
-
-    if let Some(entry) = data.get_mut(&key) {
-        // Append name if not already present
-        if !entry.names.contains(&name.to_string()) {
-            entry.names.push(name.to_string());
-        }
-        // Fill in fields that are empty
-        if !process_id.is_empty() && entry.process_id.is_empty() {
-            entry.process_id = process_id.to_string();
-        }
-        if !terminal_preset.is_empty() && entry.terminal_preset.is_empty() {
-            entry.terminal_preset = terminal_preset.to_string();
-        }
-        if !pane_id.is_empty() && entry.pane_id.is_empty() {
-            entry.pane_id = pane_id.to_string();
-        }
-        if !terminal_id.is_empty() && entry.terminal_id.is_empty() {
-            entry.terminal_id = terminal_id.to_string();
-        }
-        if !kitty_listen_on.is_empty() && entry.kitty_listen_on.is_empty() {
-            entry.kitty_listen_on = kitty_listen_on.to_string();
-        }
-        if !zellij_session_name.is_empty() && entry.zellij_session_name.is_empty() {
-            entry.zellij_session_name = zellij_session_name.to_string();
-        }
-        if !herdr_socket_path.is_empty() && entry.herdr_socket_path.is_empty() {
-            entry.herdr_socket_path = herdr_socket_path.to_string();
-        }
-        if !wezterm_unix_socket.is_empty() && entry.wezterm_unix_socket.is_empty() {
-            entry.wezterm_unix_socket = wezterm_unix_socket.to_string();
-        }
-        if !tmux.is_empty() && entry.tmux.is_empty() {
-            entry.tmux = tmux.to_string();
-        }
-        if !session_id.is_empty() && entry.session_id.is_empty() {
-            entry.session_id = session_id.to_string();
-        }
-        if *notify_port != 0 && entry.notify_port == 0 {
-            entry.notify_port = *notify_port;
-        }
-        if *inject_port != 0 && entry.inject_port == 0 {
-            entry.inject_port = *inject_port;
-        }
-        if !tag.is_empty() && entry.tag.is_empty() {
-            entry.tag = tag.to_string();
-        }
+    let pid_identity = crate::sys::process::identity(*pid).unwrap_or_default();
+    let pid_namespace = if pid_identity.is_empty() {
+        String::new()
     } else {
-        data.insert(
-            key,
-            PidEntry {
-                tool: tool.to_string(),
-                names: vec![name.to_string()],
-                launched_at: crate::shared::time::now_epoch_f64(),
-                directory: directory.to_string(),
-                process_id: process_id.to_string(),
-                terminal_preset: terminal_preset.to_string(),
-                pane_id: pane_id.to_string(),
-                terminal_id: terminal_id.to_string(),
-                kitty_listen_on: kitty_listen_on.to_string(),
-                zellij_session_name: zellij_session_name.to_string(),
-                herdr_socket_path: herdr_socket_path.to_string(),
-                wezterm_unix_socket: wezterm_unix_socket.to_string(),
-                tmux: tmux.to_string(),
-                session_id: session_id.to_string(),
-                notify_port: *notify_port,
-                inject_port: *inject_port,
-                tag: tag.to_string(),
-            },
-        );
-    }
+        crate::sys::process::own_pid_namespace().unwrap_or_default()
+    };
+
+    edit_pidfile(hcom_dir, |data| {
+        // The old entry's names and panes belong to a process that is gone.
+        if data.get(&key).is_some_and(|entry| entry.reused(*pid)) {
+            data.remove(&key);
+        }
+        if let Some(entry) = data.get_mut(&key) {
+            // Append name if not already present
+            if !entry.names.contains(&name.to_string()) {
+                entry.names.push(name.to_string());
+            }
+            // Fill in fields that are empty
+            if !process_id.is_empty() && entry.process_id.is_empty() {
+                entry.process_id = process_id.to_string();
+            }
+            if !terminal_preset.is_empty() && entry.terminal_preset.is_empty() {
+                entry.terminal_preset = terminal_preset.to_string();
+            }
+            if !pane_id.is_empty() && entry.pane_id.is_empty() {
+                entry.pane_id = pane_id.to_string();
+            }
+            if !terminal_id.is_empty() && entry.terminal_id.is_empty() {
+                entry.terminal_id = terminal_id.to_string();
+            }
+            if !kitty_listen_on.is_empty() && entry.kitty_listen_on.is_empty() {
+                entry.kitty_listen_on = kitty_listen_on.to_string();
+            }
+            if !zellij_session_name.is_empty() && entry.zellij_session_name.is_empty() {
+                entry.zellij_session_name = zellij_session_name.to_string();
+            }
+            if !herdr_socket_path.is_empty() && entry.herdr_socket_path.is_empty() {
+                entry.herdr_socket_path = herdr_socket_path.to_string();
+            }
+            if !wezterm_unix_socket.is_empty() && entry.wezterm_unix_socket.is_empty() {
+                entry.wezterm_unix_socket = wezterm_unix_socket.to_string();
+            }
+            if !tmux.is_empty() && entry.tmux.is_empty() {
+                entry.tmux = tmux.to_string();
+            }
+            if !session_id.is_empty() && entry.session_id.is_empty() {
+                entry.session_id = session_id.to_string();
+            }
+            if *notify_port != 0 && entry.notify_port == 0 {
+                entry.notify_port = *notify_port;
+            }
+            if *inject_port != 0 && entry.inject_port == 0 {
+                entry.inject_port = *inject_port;
+            }
+            if !tag.is_empty() && entry.tag.is_empty() {
+                entry.tag = tag.to_string();
+            }
+            if entry.pid_identity.is_empty() {
+                entry.pid_identity = pid_identity;
+                entry.pid_namespace = pid_namespace;
+            }
+        } else {
+            data.insert(
+                key,
+                PidEntry {
+                    tool: tool.to_string(),
+                    names: vec![name.to_string()],
+                    launched_at: crate::shared::time::now_epoch_f64(),
+                    directory: directory.to_string(),
+                    process_id: process_id.to_string(),
+                    terminal_preset: terminal_preset.to_string(),
+                    pane_id: pane_id.to_string(),
+                    terminal_id: terminal_id.to_string(),
+                    kitty_listen_on: kitty_listen_on.to_string(),
+                    zellij_session_name: zellij_session_name.to_string(),
+                    herdr_socket_path: herdr_socket_path.to_string(),
+                    wezterm_unix_socket: wezterm_unix_socket.to_string(),
+                    tmux: tmux.to_string(),
+                    session_id: session_id.to_string(),
+                    notify_port: *notify_port,
+                    inject_port: *inject_port,
+                    tag: tag.to_string(),
+                    pid_identity,
+                    pid_namespace,
+                },
+            );
+        }
+    });
+}
 
     write_raw(hcom_dir, &data);
 }
 
+/// Tracked processes that run now and can be judged from here, for display:
+/// neither locks nor cleans up the pidfile. `None` if it can't be read.
+pub fn read_running(hcom_dir: &Path) -> Option<Vec<(u32, PidEntry)>> {
+    let content = std::fs::read_to_string(pidfile_path(hcom_dir)).ok()?;
+    let entries: HashMap<String, serde_json::Value> = serde_json::from_str(&content).ok()?;
+    let own_namespace = crate::sys::process::own_pid_namespace();
+    Some(
+        entries
+            .into_iter()
+            .filter_map(|(pid, entry)| {
+                Some((pid.parse().ok()?, serde_json::from_value(entry).ok()?))
+            })
+            .filter(|(pid, entry): &(u32, PidEntry)| {
+                !entry.in_foreign_namespace(own_namespace.as_deref())
+                    && is_alive(*pid)
+                    && !entry.reused(*pid)
+            })
+            .collect(),
+    )
+}
+
 /// Get running hcom processes not accounted for by active instances.
 ///
-/// Auto-prunes dead PIDs from the file. If `active_pids` is provided,
-/// also prunes PIDs that are now active from the file and filters them
-/// from the result.
+/// Auto-prunes PIDs that are dead or have passed to another process from the
+/// file. If `active_pids` is provided, also prunes PIDs that are now active
+/// from the file and filters them from the result. Entries from another PID
+/// namespace stay in the file for a caller that can judge them.
 pub fn get_orphan_processes(
     hcom_dir: &Path,
     active_pids: Option<&std::collections::HashSet<u32>>,
 ) -> Vec<OrphanProcess> {
-    let data = read_raw(hcom_dir);
-
-    // Filter to alive processes only
-    let mut alive: HashMap<String, PidEntry> = HashMap::new();
-    for (pid_str, entry) in &data {
-        if let Ok(pid) = pid_str.parse::<u32>()
-            && is_alive(pid)
-        {
-            alive.insert(pid_str.clone(), entry.clone());
-        }
+    if !pidfile_path(hcom_dir).exists() {
+        return Vec::new();
     }
-
-    // Write back pruned data if anything was removed
-    if alive.len() != data.len() {
-        write_raw(hcom_dir, &alive);
-    }
-
-    // Build result
-    let mut result: Vec<OrphanProcess> = alive
-        .iter()
-        .filter_map(|(pid_str, entry)| {
-            pid_str
-                .parse::<u32>()
-                .ok()
-                .map(|pid| OrphanProcess::from((pid, entry)))
-        })
-        .collect();
-
-    // Prune active PIDs from file and filter from result
-    if let Some(active) = active_pids {
-        let active_in_file: Vec<String> = result
-            .iter()
-            .filter(|p| active.contains(&p.pid))
-            .map(|p| p.pid.to_string())
-            .collect();
-        if !active_in_file.is_empty() {
-            let mut pruned = alive;
-            for k in &active_in_file {
-                pruned.remove(k);
+    let own_namespace = crate::sys::process::own_pid_namespace();
+    edit_pidfile(hcom_dir, |data| {
+        let mut orphans = Vec::new();
+        data.retain(|key, entry| {
+            let Ok(pid) = key.parse::<u32>() else {
+                return false;
+            };
+            if entry.in_foreign_namespace(own_namespace.as_deref()) {
+                return true;
             }
-            write_raw(hcom_dir, &pruned);
-        }
-        result.retain(|p| !active.contains(&p.pid));
-    }
-
-    result
+            if !is_alive(pid) || active_pids.is_some_and(|active| active.contains(&pid)) {
+                return false;
+            }
+            if entry.reused(pid) {
+                crate::log::log_info(
+                    "pidtrack",
+                    "orphan.pid_reused",
+                    &format!("pid={pid} names={}", entry.names.join(",")),
+                );
+                return false;
+            }
+            orphans.push(OrphanProcess::from((pid, &*entry)));
+            true
+        });
+        orphans
+    })
 }
 
 /// Remove a PID from tracking (after kill).
 pub fn remove_pid(hcom_dir: &Path, pid: u32) {
-    let mut data = read_raw(hcom_dir);
-    let key = pid.to_string();
-    if data.remove(&key).is_some() {
-        write_raw(hcom_dir, &data);
+    if pidfile_path(hcom_dir).exists() {
+        edit_pidfile(hcom_dir, |data| data.remove(&pid.to_string()));
     }
 }
 
@@ -630,6 +743,98 @@ mod tests {
         dir
     }
 
+    fn read_raw(dir: &Path) -> HashMap<String, PidEntry> {
+        load(dir).unwrap()
+    }
+
+    /// A pidfile with one entry for this test's own, live process.
+    fn track_self(dir: &Path, pid_identity: &str, pid_namespace: &str) -> u32 {
+        let pid = std::process::id();
+        let entry = PidEntry {
+            tool: "claude".into(),
+            names: vec!["luna".into()],
+            pid_identity: pid_identity.into(),
+            pid_namespace: pid_namespace.into(),
+            ..Default::default()
+        };
+        edit_pidfile(dir, |data| data.insert(pid.to_string(), entry));
+        pid
+    }
+
+    #[test]
+    fn a_reused_pid_is_pruned_not_listed() {
+        let dir = make_temp_dir();
+        track_self(dir.path(), "some-other-process", "");
+        assert!(read_running(dir.path()).unwrap().is_empty());
+        assert!(get_orphan_processes(dir.path(), None).is_empty());
+        assert!(read_raw(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_matching_or_unknown_identity_is_listed() {
+        let own = crate::sys::process::identity(std::process::id()).unwrap();
+        for identity in [own.as_str(), ""] {
+            let dir = make_temp_dir();
+            let pid = track_self(dir.path(), identity, "");
+            assert_eq!(read_running(dir.path()).unwrap().len(), 1);
+            let orphans = get_orphan_processes(dir.path(), None);
+            assert_eq!(orphans.len(), 1, "identity {identity:?}");
+            assert_eq!(orphans[0].pid, pid);
+            assert!(!orphans[0].pid_reused());
+        }
+    }
+
+    #[test]
+    fn an_entry_from_another_namespace_is_kept_but_not_offered() {
+        // Its number names some unrelated process here, dead or alive.
+        let dir = make_temp_dir();
+        track_self(dir.path(), "their-process", "pid:[1]");
+        assert!(read_running(dir.path()).unwrap().is_empty());
+        assert!(get_orphan_processes(dir.path(), None).is_empty());
+        assert_eq!(read_raw(dir.path()).len(), 1);
+    }
+
+    #[test]
+    fn recording_a_reused_pid_starts_a_fresh_entry() {
+        let dir = make_temp_dir();
+        let pid = track_self(dir.path(), "some-other-process", "");
+        record_pid(&rec(dir.path(), pid, "codex", "nova"));
+        let data = read_raw(dir.path());
+        let entry = &data[&pid.to_string()];
+        assert_eq!(entry.names, vec!["nova"]);
+        assert_eq!(entry.tool, "codex");
+        assert_eq!(
+            Some(entry.pid_identity.clone()),
+            crate::sys::process::identity(pid)
+        );
+    }
+
+    #[test]
+    fn a_damaged_pidfile_is_moved_aside() {
+        let dir = make_temp_dir();
+        for damaged in [&b"{\"123\": {\"tool\""[..], b"\xff\xfe"] {
+            std::fs::write(pidfile_path(dir.path()), damaged).unwrap();
+            record_pid(&rec(dir.path(), 12345, "claude", "luna"));
+            assert_eq!(read_raw(dir.path()).len(), 1);
+            let aside = with_suffix(&pidfile_path(dir.path()), ".corrupt");
+            assert_eq!(std::fs::read(aside).unwrap(), damaged);
+        }
+    }
+
+    #[test]
+    fn concurrent_records_are_all_kept() {
+        let dir = make_temp_dir();
+        std::thread::scope(|scope| {
+            for i in 0..8u32 {
+                let dir = dir.path();
+                scope.spawn(move || {
+                    record_pid(&rec(dir, 90_000_000 + i, "claude", "luna"));
+                });
+            }
+        });
+        assert_eq!(read_raw(dir.path()).len(), 8);
+    }
+
     fn rec<'a>(dir: &'a Path, pid: u32, tool: &'a str, name: &'a str) -> PidRecord<'a> {
         PidRecord::new(dir, pid, tool, name, "/tmp")
     }
@@ -832,6 +1037,7 @@ mod tests {
             notify_port: 0,
             inject_port: 0,
             tag: String::new(),
+            pid_identity: String::new(),
         };
 
         let result = recover_single_orphan_to_db(&db, &orphan, "luna");
@@ -864,6 +1070,7 @@ mod tests {
             notify_port: 0,
             inject_port: 0,
             tag: String::new(),
+            pid_identity: String::new(),
         };
 
         let result = recover_single_orphan_to_db(&db, &orphan, "luna");

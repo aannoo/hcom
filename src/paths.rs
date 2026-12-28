@@ -186,11 +186,6 @@ pub fn log_path() -> PathBuf {
     hcom_dir().join(".tmp").join("logs").join("hcom.log")
 }
 
-/// Get the pidtrack file path (hcom_dir/.tmp/launched_pids.json)
-pub fn pidtrack_path() -> PathBuf {
-    hcom_dir().join(".tmp").join("launched_pids.json")
-}
-
 /// Get the config TOML path (hcom_dir/config.toml)
 pub fn config_toml_path() -> PathBuf {
     hcom_dir().join("config.toml")

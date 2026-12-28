@@ -54,12 +54,14 @@ pub(crate) fn daemon_stop() -> i32 {
         }
     };
 
+    // Observed now, so a PID reused while we wait is not force-killed.
+    let identity = crate::sys::process::identity(pid);
     crate::sys::process::terminate(pid);
     println!("Requested daemon shutdown (PID {pid})");
 
     for _ in 0..50 {
         thread::sleep(Duration::from_millis(100));
-        if !crate::pidtrack::is_alive(pid) {
+        if !crate::sys::process::is_same_process(pid, identity.as_deref()) {
             println!("Daemon stopped");
             crate::relay::worker::remove_relay_pid_file();
             return 0;
