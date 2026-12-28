@@ -941,7 +941,7 @@ fn create_runner_script_windows(
             terminal::build_env_string(&ambient_env, "powershell")
         )?;
         let q = terminal::ps_quote(&env_file.to_string_lossy());
-        format!("if (Test-Path {q}) {{ . {q}; Remove-Item -Force {q} }}")
+        format!("if (Test-Path -LiteralPath {q}) {{ . {q}; Remove-Item -Force -LiteralPath {q} }}")
     };
 
     // Scrub inherited tool markers / identity / instance-state vars.
@@ -3829,7 +3829,7 @@ mod tests {
             .find("[hcom runner] environment ready")
             .expect("background launches should expose the environment stage");
         let sidecar_source = content
-            .find("Test-Path '")
+            .find("Test-Path -LiteralPath '")
             .expect("ambient env should be sourced from a sidecar file");
         let wrapper_start = content
             .find("[hcom runner] starting PTY wrapper")
@@ -3838,7 +3838,7 @@ mod tests {
         assert!(sidecar_source < wrapper_start);
 
         let sidecar = content
-            .split("Test-Path '")
+            .split("Test-Path -LiteralPath '")
             .nth(1)
             .and_then(|s| s.split('\'').next())
             .expect("ambient env should be sourced from a sidecar file");

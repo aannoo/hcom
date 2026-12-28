@@ -1574,6 +1574,18 @@ fn launch_display_name(tool_id: Option<&str>) -> &'static str {
         .unwrap_or("hcom")
 }
 
+/// Open a launch script for writing. A background script carries the whole
+/// environment, API keys included, so only its owner may read it, and it
+/// deletes itself before running anything.
+fn create_script_file(script_file: &Path, background: bool) -> Result<fs::File> {
+    if background {
+        crate::sys::fs::create_private_new(script_file)
+    } else {
+        fs::File::create(script_file)
+    }
+    .context("Failed to create script file")
+}
+
 /// Create a bash script for terminal launch.
 ///
 /// Scripts provide uniform execution across all platforms/terminals.
@@ -1590,9 +1602,13 @@ pub fn create_bash_script(
 ) -> Result<()> {
     let tool_name = launch_display_name(tool_id);
 
-    let mut f = fs::File::create(script_file).context("Failed to create script file")?;
+    let mut f = create_script_file(script_file, background)?;
 
     writeln!(f, "#!/bin/bash")?;
+    if background {
+        // Bash goes on reading the open file.
+        writeln!(f, "rm -f {}", shell_quote(&script_file.to_string_lossy()))?;
+    }
     writeln!(f, "printf \"\\033]0;hcom: starting {}...\\007\"", tool_name)?;
     writeln!(f, "echo \"Starting {}...\"", tool_name)?;
 
@@ -1698,8 +1714,10 @@ pub fn create_bash_script(
         writeln!(f, "exit $hcom_status")?;
     }
 
-    // Make executable
-    crate::sys::fs::set_executable(script_file)?;
+    // A background script is run as `bash <file>`, and stays private.
+    if !background {
+        crate::sys::fs::set_executable(script_file)?;
+    }
 
     Ok(())
 }
@@ -1757,12 +1775,20 @@ pub fn create_powershell_script(
 ) -> Result<()> {
     let tool_name = launch_display_name(tool_id);
 
-    let mut f = fs::File::create(script_file).context("Failed to create script file")?;
+    let mut f = create_script_file(script_file, background)?;
     // Windows PowerShell 5.1 decodes BOM-less scripts using the active ANSI
     // code page. Force UTF-8 so non-ASCII paths, prompts, and environment
     // values survive on stock Windows PowerShell.
     f.write_all(&[0xEF, 0xBB, 0xBF])?;
 
+    if background {
+        // PowerShell has read the whole file by the time it runs this.
+        writeln!(
+            f,
+            "Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath {}",
+            ps_quote(&script_file.to_string_lossy())
+        )?;
+    }
     writeln!(
         f,
         "$Host.UI.RawUI.WindowTitle = \"hcom: starting {}...\"",
@@ -1861,14 +1887,14 @@ pub fn create_powershell_script(
         )?;
         writeln!(
             f,
-            "Remove-Item -Force -ErrorAction SilentlyContinue {}",
+            "Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath {}",
             ps_quote(&script_file.to_string_lossy())
         )?;
     } else if !background {
         writeln!(f, "$hcom_status = $LASTEXITCODE")?;
         writeln!(
             f,
-            "Remove-Item -Force -ErrorAction SilentlyContinue {}",
+            "Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath {}",
             ps_quote(&script_file.to_string_lossy())
         )?;
         writeln!(f, "exit $hcom_status")?;
@@ -2879,25 +2905,32 @@ pub fn launch_terminal(
         let log_name = env.get("HCOM_BACKGROUND").cloned().unwrap_or_default();
         let log_file = logs_dir.join(&log_name);
 
-        let log_handle = fs::File::create(&log_file).context("Failed to create log file")?;
+        let started = (|| -> Result<std::process::Child> {
+            let log_handle = fs::File::create(&log_file).context("Failed to create log file")?;
 
-        let mut cmd = if cfg!(windows) {
-            let mut c = Command::new("powershell");
-            c.args(POWERSHELL_SCRIPT_FLAGS);
-            c
-        } else {
-            Command::new(resolve_bash_command())
-        };
-        cmd.arg(&script_file)
-            .stdin(std::process::Stdio::null())
-            .stdout(log_handle.try_clone()?)
-            .stderr(log_handle);
+            let mut cmd = if cfg!(windows) {
+                let mut c = Command::new("powershell");
+                c.args(POWERSHELL_SCRIPT_FLAGS);
+                c
+            } else {
+                Command::new(resolve_bash_command())
+            };
+            cmd.arg(&script_file)
+                .stdin(std::process::Stdio::null())
+                .stdout(log_handle.try_clone()?)
+                .stderr(log_handle);
 
-        // Detach child into its own session so it survives parent exit (no
-        // SIGHUP), without leaking a captured caller's stdout/stderr handles
-        // into the long-lived runner on Windows.
-        let child = crate::sys::process::spawn_detached(&mut cmd)
-            .context("Failed to launch background process")?;
+            // Detach child into its own session so it survives parent exit (no
+            // SIGHUP), without leaking a captured caller's stdout/stderr handles
+            // into the long-lived runner on Windows.
+            crate::sys::process::spawn_detached(&mut cmd)
+                .context("Failed to launch background process")
+        })();
+        // The script deletes itself, but only if it gets to run.
+        if started.is_err() {
+            let _ = fs::remove_file(&script_file);
+        }
+        let child = started?;
 
         // Brief health check
         std::thread::sleep(std::time::Duration::from_millis(200));
@@ -3955,6 +3988,45 @@ binary = "wezterm"
             assert_eq!(output.status.code(), Some(code));
             assert!(!script.exists());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_script_is_private_and_deletes_itself_first() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("launch with spaces.sh");
+        let env = HashMap::from([("HCOM_TEST_VALUE".to_string(), "from the env".to_string())]);
+        create_bash_script(
+            &script,
+            &env,
+            None,
+            "printf '%s' \"$HCOM_TEST_VALUE\"; test ! -e \"$0\"",
+            true,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        let mode = script.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let content = std::fs::read_to_string(&script).unwrap();
+        assert!(content.find("rm -f ").unwrap() < content.find("export ").unwrap());
+
+        let output = Command::new("bash").arg(&script).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).ends_with("from the env"));
+        assert!(!script.exists());
+    }
+
+    #[test]
+    fn background_powershell_script_deletes_itself_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("launch.ps1");
+        let env = HashMap::from([("HCOM_TEST_VALUE".to_string(), "x".to_string())]);
+        create_powershell_script(&script, &env, None, "true", true, None, false).unwrap();
+        let content = std::fs::read_to_string(&script).unwrap();
+        assert!(content.find("Remove-Item -Force").unwrap() < content.find("$env:").unwrap());
     }
 
     #[test]
