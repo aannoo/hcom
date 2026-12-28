@@ -571,13 +571,9 @@ fn relay_toggle(db: &HcomDb, enable: bool) -> i32 {
             eprintln!("Error: {e}");
             return 1;
         }
-        let config_path = crate::paths::config_toml_path();
-        if let Ok(content) = std::fs::read_to_string(&config_path) {
-            let new_content = update_toml_key(&content, "relay_enabled", "true");
-            if let Err(e) = crate::config::write_config_toml_path(&config_path, &new_content) {
-                eprintln!("Error: Failed to write config: {e}");
-                return 1;
-            }
+        if let Err(e) = super::config::config_set("relay_enabled", "true") {
+            eprintln!("Error: {e}");
+            return 1;
         }
         println!("Relay enabled\n");
         if !ensure_relay_worker_running_for_cli() {
@@ -593,36 +589,25 @@ fn relay_toggle(db: &HcomDb, enable: bool) -> i32 {
 /// Persist relay settings to config.toml.
 /// Relay auth is cleared when no password is provided so stale credentials
 /// don't poison future joins/reconfigurations.
-fn render_relay_config_content(
-    content: &str,
-    relay_id: &str,
-    broker: &str,
-    auth_token: Option<&str>,
-    psk_b64: &str,
-) -> String {
-    let mut content = update_toml_key(content, "relay_id", &format!("\"{relay_id}\""));
-    content = update_toml_key(&content, "relay", &format!("\"{broker}\""));
-    content = update_toml_key(&content, "relay_enabled", "true");
-    content = update_toml_key(&content, "relay_psk", &format!("\"{psk_b64}\""));
-    update_toml_key(
-        &content,
-        "relay_token",
-        &format!("\"{}\"", auth_token.unwrap_or("")),
-    )
-}
-
 fn persist_relay_config(
     relay_id: &str,
     broker: &str,
     auth_token: Option<&str>,
     psk: &[u8; 32],
 ) -> Result<(), String> {
-    let config_path = crate::paths::config_toml_path();
-    let content = std::fs::read_to_string(&config_path).unwrap_or_default();
     let psk_b64 = relay::encode_psk(psk);
-    let content = render_relay_config_content(&content, relay_id, broker, auth_token, &psk_b64);
-    crate::config::write_config_toml_path(&config_path, &content)
-        .map_err(|e| format!("Failed to write config: {e}"))
+    super::config::edit_config_at_path(&crate::paths::config_toml_path(), |doc| {
+        for (path, value) in [
+            ("relay.id", relay_id),
+            ("relay.url", broker),
+            ("relay.psk", psk_b64.as_str()),
+            ("relay.token", auth_token.unwrap_or("")),
+        ] {
+            config::set_doc_path(doc, path, Some(value.into()));
+        }
+        config::set_doc_path(doc, "relay.enabled", Some(true.into()));
+        Ok(true)
+    })
 }
 
 /// Create a new relay group.
@@ -697,15 +682,14 @@ fn relay_new(db: &HcomDb, argv: &[String]) -> i32 {
         }
     };
 
-    // Clear the previous group's device state only once the new group is
-    // certain to replace it: a failed probe above leaves the old config live.
-    relay::clear_relay_device_state(db);
-
-    // Save config
     if let Err(e) = persist_relay_config(&relay_id, &pinned_broker, auth_token.as_deref(), &psk) {
         eprintln!("Error: {e}");
         return 1;
     }
+
+    // Clear the previous group's device state only once the new group has
+    // replaced it: a failed probe or write above leaves the old config live.
+    relay::clear_relay_device_state(db);
 
     // Generate join token (always v0x04 — includes relay PSK)
     if let Some(token) = encode_join_token(&relay_id, &pinned_broker, &psk) {
@@ -800,21 +784,21 @@ fn relay_connect(db: &HcomDb, argv: &[String]) -> i32 {
     let config = config::load_config_snapshot().core;
 
     // Switching groups: say so, with the way back, before dropping the old peers.
-    if config.relay_id != relay_id {
-        if let Some(old_token) = current_join_token(&config) {
-            let old_key = relay::load_psk(&config)
-                .map(|psk| relay::crypto::fingerprint(&psk))
-                .unwrap_or_default();
-            println!("Leaving group {old_key}. To rejoin: hcom relay connect {old_token}\n");
-        }
-        relay::clear_relay_device_state(db);
+    let switching = config.relay_id != relay_id;
+    if switching && let Some(old_token) = current_join_token(&config) {
+        let old_key = relay::load_psk(&config)
+            .map(|psk| relay::crypto::fingerprint(&psk))
+            .unwrap_or_default();
+        println!("Leaving group {old_key}. To rejoin: hcom relay connect {old_token}\n");
     }
 
-    // Save config
     if let Err(e) = persist_relay_config(&relay_id, &effective_broker, auth_token.as_deref(), &psk)
     {
         eprintln!("Error: {e}");
         return 1;
+    }
+    if switching {
+        relay::clear_relay_device_state(db);
     }
 
     if let Some(ms) = ping_ms {
@@ -834,44 +818,6 @@ fn relay_connect(db: &HcomDb, argv: &[String]) -> i32 {
     }
 
     start_worker_and_report(db)
-}
-
-/// Update or add a key in TOML content (simple line-level editing).
-/// Map flat relay field names to TOML section paths under [relay].
-fn relay_toml_key(field: &str) -> (&str, &str) {
-    match field {
-        "relay" => ("relay", "url"),
-        "relay_id" => ("relay", "id"),
-        "relay_token" => ("relay", "token"),
-        "relay_psk" => ("relay", "psk"),
-        "relay_enabled" => ("relay", "enabled"),
-        _ => panic!("unknown relay field: {field}"),
-    }
-}
-
-/// Update a relay config field in config.toml using toml_edit for proper section handling.
-fn update_toml_key(content: &str, field: &str, value: &str) -> String {
-    let (section, key) = relay_toml_key(field);
-
-    let mut doc = content
-        .parse::<toml_edit::DocumentMut>()
-        .unwrap_or_else(|_| toml_edit::DocumentMut::new());
-
-    // Ensure section exists
-    if !doc.contains_table(section) {
-        doc[section] = toml_edit::Item::Table(toml_edit::Table::new());
-    }
-
-    // Parse the value appropriately
-    if value == "true" || value == "false" {
-        doc[section][key] = toml_edit::value(value == "true");
-    } else if let Some(stripped) = value.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        doc[section][key] = toml_edit::value(stripped);
-    } else {
-        doc[section][key] = toml_edit::value(value);
-    }
-
-    doc.to_string()
 }
 
 pub fn cmd_relay(db: &HcomDb, args: &RelayArgs, _ctx: Option<&CommandContext>) -> i32 {
@@ -954,24 +900,6 @@ mod tests {
     }
 
     #[test]
-    fn test_update_toml_key_existing() {
-        let content = "[relay]\nurl = \"\"\nid = \"\"\nenabled = false\n[other]\nfoo = 1\n";
-        let result = update_toml_key(content, "relay_enabled", "true");
-        assert!(result.contains("enabled = true"));
-        assert!(result.contains("foo = 1"));
-    }
-
-    #[test]
-    fn test_update_toml_key_new() {
-        let content = "[other]\nfoo = 1\n";
-        let result = update_toml_key(content, "relay_enabled", "true");
-        // Should create [relay] section with enabled = true
-        let doc: toml_edit::DocumentMut = result.parse().unwrap();
-        assert_eq!(doc["relay"]["enabled"].as_bool(), Some(true));
-        assert_eq!(doc["other"]["foo"].as_integer(), Some(1));
-    }
-
-    #[test]
     fn test_parse_broker_flags() {
         let argv: Vec<String> = vec![
             "--broker".into(),
@@ -986,24 +914,62 @@ mod tests {
         assert_eq!(remaining, vec!["other"]);
     }
 
-    #[test]
-    #[serial]
-    fn test_persist_relay_config_clears_stale_token_when_password_omitted() {
-        let _ = isolated_test_env();
-        let psk_b64 = relay::encode_psk(&fake_psk());
-        let contents = render_relay_config_content(
-            "[relay]\nurl = \"mqtt://old:1883\"\nid = \"old-id\"\ntoken = \"stale-secret\"\npsk = \"old-psk\"\nenabled = true\n",
-            "new-id",
-            "mqtt://127.0.0.1:1",
-            None,
-            &psk_b64,
-        );
+    fn persist_fixture() -> Result<(), String> {
+        persist_relay_config("new-id", "mqtt://127.0.0.1:1", None, &fake_psk())
+    }
+
+    fn assert_fixture_persisted() -> toml_edit::DocumentMut {
+        let contents = std::fs::read_to_string(crate::paths::config_toml_path()).unwrap();
         let doc: toml_edit::DocumentMut = contents.parse().unwrap();
+        let psk_b64 = relay::encode_psk(&fake_psk());
         assert_eq!(doc["relay"]["id"].as_str(), Some("new-id"));
         assert_eq!(doc["relay"]["url"].as_str(), Some("mqtt://127.0.0.1:1"));
         assert_eq!(doc["relay"]["token"].as_str(), Some(""));
         assert_eq!(doc["relay"]["psk"].as_str(), Some(psk_b64.as_str()));
         assert_eq!(doc["relay"]["enabled"].as_bool(), Some(true));
+        doc
+    }
+
+    #[test]
+    #[serial]
+    fn test_persist_relay_config_clears_stale_token_when_password_omitted() {
+        let (_dir, _hcom_dir, _home, _guard) = isolated_test_env();
+        std::fs::write(
+            crate::paths::config_toml_path(),
+            "# mine\n[relay]\nurl = \"mqtt://old:1883\"\nid = \"old-id\"\ntoken = \"stale-secret\"\npsk = \"old-psk\"\nenabled = false\n[other]\nfoo = 1 # keep\n",
+        )
+        .unwrap();
+        persist_fixture().unwrap();
+        let doc = assert_fixture_persisted();
+        assert_eq!(doc["other"]["foo"].as_integer(), Some(1));
+        let text = doc.to_string();
+        assert!(text.contains("# mine") && text.contains("# keep"), "{text}");
+    }
+
+    #[test]
+    #[serial]
+    fn persist_relay_config_creates_a_missing_file() {
+        let (_dir, _hcom_dir, _home, _guard) = isolated_test_env();
+        let _ = std::fs::remove_file(crate::paths::config_toml_path());
+        persist_fixture().unwrap();
+        assert_fixture_persisted();
+    }
+
+    #[test]
+    #[serial]
+    fn persist_relay_config_leaves_an_unparseable_file_alone() {
+        let (_dir, _hcom_dir, _home, _guard) = isolated_test_env();
+        let path = crate::paths::config_toml_path();
+        // Not UTF-8 is a read error, the other a parse error.
+        for broken in [
+            &b"[launch]\ntag = \"mine\"\nhints = \"open\n"[..],
+            b"tag = \"\xff\"\n",
+        ] {
+            std::fs::write(&path, broken).unwrap();
+            let err = persist_fixture().unwrap_err();
+            assert!(err.contains("config.toml"), "{err}");
+            assert_eq!(std::fs::read(&path).unwrap(), broken);
+        }
     }
 
     #[test]
@@ -1052,12 +1018,11 @@ mod tests {
     #[serial]
     fn test_relay_on_rejects_invalid_stored_config_without_enabling() {
         let (_dir, _hcom_dir, _home, _guard) = isolated_test_env();
-        let mut content = String::new();
-        content = update_toml_key(&content, "relay_id", "\"relay-1\"");
-        content = update_toml_key(&content, "relay", "\"\"");
-        content = update_toml_key(&content, "relay_psk", "\"not-valid-base64\"");
-        content = update_toml_key(&content, "relay_enabled", "false");
-        std::fs::write(crate::paths::config_toml_path(), content).unwrap();
+        std::fs::write(
+            crate::paths::config_toml_path(),
+            "[relay]\nid = \"relay-1\"\nurl = \"\"\npsk = \"not-valid-base64\"\nenabled = false\n",
+        )
+        .unwrap();
 
         let db = HcomDb::open().unwrap();
         let args = RelayArgs {

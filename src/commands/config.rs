@@ -140,7 +140,7 @@ fn config_set_at_path(path: &Path, key: &str, value: Option<&str>) -> Result<(),
 
 /// Read-modify-write config.toml under its lock. `edit` returns whether to
 /// write the document back.
-fn edit_config_at_path(
+pub(crate) fn edit_config_at_path(
     path: &Path,
     edit: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<bool, String>,
 ) -> Result<(), String> {
@@ -160,7 +160,13 @@ fn edit_config_at_path(
     crate::sys::fs::lock_exclusive(&lock_file)
         .map_err(|e| format!("Failed to lock config: {e}"))?;
 
-    let content = std::fs::read_to_string(path).unwrap_or_default();
+    // Only a missing file is an empty one: treating any other read error that way
+    // would replace the user's settings.
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("Failed to read config.toml: {e}")),
+    };
     let mut doc: toml_edit::DocumentMut = content.parse().map_err(|e: toml_edit::TomlError| {
         let error = crate::config::toml_error_text(&content, e.message(), e.span());
         format!("Failed to parse config.toml: {error}")
