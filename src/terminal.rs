@@ -3030,7 +3030,7 @@ pub fn launch_terminal(
         // `C:\Tools\term.exe` supplied via HCOM_TERMINAL survive intact without
         // any pre-processing here.
         let argv = match crate::tools::args_common::shell_split(&terminal_mode, cfg!(windows)) {
-            Ok(argv) if !argv.is_empty() => argv,
+            Ok(argv) if argv.first().is_some_and(|program| !program.is_empty()) => argv,
             Ok(_) => bail!("custom terminal command is empty"),
             Err(e) => bail!("invalid quoting in custom terminal command: {e}"),
         };

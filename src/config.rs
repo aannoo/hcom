@@ -1332,7 +1332,9 @@ fn toml_val_to_argv(v: &toml::Value) -> Result<Option<Vec<String>>, String> {
                 );
             }
             match crate::tools::args_common::shell_split(s, cfg!(windows)) {
-                Ok(argv) if !argv.is_empty() => Ok(Some(argv)),
+                Ok(argv) if argv.first().is_some_and(|program| !program.is_empty()) => {
+                    Ok(Some(argv))
+                }
                 Ok(_) => Ok(None),
                 Err(e) => Err(format!("invalid quoting in preset command: {e}")),
             }

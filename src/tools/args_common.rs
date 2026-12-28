@@ -29,6 +29,8 @@ pub fn shell_split(s: &str, is_windows: bool) -> Result<Vec<String>, String> {
     let mut chars = s.chars().peekable();
     let mut in_single = false;
     let mut in_double = false;
+    // Apart from `current`, because a quoted token can be empty.
+    let mut in_token = false;
 
     while let Some(ch) = chars.next() {
         if in_single {
@@ -53,27 +55,32 @@ pub fn shell_split(s: &str, is_windows: bool) -> Result<Vec<String>, String> {
             }
         } else if ch == '\'' {
             in_single = true;
+            in_token = true;
         } else if ch == '"' {
             in_double = true;
+            in_token = true;
         } else if ch == '\\' {
             if is_windows {
                 current.push(ch);
+                in_token = true;
             } else if let Some(next) = chars.next() {
                 current.push(next);
+                in_token = true;
             }
         } else if ch.is_whitespace() {
-            if !current.is_empty() {
+            if std::mem::take(&mut in_token) {
                 tokens.push(std::mem::take(&mut current));
             }
         } else {
             current.push(ch);
+            in_token = true;
         }
     }
 
     if in_single || in_double {
         return Err("unterminated quote".to_string());
     }
-    if !current.is_empty() {
+    if in_token {
         tokens.push(current);
     }
     Ok(tokens)
@@ -104,6 +111,28 @@ mod tests {
                 vec!["hello world", "--flag"]
             );
             assert!(shell_split("'unterminated", is_windows).is_err());
+        }
+    }
+
+    #[test]
+    fn shell_split_keeps_empty_quoted_values() {
+        for is_windows in [true, false] {
+            for (input, expected) in [
+                (
+                    r#"--prompt "" --model opus"#,
+                    vec!["--prompt", "", "--model", "opus"],
+                ),
+                ("--prompt '' --verbose", vec!["--prompt", "", "--verbose"]),
+                ("--prompt ''", vec!["--prompt", ""]),
+                (r#"a""b ''"#, vec!["ab", ""]),
+                (" \t ", vec![]),
+                ("", vec![]),
+            ] {
+                assert_eq!(shell_split(input, is_windows).unwrap(), expected, "{input}");
+            }
+            let args = ["a", "", "b c"];
+            let line = args.map(shell_quote).join(" ");
+            assert_eq!(shell_split(&line, is_windows).unwrap(), args);
         }
     }
 
