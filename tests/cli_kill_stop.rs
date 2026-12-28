@@ -204,20 +204,32 @@ fn kill_reaches_a_stopped_agents_process_but_not_a_reused_pid() {
     nova_proc.assert_untouched();
 
     // As if nova's process had exited and its PID gone to another program.
-    let pidfile = h.hcom_dir.join(".tmp/launched_pids.json");
-    let mut tracked: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&pidfile).unwrap()).unwrap();
-    let entry = &mut tracked[nova_proc.pid.to_string()];
-    assert!(
-        entry["pid_identity"].is_string(),
-        "stop should record an identity: {entry}"
-    );
-    entry["pid_identity"] = "some-other-process".into();
-    std::fs::write(&pidfile, tracked.to_string()).unwrap();
+    let conn = rusqlite::Connection::open(h.hcom_dir.join("hcom.db")).unwrap();
+    let changed = conn
+        .execute(
+            "UPDATE processes SET data = json_set(data, '$.pid_identity', 'some-other-process')
+             WHERE pid = ?1 AND json_extract(data, '$.pid_identity') IS NOT NULL",
+            [nova_proc.pid],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "stop should record an identity");
+    drop(conn);
 
     ok(&h, &["kill", "all"]);
     luna_proc.assert_killed();
     nova_proc.assert_untouched();
+}
+
+#[test]
+fn a_stopped_agents_process_is_still_tracked_after_a_reset() {
+    let h = Hcom::new();
+    let (luna, mut luna_proc) = agent(&h, None);
+    ok(&h, &["reset"]);
+    luna_proc.assert_untouched();
+    assert!(!exists(&h, &luna));
+
+    ok(&h, &["kill", &luna]);
+    luna_proc.assert_killed();
 }
 
 #[test]

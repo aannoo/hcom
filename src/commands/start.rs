@@ -22,7 +22,6 @@ use crate::instance_lifecycle as lifecycle;
 use crate::instance_names;
 use crate::instances;
 use crate::log::log_info;
-use crate::paths;
 use crate::pidtrack;
 use crate::router::GlobalFlags;
 use crate::shared::constants::ST_ACTIVE;
@@ -70,7 +69,6 @@ pub fn run(argv: &[String], flags: &GlobalFlags) -> Result<i32> {
     let rebind_target = start_args.as_name;
 
     let db = HcomDb::open()?;
-    let hcom_dir = paths::hcom_dir();
 
     let ctx = HcomContext::from_os();
     let verified_actor = claude_actor::resolve_env_actor(&db).map_err(anyhow::Error::new)?;
@@ -124,7 +122,7 @@ pub fn run(argv: &[String], flags: &GlobalFlags) -> Result<i32> {
     }
 
     if let Some(orphan) = orphan_target {
-        return start_from_orphan(&db, &hcom_dir, &orphan, &ctx);
+        return start_from_orphan(&db, &orphan);
     }
 
     if let Some(rebind) = rebind_target {
@@ -202,16 +200,11 @@ fn start_subagent(db: &HcomDb, info: &InstanceRow) -> Result<i32> {
 }
 
 /// Recover orphaned PTY process by PID or name.
-fn start_from_orphan(
-    db: &HcomDb,
-    hcom_dir: &std::path::Path,
-    target: &str,
-    _ctx: &HcomContext,
-) -> Result<i32> {
-    let (orphans, adopted) = pidtrack::claim_orphans(db, hcom_dir);
+fn start_from_orphan(db: &HcomDb, target: &str) -> Result<i32> {
+    let (orphans, adopted) = pidtrack::claim_orphans(db);
 
     let target_pid = target.parse::<u32>().ok();
-    let is_target = |o: &pidtrack::OrphanProcess| {
+    let is_target = |o: &pidtrack::TrackedProcess| {
         target_pid == Some(o.pid) || (target_pid.is_none() && o.names.iter().any(|n| n == target))
     };
 
@@ -258,7 +251,7 @@ fn start_from_orphan(
 
     let pid = orphan.pid;
 
-    if orphan.process_id.is_empty() {
+    if orphan.terminal.process_id.is_empty() {
         bail!(
             "Orphan PID {} has no process_id and cannot be recovered.",
             pid
@@ -276,13 +269,13 @@ fn start_from_orphan(
     };
 
     // Core DB registration
-    if let Err(e) = pidtrack::recover_single_orphan_to_db(db, orphan, &name) {
+    if let Err(e) = pidtrack::recover_orphan(db, orphan, &name) {
         // Release a generated name's reservation row so retries don't strand
         // one pending placeholder per attempt.
         if !can_reuse {
             let _ = db.delete_instance(&name);
         }
-        bail!("Failed to recover orphan PID {pid}: {e}");
+        bail!("Failed to recover orphan PID {pid}: {e:#}");
     }
 
     db.log_event(
@@ -296,8 +289,6 @@ fn start_from_orphan(
         }),
     )
     .ok();
-
-    pidtrack::remove_pid(hcom_dir, pid);
 
     println!("[hcom:{}]", name);
     if can_reuse {
@@ -1506,25 +1497,26 @@ mod tests {
         );
     }
 
+    fn riko_pty(pid: u32, process_id: &str, session_id: &str) -> pidtrack::TrackedProcess {
+        pidtrack::TrackedProcess {
+            pid,
+            tool: "claude".into(),
+            names: vec!["riko".into()],
+            directory: "/tmp/project".into(),
+            terminal: crate::terminal::TerminalInfo {
+                process_id: process_id.into(),
+                ..Default::default()
+            },
+            session_id: session_id.into(),
+            ..Default::default()
+        }
+    }
+
     /// Track this test process as a stopped PTY last named `riko`, so
     /// `start_from_orphan` sees a live orphan.
-    fn track_riko_pty(hcom_dir: &std::path::Path) -> u32 {
+    fn track_riko_pty(db: &HcomDb) -> u32 {
         let pid = std::process::id();
-        let tmp = hcom_dir.join(".tmp");
-        std::fs::create_dir_all(&tmp).unwrap();
-        let entry = json!({
-            "tool": "claude",
-            "names": ["riko"],
-            "launched_at": crate::shared::time::now_epoch_f64(),
-            "directory": "/tmp/project",
-            "process_id": "proc-riko",
-            "session_id": "sess-riko",
-        });
-        std::fs::write(
-            tmp.join("launched_pids.json"),
-            serde_json::to_string(&json!({ pid.to_string(): entry })).unwrap(),
-        )
-        .unwrap();
+        pidtrack::track(db, &riko_pty(pid, "proc-riko", "sess-riko")).unwrap();
         pid
     }
 
@@ -1549,30 +1541,25 @@ mod tests {
         names
     }
 
-    fn still_tracked(hcom_dir: &std::path::Path, pid: u32) -> bool {
-        pidtrack::get_orphan_processes(hcom_dir, None)
-            .iter()
-            .any(|o| o.pid == pid)
+    fn still_tracked(db: &HcomDb, pid: u32) -> bool {
+        let tracked = pidtrack::load(db.conn()).unwrap();
+        tracked.iter().any(|process| process.pid == pid)
     }
 
     #[test]
     #[serial]
     fn orphan_recovery_reuses_a_free_name() {
-        let (_dir, hcom_dir, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
+        let (_dir, _hcom_dir, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
         let db = HcomDb::open().unwrap();
-        let pid = track_riko_pty(&hcom_dir);
+        let pid = track_riko_pty(&db);
 
-        let ctx = make_ctx(&[], "/tmp/project");
-        assert_eq!(
-            start_from_orphan(&db, &hcom_dir, &pid.to_string(), &ctx).unwrap(),
-            0
-        );
+        assert_eq!(start_from_orphan(&db, &pid.to_string()).unwrap(), 0);
         assert_eq!(instance_names(&db), vec!["riko"]);
         assert_eq!(
             db.get_instance_full("riko").unwrap().unwrap().pid,
             Some(pid as i64)
         );
-        assert!(!still_tracked(&hcom_dir, pid));
+        assert!(!still_tracked(&db, pid));
     }
 
     fn log_broadcast(db: &HcomDb, text: &str) -> i64 {
@@ -1586,13 +1573,9 @@ mod tests {
     }
 
     /// Recover riko and return the texts it then has unread.
-    fn unread_after_recovery(db: &HcomDb, hcom_dir: &std::path::Path) -> Vec<String> {
-        let pid = track_riko_pty(hcom_dir);
-        let ctx = make_ctx(&[], "/tmp/project");
-        assert_eq!(
-            start_from_orphan(db, hcom_dir, &pid.to_string(), &ctx).unwrap(),
-            0
-        );
+    fn unread_after_recovery(db: &HcomDb) -> Vec<String> {
+        let pid = track_riko_pty(db);
+        assert_eq!(start_from_orphan(db, &pid.to_string()).unwrap(), 0);
         db.get_unread_messages("riko")
             .into_iter()
             .map(|m| m.text)
@@ -1602,17 +1585,17 @@ mod tests {
     #[test]
     #[serial]
     fn orphan_recovery_without_a_stop_record_skips_the_backlog() {
-        let (_dir, hcom_dir, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
+        let (_dir, _hcom_dir, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
         let db = HcomDb::open().unwrap();
         log_broadcast(&db, "one");
         log_broadcast(&db, "two");
-        assert!(unread_after_recovery(&db, &hcom_dir).is_empty());
+        assert!(unread_after_recovery(&db).is_empty());
     }
 
     #[test]
     #[serial]
     fn orphan_recovery_resumes_from_the_stopped_cursor() {
-        let (_dir, hcom_dir, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
+        let (_dir, _hcom_dir, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
         let db = HcomDb::open().unwrap();
         let read = log_broadcast(&db, "read");
         db.log_event(
@@ -1622,7 +1605,7 @@ mod tests {
         )
         .unwrap();
         log_broadcast(&db, "missed");
-        assert_eq!(unread_after_recovery(&db, &hcom_dir), vec!["missed"]);
+        assert_eq!(unread_after_recovery(&db), vec!["missed"]);
     }
 
     #[test]
@@ -1633,7 +1616,7 @@ mod tests {
             (json!(std::process::id()), "changed-since"),
             (json!(null), "sess-riko"),
         ] {
-            let (_dir, hcom_dir, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
+            let (_dir, _hcom_dir, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
             let db = HcomDb::open().unwrap();
             let stop = |pid: &serde_json::Value, session: &str| {
                 let cursor = db.get_last_event_id();
@@ -1651,14 +1634,14 @@ mod tests {
             stop(&own_pid, own_session);
             log_broadcast(&db, "missed");
             stop(&json!(1), "sess-other");
-            assert_eq!(unread_after_recovery(&db, &hcom_dir), vec!["missed"]);
+            assert_eq!(unread_after_recovery(&db), vec!["missed"]);
         }
     }
 
     #[test]
     #[serial]
     fn orphan_recovery_ignores_a_cursor_from_before_a_reset() {
-        let (_dir, hcom_dir, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
+        let (_dir, _hcom_dir, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
         let db = HcomDb::open().unwrap();
         db.log_event(
             "life",
@@ -1667,7 +1650,7 @@ mod tests {
         )
         .unwrap();
         log_broadcast(&db, "old");
-        assert!(unread_after_recovery(&db, &hcom_dir).is_empty());
+        assert!(unread_after_recovery(&db).is_empty());
         log_broadcast(&db, "new");
         let unread = db.get_unread_messages("riko");
         assert_eq!(unread.len(), 1);
@@ -1679,7 +1662,7 @@ mod tests {
     fn orphan_rejoined_under_another_name_is_adopted_not_recovered() {
         // Stopped as riko, then `hcom start` in its own shell minted melo. The
         // PTY is live again; recovering it as riko would split it in two.
-        let (_dir, hcom_dir, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
+        let (_dir, _hcom_dir, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
         let db = HcomDb::open().unwrap();
         insert_live_row(&db, "melo", Some("sess-riko"));
         db.conn()
@@ -1690,13 +1673,9 @@ mod tests {
             .unwrap();
         db.set_process_binding("proc-riko", "sess-riko", "melo")
             .unwrap();
-        let pid = track_riko_pty(&hcom_dir);
+        let pid = track_riko_pty(&db);
 
-        let ctx = make_ctx(&[], "/tmp/project");
-        assert_eq!(
-            start_from_orphan(&db, &hcom_dir, &pid.to_string(), &ctx).unwrap(),
-            0
-        );
+        assert_eq!(start_from_orphan(&db, &pid.to_string()).unwrap(), 0);
         assert_eq!(instance_names(&db), vec!["melo"]);
         assert_eq!(
             db.get_instance_full("melo").unwrap().unwrap().pid,
@@ -1716,7 +1695,7 @@ mod tests {
             "hook context is kept"
         );
         assert_eq!(launch_context["process_id"], "proc-riko");
-        assert!(!still_tracked(&hcom_dir, pid));
+        assert!(!still_tracked(&db, pid));
     }
 
     #[cfg(unix)]
@@ -1724,27 +1703,16 @@ mod tests {
     #[serial]
     fn orphan_recovery_by_name_prefers_a_real_orphan_over_an_adopted_one() {
         // Two PTYs once named riko: one rejoined as melo, the other is orphaned.
-        let (_dir, hcom_dir, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
+        let (_dir, _hcom_dir, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
         let db = HcomDb::open().unwrap();
         insert_live_row(&db, "melo", Some("sess-riko"));
         db.set_process_binding("proc-riko", "sess-riko", "melo")
             .unwrap();
-        let adopted_pid = track_riko_pty(&hcom_dir);
+        let adopted_pid = track_riko_pty(&db);
         let orphan_pid = std::os::unix::process::parent_id();
-        let pidfile = hcom_dir.join(".tmp").join("launched_pids.json");
-        let mut entries: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&pidfile).unwrap()).unwrap();
-        entries[orphan_pid.to_string()] = json!({
-            "tool": "claude",
-            "names": ["riko"],
-            "launched_at": crate::shared::time::now_epoch_f64(),
-            "process_id": "proc-other",
-            "session_id": "sess-other",
-        });
-        std::fs::write(&pidfile, entries.to_string()).unwrap();
+        pidtrack::track(&db, &riko_pty(orphan_pid, "proc-other", "sess-other")).unwrap();
 
-        let ctx = make_ctx(&[], "/tmp/project");
-        assert_eq!(start_from_orphan(&db, &hcom_dir, "riko", &ctx).unwrap(), 0);
+        assert_eq!(start_from_orphan(&db, "riko").unwrap(), 0);
         assert_eq!(
             db.get_instance_full("melo").unwrap().unwrap().pid,
             Some(adopted_pid as i64)
@@ -1760,13 +1728,12 @@ mod tests {
     #[serial]
     fn orphan_rejoined_by_session_is_adopted() {
         // The row carries the PTY's session but lost its process binding.
-        let (_dir, hcom_dir, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
+        let (_dir, _hcom_dir, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
         let db = HcomDb::open().unwrap();
         insert_live_row(&db, "riko", Some("sess-riko"));
-        let pid = track_riko_pty(&hcom_dir);
+        let pid = track_riko_pty(&db);
 
-        let ctx = make_ctx(&[], "/tmp/project");
-        assert_eq!(start_from_orphan(&db, &hcom_dir, "riko", &ctx).unwrap(), 0);
+        assert_eq!(start_from_orphan(&db, "riko").unwrap(), 0);
         assert_eq!(instance_names(&db), vec!["riko"]);
         assert_eq!(
             db.get_instance_full("riko").unwrap().unwrap().pid,
@@ -1777,25 +1744,21 @@ mod tests {
             Some("riko"),
             "adoption by session repairs the missing process binding"
         );
-        assert!(!still_tracked(&hcom_dir, pid));
+        assert!(!still_tracked(&db, pid));
     }
 
     #[test]
     #[serial]
     fn orphan_recovery_mints_when_name_belongs_to_another_pty() {
-        let (_dir, hcom_dir, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
+        let (_dir, _hcom_dir, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
         let db = HcomDb::open().unwrap();
         // Same session and name, but bound to a different PTY: not ours.
         insert_live_row(&db, "riko", Some("sess-riko"));
         db.set_process_binding("proc-other", "sess-riko", "riko")
             .unwrap();
-        let pid = track_riko_pty(&hcom_dir);
+        let pid = track_riko_pty(&db);
 
-        let ctx = make_ctx(&[], "/tmp/project");
-        assert_eq!(
-            start_from_orphan(&db, &hcom_dir, &pid.to_string(), &ctx).unwrap(),
-            0
-        );
+        assert_eq!(start_from_orphan(&db, &pid.to_string()).unwrap(), 0);
         let riko = db.get_instance_full("riko").unwrap().unwrap();
         assert_eq!(riko.pid, None, "another PTY's row must not be taken over");
         assert_eq!(

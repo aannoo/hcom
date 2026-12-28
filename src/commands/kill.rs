@@ -3,13 +3,10 @@
 //!
 //! Sends SIGTERM to process groups and optionally closes terminal panes.
 
-use std::collections::HashSet;
-
 use crate::db::HcomDb;
 use crate::hooks::common::stop_instance;
 use crate::identity;
 use crate::log::log_info;
-use crate::paths;
 use crate::pidtrack;
 use crate::router::GlobalFlags;
 use crate::terminal;
@@ -376,26 +373,25 @@ pub fn run(argv: &[String], flags: &GlobalFlags) -> Result<i32> {
     let explicit_name = flags.name.clone();
 
     let db = HcomDb::open()?;
-    let hcom_dir = paths::hcom_dir();
     let initiator = resolve_initiator(&db, explicit_name.as_deref());
     let mut report = KillReport::new(kill_args.json);
 
     // A PTY that rejoined without recovery has a live row but no pid; give it
     // back so killing that row reaches the process.
-    pidtrack::claim_orphans(&db, &hcom_dir);
+    pidtrack::claim_orphans(&db);
 
     // If any target is "all", just kill all
     if targets.iter().any(|t| t == "all") {
-        let exit = kill_all(&db, &hcom_dir, &initiator, &mut report)?;
+        let exit = kill_all(&db, &initiator, &mut report)?;
         return Ok(report.finish(exit));
     }
 
     let mut worst_exit = 0;
     for target in &targets {
         let attempt = if let Some(tag) = target.strip_prefix("tag:") {
-            kill_by_tag(&db, &hcom_dir, tag, &initiator, &mut report)
+            kill_by_tag(&db, tag, &initiator, &mut report)
         } else {
-            kill_single(&db, &hcom_dir, target, &initiator, &mut report)
+            kill_single(&db, target, &initiator, &mut report)
         };
         let exit = match attempt {
             Ok(exit) => exit,
@@ -421,17 +417,17 @@ pub fn run(argv: &[String], flags: &GlobalFlags) -> Result<i32> {
 ///
 /// Same semantics as agent names everywhere else: the base name is the
 /// identity and `tag-name` is an alias that must match the tracked tag.
-fn orphan_matches(orphan: &pidtrack::OrphanProcess, target: &str) -> bool {
+fn orphan_matches(orphan: &pidtrack::TrackedProcess, target: &str) -> bool {
     orphan
         .names
         .iter()
         .any(|n| n == target || (!orphan.tag.is_empty() && format!("{}-{n}", orphan.tag) == target))
-        || orphan.process_id == target
+        || orphan.terminal.process_id == target
         || target.parse::<u32>().ok() == Some(orphan.pid)
 }
 
 /// Display label for an orphan: `tag-name` when tagged, else the base name.
-fn orphan_label(orphan: &pidtrack::OrphanProcess) -> String {
+fn orphan_label(orphan: &pidtrack::TrackedProcess) -> String {
     let name = orphan.names.first().map(String::as_str).unwrap_or("?");
     if orphan.tag.is_empty() {
         name.to_string()
@@ -441,7 +437,7 @@ fn orphan_label(orphan: &pidtrack::OrphanProcess) -> String {
 }
 
 /// Report target for an orphan: its label, or its PID when it has no name.
-fn orphan_target(orphan: &pidtrack::OrphanProcess) -> String {
+fn orphan_target(orphan: &pidtrack::TrackedProcess) -> String {
     if orphan.names.is_empty() {
         orphan.pid.to_string()
     } else {
@@ -450,11 +446,14 @@ fn orphan_target(orphan: &pidtrack::OrphanProcess) -> String {
 }
 
 /// The still-running process left behind by a specific stopped session.
-pub(crate) fn find_orphan_for_session(session_id: &str) -> Option<pidtrack::OrphanProcess> {
+pub(crate) fn find_orphan_for_session(
+    db: &HcomDb,
+    session_id: &str,
+) -> Option<pidtrack::TrackedProcess> {
     if session_id.is_empty() {
         return None;
     }
-    pidtrack::get_orphan_processes(&paths::hcom_dir(), None)
+    pidtrack::orphans(db)
         .into_iter()
         .find(|o| o.session_id == session_id)
 }
@@ -484,7 +483,7 @@ fn pane_info_str(pane_closed: bool, preset_name: &str, pane_id: &str) -> String 
 
 /// Signal a leftover process and close its pane, unless its PID passed to an
 /// unrelated process after it was listed.
-fn kill_orphan(orphan: &pidtrack::OrphanProcess) -> (terminal::KillResult, bool, Option<String>) {
+fn kill_orphan(orphan: &pidtrack::TrackedProcess) -> (terminal::KillResult, bool, Option<String>) {
     if orphan.pid_reused() {
         log_info(
             "kill",
@@ -496,23 +495,31 @@ fn kill_orphan(orphan: &pidtrack::OrphanProcess) -> (terminal::KillResult, bool,
         );
         return (terminal::KillResult::AlreadyDead, false, None);
     }
-    terminal::kill_process(orphan.pid, &orphan.terminal_info())
+    terminal::kill_process(orphan.pid, &orphan.terminal)
+}
+
+/// An entry that can't be removed now goes once its process is seen gone, so
+/// that is no reason to stop killing.
+fn forget_orphan(db: &HcomDb, orphan: &pidtrack::TrackedProcess) {
+    if let Err(e) = pidtrack::forget(db, orphan) {
+        log_info(
+            "kill",
+            "orphan.forget_failed",
+            &format!("pid={}: {e:#}", orphan.pid),
+        );
+    }
 }
 
 /// Kill all instances.
-fn kill_all(
-    db: &HcomDb,
-    hcom_dir: &std::path::Path,
-    initiator: &str,
-    report: &mut KillReport,
-) -> Result<i32> {
+fn kill_all(db: &HcomDb, initiator: &str, report: &mut KillReport) -> Result<i32> {
     let instances = db.iter_instances_full()?;
     let mut killed = 0;
     let mut failed = 0;
     let mut incomplete = 0;
 
-    // Collect active PIDs for orphan filtering
-    let mut active_pids = HashSet::new();
+    // Listed first: an agent killed below may take a moment to exit, and is an
+    // orphan until then.
+    let orphans = pidtrack::orphans(db);
 
     for inst in &instances {
         // Skip remote instances
@@ -521,7 +528,6 @@ fn kill_all(
         }
 
         if let Some(pid) = inst.pid {
-            active_pids.insert(pid as u32);
             let is_headless = inst.background != 0;
             let (result, pane_closed, pane_retry_command, preset_name, pane_id) =
                 kill_instance(db, &inst.name, pid as u32, inst, is_headless, initiator);
@@ -568,11 +574,14 @@ fn kill_all(
     }
 
     // Kill orphans too
-    let orphans = pidtrack::get_orphan_processes(hcom_dir, Some(&active_pids));
     for orphan in &orphans {
         let (result, pane_closed, pane_retry_command) = kill_orphan(orphan);
         let names = orphan.names.join(", ");
-        let pane_info = pane_info_str(pane_closed, &orphan.terminal_preset, &orphan.pane_id);
+        let pane_info = pane_info_str(
+            pane_closed,
+            &orphan.terminal.preset_name,
+            &orphan.terminal.pane_id,
+        );
         let result = normalize_kill_result(&names, orphan.pid, result, pane_closed);
         let label = if !names.is_empty() || !pane_info.is_empty() {
             format!(" ({}{})", names, pane_info)
@@ -601,7 +610,7 @@ fn kill_all(
         incomplete +=
             report_incomplete_pane_cleanup(result.into(), pane_retry_command.as_deref()) as i32;
         if result != terminal::KillResult::PermissionDenied {
-            pidtrack::remove_pid(hcom_dir, orphan.pid);
+            forget_orphan(db, orphan);
         }
         report.record(KillOutcome::signalled(
             &orphan_target(orphan),
@@ -628,18 +637,15 @@ fn kill_all(
 }
 
 /// Kill instances by tag.
-fn kill_by_tag(
-    db: &HcomDb,
-    hcom_dir: &std::path::Path,
-    tag: &str,
-    initiator: &str,
-    report: &mut KillReport,
-) -> Result<i32> {
+fn kill_by_tag(db: &HcomDb, tag: &str, initiator: &str, report: &mut KillReport) -> Result<i32> {
     let instances = db.iter_instances_full()?;
     let tagged: Vec<_> = instances
         .iter()
         .filter(|inst| inst.tag.as_deref() == Some(tag) && inst.origin_device_id.is_none())
         .collect();
+    // Listed first: see `kill_all`.
+    let mut tagged_orphans = pidtrack::orphans(db);
+    tagged_orphans.retain(|orphan| orphan.tag == tag);
 
     let mut killed = 0;
     let mut failed = 0;
@@ -697,17 +703,15 @@ fn kill_by_tag(
     }
 
     // Also kill orphan processes with this tag (stopped but still running)
-    let active_pids: HashSet<u32> = tagged
-        .iter()
-        .filter_map(|i| i.pid.map(|p| p as u32))
-        .collect();
-    let orphans = pidtrack::get_orphan_processes(hcom_dir, Some(&active_pids));
-    let tagged_orphans: Vec<_> = orphans.iter().filter(|o| o.tag == tag).collect();
     for orphan in &tagged_orphans {
         let names = orphan.names.join(", ");
         let (result, pane_closed, pane_retry_command) = kill_orphan(orphan);
         let result = normalize_kill_result(&names, orphan.pid, result, pane_closed);
-        let pane_info = pane_info_str(pane_closed, &orphan.terminal_preset, &orphan.pane_id);
+        let pane_info = pane_info_str(
+            pane_closed,
+            &orphan.terminal.preset_name,
+            &orphan.terminal.pane_id,
+        );
         match result {
             terminal::KillResult::Sent => {
                 report.say(format!(
@@ -727,7 +731,7 @@ fn kill_by_tag(
         incomplete +=
             report_incomplete_pane_cleanup(result.into(), pane_retry_command.as_deref()) as i32;
         if result != terminal::KillResult::PermissionDenied {
-            pidtrack::remove_pid(hcom_dir, orphan.pid);
+            forget_orphan(db, orphan);
         }
         report.record(KillOutcome::signalled(
             &orphan_target(orphan),
@@ -750,13 +754,7 @@ fn kill_by_tag(
 }
 
 /// Kill a single instance by name.
-fn kill_single(
-    db: &HcomDb,
-    hcom_dir: &std::path::Path,
-    target: &str,
-    initiator: &str,
-    report: &mut KillReport,
-) -> Result<i32> {
+fn kill_single(db: &HcomDb, target: &str, initiator: &str, report: &mut KillReport) -> Result<i32> {
     // Resolve display name
     let name = identity::resolve_display_name(db, target).unwrap_or_else(|| target.to_string());
 
@@ -775,9 +773,9 @@ fn kill_single(
         Some(inst) => inst,
         None => {
             // Check orphans
-            let orphans = pidtrack::get_orphan_processes(hcom_dir, None);
+            let orphans = pidtrack::orphans(db);
             // Also match by PID number (TUI sends kill by PID for orphans)
-            let matches: Vec<&pidtrack::OrphanProcess> = orphans
+            let matches: Vec<&pidtrack::TrackedProcess> = orphans
                 .iter()
                 .filter(|o| orphan_matches(o, target))
                 .collect();
@@ -797,8 +795,11 @@ fn kill_single(
             if let Some(orphan) = matches.first().copied() {
                 let (result, pane_closed, pane_retry_command) = kill_orphan(orphan);
                 let result = normalize_kill_result(target, orphan.pid, result, pane_closed);
-                let pane_info =
-                    pane_info_str(pane_closed, &orphan.terminal_preset, &orphan.pane_id);
+                let pane_info = pane_info_str(
+                    pane_closed,
+                    &orphan.terminal.preset_name,
+                    &orphan.terminal.pane_id,
+                );
                 match result {
                     terminal::KillResult::Sent => {
                         report.say(format!(
@@ -822,7 +823,7 @@ fn kill_single(
                         return Ok(1);
                     }
                 }
-                pidtrack::remove_pid(hcom_dir, orphan.pid);
+                forget_orphan(db, orphan);
                 let incomplete =
                     report_incomplete_pane_cleanup(result.into(), pane_retry_command.as_deref());
                 report.record(KillOutcome::signalled(
@@ -1122,26 +1123,17 @@ mod tests {
         );
     }
 
-    fn orphan(name: &str, tag: &str) -> pidtrack::OrphanProcess {
-        pidtrack::OrphanProcess {
+    fn orphan(name: &str, tag: &str) -> pidtrack::TrackedProcess {
+        pidtrack::TrackedProcess {
             pid: 4242,
             tool: "claude".into(),
             names: vec![name.into()],
-            directory: String::new(),
-            process_id: "proc-1".into(),
-            terminal_preset: String::new(),
-            pane_id: String::new(),
-            terminal_id: String::new(),
-            kitty_listen_on: String::new(),
-            zellij_session_name: String::new(),
-            herdr_socket_path: String::new(),
-            wezterm_unix_socket: String::new(),
-            tmux: String::new(),
-            session_id: String::new(),
-            notify_port: 0,
-            inject_port: 0,
+            terminal: terminal::TerminalInfo {
+                process_id: "proc-1".into(),
+                ..Default::default()
+            },
             tag: tag.into(),
-            pid_identity: String::new(),
+            ..Default::default()
         }
     }
 

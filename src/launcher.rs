@@ -1413,18 +1413,24 @@ fn finalize_background_launch(
             e
         );
     }
-    crate::pidtrack::record_pid(&crate::pidtrack::PidRecord {
-        process_id: ctx.process_id,
-        terminal_preset: &effective_preset,
-        tag: ctx.tag,
-        ..crate::pidtrack::PidRecord::new(
-            &crate::paths::hcom_dir(),
+    crate::pidtrack::track_or_log(
+        ctx.db,
+        &crate::pidtrack::TrackedProcess {
             pid,
-            ctx.tool,
-            ctx.instance_name,
-            ctx.working_dir,
-        )
-    });
+            tool: ctx.tool.to_string(),
+            names: vec![ctx.instance_name.to_string()],
+            launched_at: crate::shared::time::now_epoch_f64(),
+            directory: ctx.working_dir.to_string(),
+            terminal: terminal::TerminalInfo {
+                preset_name: effective_preset,
+                process_id: ctx.process_id.to_string(),
+                ..Default::default()
+            },
+            tag: ctx.tag.to_string(),
+            ..Default::default()
+        }
+        .observed(),
+    );
     ctx.log_files.push(log_file.clone());
     ctx.handles.push(json!({
         "tool": ctx.tool,

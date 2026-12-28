@@ -3,6 +3,7 @@
 //! Three loosely-coupled state planes live in a single DB:
 //! - `instances`: live per-agent state (TUI display, gating, delivery cursors)
 //! - `events`: append-only history / message log / relay replication source
+//! - `processes`: what hcom launched (see `pidtrack`)
 //! - `process_bindings`, `session_bindings`, `notify_endpoints`, `kv`: routing
 //!   and control-plane state
 //!
@@ -39,7 +40,7 @@ pub use instances::observe_pid_identity;
 pub use reset::DbReset;
 
 /// Schema version - bump on any schema change.
-const SCHEMA_VERSION: i32 = 20;
+const SCHEMA_VERSION: i32 = 21;
 pub const DEV_ROOT_KV_KEY: &str = "config:dev_root";
 const MIGRATIONS: &[(i32, &str)] = &[
     (
@@ -86,6 +87,15 @@ const MIGRATIONS: &[(i32, &str)] = &[
                json_type(launch_context, '$.terminal_preset_effective') = 'text'
                AND json_extract(launch_context, '$.terminal_preset_effective') != ''
                ELSE 0 END;",
+    ),
+    (
+        21,
+        "CREATE TABLE IF NOT EXISTS processes (
+             pid INTEGER NOT NULL,
+             pid_namespace TEXT NOT NULL,
+             data TEXT NOT NULL,
+             PRIMARY KEY (pid, pid_namespace)
+         );",
     ),
 ];
 
@@ -297,6 +307,7 @@ impl HcomDb {
     pub fn open_at(db_path: &std::path::Path) -> Result<Self> {
         let mut db = Self::open_raw(db_path)?;
         db.ensure_schema()?;
+        crate::pidtrack::import_legacy_file(&db);
         Ok(db)
     }
 
@@ -460,6 +471,14 @@ impl HcomDb {
             );
             CREATE INDEX IF NOT EXISTS idx_process_bindings_instance ON process_bindings(instance_name);
             CREATE INDEX IF NOT EXISTS idx_process_bindings_session ON process_bindings(session_id);
+
+            -- Launched processes, also of agents that are gone (see `pidtrack`)
+            CREATE TABLE IF NOT EXISTS processes (
+                pid INTEGER NOT NULL,
+                pid_namespace TEXT NOT NULL,
+                data TEXT NOT NULL,
+                PRIMARY KEY (pid, pid_namespace)
+            );
 
             -- Session bindings
             CREATE TABLE IF NOT EXISTS session_bindings (
@@ -662,34 +681,38 @@ impl HcomDb {
         };
         eprintln!("hcom: {}, archiving...", reason);
 
-        // Snapshot running instances to pidtrack before archive so orphan
-        // recovery can re-register them into the fresh DB.
-        self.snapshot_running_to_pidtrack();
-
-        // Release our handle to the old DB file before archiving. Windows
-        // refuses to delete a file that still has an open handle; Unix
-        // unlinks an open file fine, so this is a no-op there.
-        //
-        // This only releases *our own* connection. If any other hcom
-        // process — another agent instance, a relay worker, a hook
-        // invocation — has the same DB file open at this moment, the
-        // `remove_file` inside `archive_db_at` below can still fail on
-        // Windows; see the doc comment there for why closing our own
-        // handle isn't sufficient in general.
-        self.conn = Connection::open_in_memory()?;
-
-        // Archive the old DB
-        let archive_path = Self::archive_db_at(&self.db_path)?;
-        if let Some(ref path) = archive_path {
-            eprintln!("hcom: Archived to {}", path);
+        if let Some(path) = self.replace_file()? {
+            eprintln!("hcom: Archived to {path}");
             eprintln!("       Query with: hcom archive 1");
         }
+        Ok(())
+    }
 
+    /// Archive the database file and start a new one. Returns the archive path.
+    ///
+    /// Settings carry over, and so do the processes hcom launched, including
+    /// those of agents running now: with their rows gone, they need recovery.
+    fn replace_file(&mut self) -> Result<Option<String>> {
+        let mut processes = crate::pidtrack::load(&self.conn).unwrap_or_default();
+        match self.running_processes() {
+            Ok(running) => processes.extend(running),
+            Err(e) => crate::log::log_warn("db", "replace.snapshot_failed", &e.to_string()),
+        }
+
+        let dev_root = self.kv_get(DEV_ROOT_KV_KEY).unwrap_or_default();
+
+        // Release our handle first: Windows refuses to delete an open file.
+        self.conn = Connection::open_in_memory()?;
+        let archive_path = Self::archive_db_at(&self.db_path)?;
         self.reopen()?;
         self.init_db()?;
 
-        // Log reset event to fresh DB
-        self.log_reset_event()
+        for process in &processes {
+            crate::pidtrack::track_or_log(self, process);
+        }
+        self.kv_set(DEV_ROOT_KV_KEY, dev_root.as_deref())?;
+        self.log_reset_event()?;
+        Ok(archive_path)
     }
 
     /// Point this handle at whatever file is at the path now.
@@ -723,6 +746,7 @@ impl HcomDb {
             "notify_endpoints",
             "session_bindings",
             "claude_actor_capabilities",
+            "processes",
         ]
         .into_iter()
         .collect();
@@ -986,26 +1010,8 @@ impl HcomDb {
         Ok(Some(archive_dir.to_string_lossy().to_string()))
     }
 
-    /// Snapshot running instances to pidtrack before DB archive.
-    ///
-    /// Tracks live instances (with their PIDs) in ~/.hcom/.tmp/launched_pids.json
-    /// so orphan recovery can re-register them into the fresh DB after schema bump.
-    fn snapshot_running_to_pidtrack(&self) {
-        let running = match self.running_pid_entries() {
-            Ok(running) => running,
-            Err(e) => {
-                crate::log::log_warn("db", "schema.snapshot_failed", &e.to_string());
-                return;
-            }
-        };
-        let hcom_dir = self
-            .db_path
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new("."));
-        crate::pidtrack::track_running(hcom_dir, running);
-    }
-
-    fn running_pid_entries(&self) -> Result<Vec<(u32, crate::pidtrack::PidEntry)>> {
+    /// The processes of agents that are running now.
+    fn running_processes(&self) -> Result<Vec<crate::pidtrack::TrackedProcess>> {
         let mut stmt = self.conn.prepare(
             "SELECT i.name, i.pid, i.tool, i.directory, i.session_id, p.process_id, \
                     n_pty.port AS notify_port, n_inj.port AS inject_port \
@@ -1022,42 +1028,43 @@ impl HcomDb {
             Ok(row.get::<_, Option<u16>>(i)?.unwrap_or(0))
         };
         let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, u32>(1)?,
-                crate::pidtrack::PidEntry {
-                    names: vec![row.get(0)?],
-                    tool: row
-                        .get::<_, Option<String>>(2)?
-                        .unwrap_or_else(|| "claude".to_string()),
-                    directory: text(row, 3)?,
-                    session_id: text(row, 4)?,
+            Ok(crate::pidtrack::TrackedProcess {
+                names: vec![row.get(0)?],
+                pid: row.get(1)?,
+                tool: row
+                    .get::<_, Option<String>>(2)?
+                    .unwrap_or_else(|| "claude".to_string()),
+                directory: text(row, 3)?,
+                session_id: text(row, 4)?,
+                terminal: crate::terminal::TerminalInfo {
                     process_id: text(row, 5)?,
-                    notify_port: port(row, 6)?,
-                    inject_port: port(row, 7)?,
-                    launched_at: now_epoch_f64(),
                     ..Default::default()
                 },
-            ))
+                notify_port: port(row, 6)?,
+                inject_port: port(row, 7)?,
+                launched_at: now_epoch_f64(),
+                ..Default::default()
+            })
         })?;
 
         let mut running = Vec::new();
-        for (pid, mut entry) in rows.flatten() {
+        for mut process in rows.flatten() {
             // Read apart from the rest: an old schema may lack the column.
             let context = self
                 .conn
                 .query_row(
                     "SELECT launch_context FROM instances WHERE name = ?1",
-                    [&entry.names[0]],
+                    [&process.names[0]],
                     |row| row.get::<_, Option<String>>(0),
                 )
                 .ok()
                 .flatten()
                 .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
                 .unwrap_or_default();
-            entry.pid_identity = context["pid_identity"].as_str().unwrap_or("").to_string();
-            entry.pid_namespace = context["pid_namespace"].as_str().unwrap_or("").to_string();
-            if entry.may_be_running(pid) {
-                running.push((pid, entry));
+            process.pid_identity = context["pid_identity"].as_str().unwrap_or("").to_string();
+            process.pid_namespace = context["pid_namespace"].as_str().unwrap_or("").to_string();
+            if process.may_be_running() {
+                running.push(process);
             }
         }
         Ok(running)
@@ -1827,15 +1834,23 @@ pub(super) mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn snapshot_keeps_what_the_pidfile_already_knew() {
+    fn replacing_the_file_keeps_track_of_processes() {
         let dir = tempfile::tempdir().unwrap();
-        let db = HcomDb::open_at(&dir.path().join("hcom.db")).unwrap();
+        let mut db = HcomDb::open_at(&dir.path().join("hcom.db")).unwrap();
         let pid = std::process::id();
-        crate::pidtrack::record_pid(&crate::pidtrack::PidRecord {
-            pane_id: "pane-1",
-            tag: "red",
-            ..crate::pidtrack::PidRecord::new(dir.path(), pid, "claude", "old", "/old")
-        });
+        let known = crate::pidtrack::TrackedProcess {
+            pid,
+            tool: "claude".into(),
+            names: vec!["old".into()],
+            directory: "/old".into(),
+            terminal: crate::terminal::TerminalInfo {
+                pane_id: "pane-1".into(),
+                ..Default::default()
+            },
+            tag: "red".into(),
+            ..Default::default()
+        };
+        crate::pidtrack::track(&db, &known).unwrap();
         for (name, pid, context) in [
             ("luna", pid, "{}"),
             // Its PID passed to another process: not running.
@@ -1853,13 +1868,13 @@ pub(super) mod tests {
                 )
                 .unwrap();
         }
-        db.snapshot_running_to_pidtrack();
+        db.replace_file().unwrap().unwrap();
 
-        let tracked = crate::pidtrack::get_orphan_processes(dir.path(), None);
+        let tracked = crate::pidtrack::orphans(&db);
         assert_eq!(tracked.len(), 1);
         assert_eq!(tracked[0].names, vec!["old", "luna"]);
         assert_eq!(tracked[0].directory, "/new");
-        assert_eq!(tracked[0].pane_id, "pane-1");
+        assert_eq!(tracked[0].terminal.pane_id, "pane-1");
         assert_eq!(tracked[0].tag, "red");
     }
 
@@ -2027,6 +2042,7 @@ pub(super) mod tests {
                      last_seen INTEGER NOT NULL,
                      UNIQUE(session_id, tool_use_id, agent_id)
                  );
+                 CREATE TABLE processes (pid INTEGER, pid_namespace TEXT, data TEXT, PRIMARY KEY (pid, pid_namespace));
                  PRAGMA user_version = {};",
                 SCHEMA_VERSION
             ))

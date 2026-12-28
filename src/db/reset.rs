@@ -28,12 +28,12 @@ pub enum DbReset {
 
 impl HcomDb {
     /// Archive the conversation and start an empty one. Returns the archive
-    /// directory, or `None` if there was nothing to archive. `keep_settings`
-    /// keeps the settings that live in the database.
+    /// directory, or `None` if there was nothing to archive. Unless `everything`
+    /// goes, settings and the processes hcom launched are kept.
     ///
     /// A database too damaged to clear is archived as it is and replaced.
-    pub fn reset(mut self, keep_settings: bool) -> Result<Option<PathBuf>> {
-        let error = match self.reset_in_place(keep_settings) {
+    pub fn reset(mut self, everything: bool) -> Result<Option<PathBuf>> {
+        let error = match self.reset_in_place(everything) {
             Ok(archive) => return Ok(archive),
             Err(e) => e,
         };
@@ -41,15 +41,15 @@ impl HcomDb {
             return Err(error);
         }
         crate::log::log_warn("db", "reset.replace_file", &format!("{error:#}"));
-        let path = self.db_path.clone();
-        // Windows can't delete a file we hold open ourselves.
-        drop(self);
-        let archive = Self::archive_db_at(&path)?;
-        Self::open_at(&path)?.log_reset_event()?;
+        let archive = self.replace_file()?;
+        if everything {
+            self.conn.execute("DELETE FROM processes", [])?;
+            self.kv_set(DEV_ROOT_KV_KEY, None)?;
+        }
         Ok(archive.map(PathBuf::from))
     }
 
-    fn reset_in_place(&mut self, keep_settings: bool) -> Result<Option<PathBuf>> {
+    fn reset_in_place(&mut self, everything: bool) -> Result<Option<PathBuf>> {
         self.set_busy_timeout(RESET_BUSY_TIMEOUT_MS)?;
         let mut archive = None;
         // The write lock spans both steps, so nothing can be written after the
@@ -66,7 +66,7 @@ impl HcomDb {
                     .context("could not archive the database")?;
             }
             let count = self.read_reset_count()? + 1;
-            self.clear_conversation(keep_settings)?;
+            self.clear_conversation(everything)?;
             self.kv_set(RESET_COUNT_KEY, Some(&count.to_string()))?;
             self.log_reset_event()?;
             Ok(count)
@@ -113,7 +113,7 @@ impl HcomDb {
         Ok(())
     }
 
-    fn clear_conversation(&self, keep_settings: bool) -> Result<()> {
+    fn clear_conversation(&self, everything: bool) -> Result<()> {
         // The triggers and the search index would make this row by row. They
         // are put back as they were, also if a newer hcom defined them.
         let mut stmt = self.conn.prepare(
@@ -141,9 +141,11 @@ impl HcomDb {
             self.conn.execute_batch(sql)?;
         }
         self.conn.execute(
-            "DELETE FROM kv WHERE NOT (?1 AND key = ?2)",
-            rusqlite::params![keep_settings, DEV_ROOT_KV_KEY],
+            "DELETE FROM kv WHERE ?1 OR key != ?2",
+            rusqlite::params![everything, DEV_ROOT_KV_KEY],
         )?;
+        self.conn
+            .execute("DELETE FROM processes WHERE ?1", [everything])?;
         Ok(())
     }
 
@@ -241,7 +243,7 @@ mod tests {
             .unwrap();
         assert_eq!(other.reconnect_if_stale(), None);
 
-        let archive = db.reset(true).unwrap().unwrap();
+        let archive = db.reset(false).unwrap().unwrap();
 
         let archived = Connection::open(archive.join("hcom.db")).unwrap();
         assert_eq!(count(&archived, MESSAGES), 1);
@@ -281,7 +283,7 @@ mod tests {
         let mut watcher = open(dir.path());
         let mut archives = std::collections::HashSet::new();
         for _ in 0..3 {
-            archives.insert(open(dir.path()).reset(true).unwrap());
+            archives.insert(open(dir.path()).reset(false).unwrap());
             assert_eq!(watcher.reconnect_if_stale(), Some(DbReset::Cleared));
         }
         // The first found nothing to archive, the others the reset event.
@@ -290,16 +292,24 @@ mod tests {
     }
 
     #[test]
-    fn only_a_plain_reset_keeps_settings() {
+    fn only_a_plain_reset_keeps_settings_and_processes() {
         let dir = tempfile::tempdir().unwrap();
-        for (keep, expected) in [(true, Some("/src".to_string())), (false, None)] {
+        let process = crate::pidtrack::TrackedProcess {
+            pid: 12345,
+            tool: "claude".into(),
+            ..Default::default()
+        };
+        for (everything, expected) in [(false, Some("/src".to_string())), (true, None)] {
             let db = open(dir.path());
+            crate::pidtrack::track(&db, &process).unwrap();
             db.kv_set(DEV_ROOT_KV_KEY, Some("/src")).unwrap();
             db.kv_set("events_sub:x", Some("{}")).unwrap();
-            db.reset(keep).unwrap();
+            db.reset(everything).unwrap();
             let db = open(dir.path());
             assert_eq!(db.kv_get(DEV_ROOT_KV_KEY).unwrap(), expected);
             assert_eq!(db.kv_get("events_sub:x").unwrap(), None);
+            let tracked = crate::pidtrack::load(db.conn()).unwrap();
+            assert_eq!(tracked.is_empty(), everything);
         }
     }
 
@@ -308,7 +318,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join(".tmp")).unwrap();
         std::fs::write(dir.path().join(".tmp/device_id"), "device-1\n").unwrap();
-        open(dir.path()).reset(true).unwrap();
+        open(dir.path()).reset(false).unwrap();
         let device: String = open(dir.path())
             .conn()
             .query_row(
@@ -334,7 +344,7 @@ mod tests {
         let triggers = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'";
         let before = count(db.conn(), triggers);
 
-        assert!(db.reset_in_place(true).is_err());
+        assert!(db.reset_in_place(false).is_err());
 
         assert_eq!(count(db.conn(), MESSAGES), 1);
         assert_eq!(count(db.conn(), triggers), before);
@@ -348,11 +358,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = open(dir.path());
         say(&db, "kept");
+        let process = crate::pidtrack::TrackedProcess {
+            pid: 12345,
+            tool: "claude".into(),
+            ..Default::default()
+        };
+        crate::pidtrack::track(&db, &process).unwrap();
+        db.kv_set(DEV_ROOT_KV_KEY, Some("/src")).unwrap();
         db.conn()
             .execute_batch("DROP TABLE process_bindings")
             .unwrap();
 
-        let archive = db.reset(true).unwrap().unwrap();
+        let archive = db.reset(false).unwrap().unwrap();
 
         let archived = Connection::open(archive.join("hcom.db")).unwrap();
         assert_eq!(count(&archived, MESSAGES), 1);
@@ -361,6 +378,11 @@ mod tests {
         assert_eq!(
             count(fresh.conn(), "SELECT COUNT(*) FROM process_bindings"),
             0
+        );
+        assert_eq!(crate::pidtrack::load(fresh.conn()).unwrap(), vec![process]);
+        assert_eq!(
+            fresh.kv_get(DEV_ROOT_KV_KEY).unwrap().as_deref(),
+            Some("/src")
         );
     }
 

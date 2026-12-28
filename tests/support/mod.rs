@@ -846,6 +846,19 @@ impl Hcom {
         rows.filter_map(Result::ok).filter(|pid| *pid > 1).collect()
     }
 
+    /// Whether hcom still tracks a process, such as that of a stopped agent.
+    fn has_tracked_processes(&self) -> bool {
+        let db_path = self.hcom_dir.join("hcom.db");
+        db_path.exists()
+            && rusqlite::Connection::open(&db_path)
+                .and_then(|conn| {
+                    conn.query_row("SELECT EXISTS (SELECT 1 FROM processes)", [], |row| {
+                        row.get(0)
+                    })
+                })
+                .unwrap_or(false)
+    }
+
     /// Poll a public/semantic condition. On timeout, panic with hcom state,
     /// event output, and log tails instead of leaving an opaque assertion.
     pub fn eventually<T, F>(&self, description: &str, timeout: Duration, mut poll: F) -> T
@@ -905,7 +918,9 @@ impl Drop for Hcom {
         // `kill all` is the clean teardown path, but a wedged binary must not
         // hang suite teardown: bound it, then fall through to the pid sweep
         // (which SIGKILLs by process group) regardless of how it ended.
-        if (!pids.is_empty() || self.hcom_dir.join(".tmp/launched_pids.json").exists())
+        if (!pids.is_empty()
+            || self.has_tracked_processes()
+            || self.hcom_dir.join(".tmp/launched_pids.json").exists())
             && let Ok(mut child) = self.cmd().args(["kill", "all"]).spawn()
         {
             let deadline = Instant::now() + Duration::from_secs(10);

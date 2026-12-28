@@ -1310,79 +1310,51 @@ fn stop_instance_inner(
             }
             // NotFound/PermissionDenied from initial signal is fine — process already gone or foreign
         } else {
-            // Track surviving PTY processes in pidtrack
-            let alive = crate::sys::process::is_alive(pid_u32);
-            if alive {
-                let hcom_dir = crate::paths::hcom_dir();
-
-                let ti = crate::terminal::resolve_terminal_info(
+            // The row is about to go: remember a surviving PTY process.
+            if crate::sys::process::is_alive(pid_u32) {
+                let mut terminal = crate::terminal::resolve_terminal_info(
                     instance_data.terminal_preset_effective.as_deref(),
                     instance_data.launch_context.as_deref(),
                 );
-                let terminal_preset = ti.preset_name;
-                let pane_id = ti.pane_id;
-                let mut proc_id = ti.process_id;
-                let terminal_id = ti.terminal_id;
-                let kitty_listen_on = ti.kitty_listen_on;
-                let zellij_session_name = ti.zellij_session_name;
-                let herdr_socket_path = ti.herdr_socket_path;
-                let wezterm_unix_socket = ti.wezterm_unix_socket;
-                let tmux = ti.tmux;
-                // Fallback: process_bindings table
-                if proc_id.is_empty()
-                    && let Ok(mut stmt) = db
-                        .conn()
-                        .prepare("SELECT process_id FROM process_bindings WHERE instance_name = ?")
-                    && let Ok(val) =
-                        stmt.query_row(params![instance_name], |row| row.get::<_, String>(0))
+                if terminal.process_id.is_empty()
+                    && let Ok(process_id) = db.conn().query_row(
+                        "SELECT process_id FROM process_bindings WHERE instance_name = ?",
+                        params![instance_name],
+                        |row| row.get(0),
+                    )
                 {
-                    proc_id = val;
+                    terminal.process_id = process_id;
                 }
-                // Grab notify/inject ports before DB cleanup deletes them
-                let mut notify_port: u16 = 0;
-                let mut inject_port: u16 = 0;
-                if let Ok(mut stmt) = db
-                    .conn()
-                    .prepare("SELECT kind, port FROM notify_endpoints WHERE instance = ?")
-                    && let Ok(rows) = stmt.query_map(params![instance_name], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-                    })
-                {
-                    for row in rows.flatten() {
-                        match row.0.as_str() {
-                            "pty" => notify_port = row.1 as u16,
-                            "inject" => inject_port = row.1 as u16,
-                            _ => {}
-                        }
-                    }
+                let port = |kind: &str| {
+                    db.conn()
+                        .query_row(
+                            "SELECT port FROM notify_endpoints WHERE instance = ? AND kind = ?",
+                            params![instance_name, kind],
+                            |row| row.get(0),
+                        )
+                        .unwrap_or(0)
+                };
+                let process = crate::pidtrack::TrackedProcess {
+                    pid: pid_u32,
+                    tool: instance_data.tool.clone(),
+                    names: vec![instance_name.to_string()],
+                    launched_at: crate::shared::time::now_epoch_f64(),
+                    directory: instance_data.directory.clone(),
+                    terminal,
+                    session_id: instance_data.session_id.clone().unwrap_or_default(),
+                    notify_port: port("pty"),
+                    inject_port: port("inject"),
+                    tag: instance_data.tag.clone().unwrap_or_default(),
+                    ..Default::default()
                 }
-
-                crate::pidtrack::record_pid(&crate::pidtrack::PidRecord {
-                    hcom_dir: &hcom_dir,
-                    pid: pid_val as u32,
-                    tool: &instance_data.tool,
-                    name: instance_name,
-                    directory: &instance_data.directory,
-                    process_id: &proc_id,
-                    terminal_preset: &terminal_preset,
-                    pane_id: &pane_id,
-                    terminal_id: &terminal_id,
-                    kitty_listen_on: &kitty_listen_on,
-                    zellij_session_name: &zellij_session_name,
-                    herdr_socket_path: &herdr_socket_path,
-                    wezterm_unix_socket: &wezterm_unix_socket,
-                    tmux: &tmux,
-                    session_id: instance_data.session_id.as_deref().unwrap_or(""),
-                    notify_port,
-                    inject_port,
-                    tag: instance_data.tag.as_deref().unwrap_or(""),
-                });
+                .observed();
+                crate::pidtrack::track_or_log(db, &process);
                 log::log_info(
                     "stop",
                     "pidtrack_recorded",
                     &format!(
-                        "pid={} instance={} preset={} pane_id={}",
-                        pid_val, instance_name, terminal_preset, pane_id
+                        "pid={pid_val} instance={instance_name} preset={} pane_id={}",
+                        process.terminal.preset_name, process.terminal.pane_id
                     ),
                 );
             }

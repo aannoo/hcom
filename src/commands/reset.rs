@@ -72,7 +72,8 @@ fn cmd_reset_database(db: HcomDb, args: &ResetArgs, ctx: Option<&CommandContext>
     // Clean temp files
     super::reset_ops::clean_temp_files();
 
-    let archive_exit = super::reset_ops::print_archive_result(db.reset(target.is_none()));
+    let archive_exit =
+        super::reset_ops::print_archive_result(db.reset(target == Some(ResetTarget::All)));
     if archive_exit != 0 {
         return archive_exit;
     }

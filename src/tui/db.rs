@@ -290,7 +290,6 @@ fn load_all(conn: &Connection, default_limit: usize) -> DataState {
     // Load recently stopped (last 10 minutes from events)
     let stopped_agents = load_recently_stopped(conn, now);
 
-    // Load orphan processes from pidtrack file
     let orphans = load_orphans(conn);
 
     // Load one shared timeline window, then split into message vs status/life
@@ -774,74 +773,18 @@ fn load_stopped(conn: &Connection, now: f64, max_age_secs: Option<f64>) -> Vec<A
 
 // ── Orphan processes ────────────────────────────────────────────
 
-/// Alive pidtrack entry with the fields needed to decide whether a live row owns it.
-#[derive(Clone)]
-struct TrackedPty {
-    orphan: OrphanProcess,
-    process_id: String,
-    session_id: String,
-}
-
-/// 5-second TTL cache for pidtrack data to avoid excessive I/O in TUI polling.
-static ORPHAN_CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<TrackedPty>)>> =
-    std::sync::Mutex::new(None);
-const ORPHAN_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
-
 fn load_orphans(conn: &Connection) -> Vec<OrphanProcess> {
-    let cached = ORPHAN_CACHE.lock().ok().and_then(|guard| match *guard {
-        Some((ts, ref cached)) if ts.elapsed() < ORPHAN_CACHE_TTL => Some(cached.clone()),
-        _ => None,
-    });
-    let tracked = match cached {
-        Some(tracked) => tracked,
-        None => {
-            // A missing or unreadable pidfile is retried on the next load.
-            let Some(tracked) = read_tracked_ptys() else {
-                return vec![];
-            };
-            if let Ok(mut guard) = ORPHAN_CACHE.lock() {
-                *guard = Some((std::time::Instant::now(), tracked.clone()));
-            }
-            tracked
-        }
-    };
-
-    // Ownership is checked on every call: the DB changes faster than the cache.
-    let active_db_pids: Vec<u32> = conn
-        .prepare("SELECT pid FROM instances WHERE pid IS NOT NULL")
-        .ok()
-        .and_then(|mut stmt| {
-            stmt.query_map([], |row| row.get::<_, i64>(0))
-                .ok()
-                .map(|rows| rows.flatten().map(|p| p as u32).collect())
-        })
-        .unwrap_or_default();
-    tracked
+    crate::pidtrack::unowned_orphans(conn)
+        .unwrap_or_default()
         .into_iter()
-        .filter(|t| !active_db_pids.contains(&t.orphan.pid))
-        .filter(|t| crate::pidtrack::owning_instance(conn, &t.process_id, &t.session_id).is_none())
-        .map(|t| t.orphan)
+        .map(|process| OrphanProcess {
+            pid: process.pid,
+            tool: AgentTool::parse(&process.tool),
+            names: process.names,
+            launched_at: process.launched_at,
+            directory: process.directory,
+        })
         .collect()
-}
-
-fn read_tracked_ptys() -> Option<Vec<TrackedPty>> {
-    let running = crate::pidtrack::read_running(&paths::hcom_dir())?;
-    Some(
-        running
-            .into_iter()
-            .map(|(pid, entry)| TrackedPty {
-                orphan: OrphanProcess {
-                    pid,
-                    tool: AgentTool::parse(&entry.tool),
-                    names: entry.names,
-                    launched_at: entry.launched_at,
-                    directory: entry.directory,
-                },
-                process_id: entry.process_id,
-                session_id: entry.session_id,
-            })
-            .collect(),
-    )
 }
 
 // ── Timeline ────────────────────────────────────────────────────

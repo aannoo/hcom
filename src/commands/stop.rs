@@ -49,7 +49,7 @@ pub fn cmd_stop(db: &HcomDb, args: &StopArgs, ctx: Option<&CommandContext>) -> i
 
     // Give rejoined PTYs back their pid first, so stopping one tracks its
     // process under the name it runs as now.
-    crate::pidtrack::claim_orphans(db, &crate::paths::hcom_dir());
+    crate::pidtrack::claim_orphans(db);
 
     let targets: Vec<&str> = args.targets.iter().map(|s| s.as_str()).collect();
 
@@ -135,7 +135,7 @@ pub fn cmd_stop(db: &HcomDb, args: &StopArgs, ctx: Option<&CommandContext>) -> i
 
         if tag_matches.is_empty() {
             // Check orphans for this tag (already stopped but process may still be running)
-            let orphans = crate::pidtrack::get_orphan_processes(&crate::paths::hcom_dir(), None);
+            let orphans = crate::pidtrack::orphans(db);
             let tagged_orphans: Vec<_> = orphans.iter().filter(|o| o.tag == tag).collect();
             if !tagged_orphans.is_empty() {
                 let names: Vec<_> = tagged_orphans
@@ -228,7 +228,7 @@ pub fn cmd_stop(db: &HcomDb, args: &StopArgs, ctx: Option<&CommandContext>) -> i
             return 1;
         }
         for (t, stopped) in &already_stopped {
-            print_already_stopped(t, stopped);
+            print_already_stopped(db, t, stopped);
         }
         if instances_to_stop.is_empty() {
             return 0;
@@ -311,7 +311,7 @@ pub fn cmd_stop(db: &HcomDb, args: &StopArgs, ctx: Option<&CommandContext>) -> i
         Ok(Some(data)) => data,
         _ => {
             if let Some(stopped) = identity::last_stopped(db, &instance_name) {
-                print_already_stopped(&instance_name, &stopped);
+                print_already_stopped(db, &instance_name, &stopped);
                 return 0;
             }
             eprintln!(
@@ -427,7 +427,7 @@ fn print_stop_preview(
 
 /// A stop can leave the PTY process running (tracked as an orphan), so an
 /// earlier stop event alone doesn't mean nothing is left to end.
-fn print_already_stopped(target: &str, stopped: &identity::StoppedAgent) {
+fn print_already_stopped(db: &HcomDb, target: &str, stopped: &identity::StoppedAgent) {
     println!("'{target}' {}", stopped.summary());
     // Match by session, not name: a reused base name must not attribute
     // another incarnation's process to the stop described above.
@@ -439,7 +439,7 @@ fn print_already_stopped(target: &str, stopped: &identity::StoppedAgent) {
         return;
     }
     let display = stopped.display_name();
-    match crate::commands::kill::find_orphan_for_session(&stopped.session_id) {
+    match crate::commands::kill::find_orphan_for_session(db, &stopped.session_id) {
         Some(orphan) => println!(
             "  Its process is still running (pid {pid}). To end it: hcom kill {pid}",
             pid = orphan.pid

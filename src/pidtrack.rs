@@ -1,177 +1,129 @@
-//! Track hcom-launched process PIDs for orphan detection and recovery.
+//! The processes hcom launched, so that one whose agent row is gone (stopped, or
+//! cleared by a reset) can still be found, killed or recovered.
+//!
+//! They live in the `processes` table, which a plain `hcom reset` leaves alone.
+//! Only the OS knows which of them still run, so every reader loads them all.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
+use anyhow::{Context, Result};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 
+use crate::db::HcomDb;
 use crate::instance_lifecycle as lifecycle;
+use crate::terminal::TerminalInfo;
 
-const PIDFILE_NAME: &str = ".tmp/launched_pids.json";
+/// Where versions before the `processes` table kept the same entries. Agents
+/// they launched still write it when they stop.
+const LEGACY_FILE: &str = ".tmp/launched_pids.json";
 
-/// Tracked process entry.
+/// A process hcom launched. Empty fields are unknown, and not stored.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct PidEntry {
+#[serde(default)]
+pub struct TrackedProcess {
+    #[serde(skip)]
+    pub pid: u32,
     pub tool: String,
+    /// The names it ran as, latest last.
     pub names: Vec<String>,
     pub launched_at: f64,
-    #[serde(default)]
     pub directory: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub process_id: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub terminal_preset: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub pane_id: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub terminal_id: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub kitty_listen_on: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub zellij_session_name: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub herdr_socket_path: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub wezterm_unix_socket: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub tmux: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    /// The terminal pane it runs in, for closing it, and its `HCOM_PROCESS_ID`.
+    #[serde(flatten)]
+    pub terminal: TerminalInfo,
     pub session_id: String,
-    #[serde(default, skip_serializing_if = "is_zero")]
     pub notify_port: u16,
-    #[serde(default, skip_serializing_if = "is_zero")]
     pub inject_port: u16,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tag: String,
     /// [`crate::sys::process::identity`] of the process, so a PID that has since
     /// passed to an unrelated process is recognised. Empty in entries written
     /// by older versions or where the platform can't tell.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub pid_identity: String,
     /// PID namespace the PID was recorded in, when known.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub pid_namespace: String,
 }
 
-impl PidEntry {
+impl TrackedProcess {
+    /// Take the identity from the process that has this PID now.
+    pub fn observed(mut self) -> Self {
+        if let Some(identity) = crate::sys::process::identity(self.pid) {
+            self.pid_identity = identity;
+            self.pid_namespace = crate::sys::process::own_pid_namespace().unwrap_or_default();
+        }
+        self
+    }
+
     /// Recorded in a PID namespace other than ours, or in one we can't tell
     /// apart from ours: the number means nothing here, neither its liveness
     /// nor as something to signal. See `InstanceRow::pid_in_foreign_namespace`.
-    fn in_foreign_namespace(&self, own: Option<&str>) -> bool {
-        !self.pid_namespace.is_empty() && own != Some(self.pid_namespace.as_str())
+    fn in_foreign_namespace(&self) -> bool {
+        !self.pid_namespace.is_empty()
+            && crate::sys::process::own_pid_namespace().as_ref() != Some(&self.pid_namespace)
     }
 
     /// False once the process is known to be gone. A PID from another namespace
     /// can't be judged from here.
-    pub fn may_be_running(&self, pid: u32) -> bool {
-        self.in_foreign_namespace(crate::sys::process::own_pid_namespace().as_deref())
-            || (is_alive(pid) && !self.reused(pid))
+    pub fn may_be_running(&self) -> bool {
+        self.in_foreign_namespace() || (is_alive(self.pid) && !self.pid_reused())
     }
 
-    fn reused(&self, pid: u32) -> bool {
-        crate::sys::process::is_reused(pid, non_empty(&self.pid_identity))
-    }
-
-    /// Whether `other`, recorded under the same number and running now, is not
-    /// the process this entry is about.
-    fn is_other_process(&self, pid: u32, other: &PidEntry) -> bool {
-        let differ = |a: &str, b: &str| !a.is_empty() && !b.is_empty() && a != b;
-        if differ(&self.pid_identity, &other.pid_identity)
-            || differ(&self.pid_namespace, &other.pid_namespace)
-        {
-            return true;
-        }
-        // Without an identity to compare with, ask the process itself. That
-        // says nothing about a number from another namespace.
-        other.pid_identity.is_empty()
-            && !self.in_foreign_namespace(crate::sys::process::own_pid_namespace().as_deref())
-            && self.reused(pid)
-    }
-}
-
-fn non_empty(value: &str) -> Option<&str> {
-    (!value.is_empty()).then_some(value)
-}
-
-fn is_zero(v: &u16) -> bool {
-    *v == 0
-}
-
-/// Orphan process info (enriched with PID).
-#[derive(Debug, Clone)]
-pub struct OrphanProcess {
-    pub pid: u32,
-    pub tool: String,
-    pub names: Vec<String>,
-    pub directory: String,
-    pub process_id: String,
-    pub terminal_preset: String,
-    pub pane_id: String,
-    pub terminal_id: String,
-    pub kitty_listen_on: String,
-    pub zellij_session_name: String,
-    pub herdr_socket_path: String,
-    pub wezterm_unix_socket: String,
-    pub tmux: String,
-    pub session_id: String,
-    pub notify_port: u16,
-    pub inject_port: u16,
-    pub tag: String,
-    pub pid_identity: String,
-}
-
-impl OrphanProcess {
     /// Whether the PID passed to another process since this entry was recorded.
     /// Listing and signalling are separate moments: check right before the
     /// signal.
     pub fn pid_reused(&self) -> bool {
-        crate::sys::process::is_reused(self.pid, non_empty(&self.pid_identity))
+        let identity = Some(self.pid_identity.as_str()).filter(|id| !id.is_empty());
+        crate::sys::process::is_reused(self.pid, identity)
     }
 
-    /// The terminal pane this process ran in, for closing it.
-    pub fn terminal_info(&self) -> crate::terminal::TerminalInfo {
-        crate::terminal::TerminalInfo {
-            preset_name: self.terminal_preset.clone(),
-            pane_id: self.pane_id.clone(),
-            process_id: self.process_id.clone(),
-            kitty_listen_on: self.kitty_listen_on.clone(),
-            terminal_id: self.terminal_id.clone(),
-            zellij_session_name: self.zellij_session_name.clone(),
-            herdr_socket_path: self.herdr_socket_path.clone(),
-            wezterm_unix_socket: self.wezterm_unix_socket.clone(),
-            tmux: self.tmux.clone(),
+    /// Whether `other`, recorded under the same number and running now, is not
+    /// the process this entry is about.
+    fn is_other_process(&self, other: &TrackedProcess) -> bool {
+        if differ(&self.pid_identity, &other.pid_identity) {
+            return true;
         }
+        // Without an identity to compare with, ask the process itself. That
+        // says nothing about a number from another namespace.
+        other.pid_identity.is_empty() && !self.in_foreign_namespace() && self.pid_reused()
+    }
+
+    fn known_fields(&self) -> Map<String, Value> {
+        let mut fields = match json!(self) {
+            Value::Object(fields) => fields,
+            _ => Map::new(),
+        };
+        fields.retain(|_, value| match value {
+            Value::String(text) => !text.is_empty(),
+            Value::Number(number) => number.as_f64() != Some(0.0),
+            _ => true,
+        });
+        fields
+    }
+
+    /// This entry, updated with everything `newer` knows about the process.
+    fn updated_with(&self, newer: &TrackedProcess) -> Result<TrackedProcess> {
+        let mut fields = self.known_fields();
+        fields.extend(newer.known_fields());
+        // Recovery reuses the last name.
+        let mut names = self.names.clone();
+        names.retain(|name| !newer.names.contains(name));
+        names.extend(newer.names.iter().cloned());
+        fields.insert("names".into(), json!(names));
+        if self.launched_at != 0.0 {
+            fields.insert("launched_at".into(), json!(self.launched_at));
+        }
+        Ok(TrackedProcess {
+            pid: self.pid,
+            ..serde_json::from_value(Value::Object(fields))?
+        })
     }
 }
 
-impl From<(u32, &PidEntry)> for OrphanProcess {
-    fn from((pid, entry): (u32, &PidEntry)) -> Self {
-        Self {
-            pid,
-            tool: entry.tool.clone(),
-            names: entry.names.clone(),
-            directory: entry.directory.clone(),
-            process_id: entry.process_id.clone(),
-            terminal_preset: entry.terminal_preset.clone(),
-            pane_id: entry.pane_id.clone(),
-            terminal_id: entry.terminal_id.clone(),
-            kitty_listen_on: entry.kitty_listen_on.clone(),
-            zellij_session_name: entry.zellij_session_name.clone(),
-            herdr_socket_path: entry.herdr_socket_path.clone(),
-            wezterm_unix_socket: entry.wezterm_unix_socket.clone(),
-            tmux: entry.tmux.clone(),
-            session_id: entry.session_id.clone(),
-            notify_port: entry.notify_port,
-            inject_port: entry.inject_port,
-            tag: entry.tag.clone(),
-            pid_identity: entry.pid_identity.clone(),
-        }
-    }
-}
-
-/// Resolve the pidfile path from hcom_dir.
-fn pidfile_path(hcom_dir: &Path) -> PathBuf {
-    hcom_dir.join(PIDFILE_NAME)
+/// Both known, and not the same.
+fn differ(a: &str, b: &str) -> bool {
+    !a.is_empty() && !b.is_empty() && a != b
 }
 
 /// Check if a process is alive. See [`crate::sys::process::is_alive`].
@@ -179,351 +131,162 @@ pub fn is_alive(pid: u32) -> bool {
     crate::sys::process::is_alive(pid)
 }
 
-/// Read the pidfile. `None` when it exists but can't be read, so it must not be
-/// written over. A damaged file is moved aside instead of silently dropped.
-fn load(hcom_dir: &Path) -> Option<HashMap<String, PidEntry>> {
-    let path = pidfile_path(hcom_dir);
-    let error = match std::fs::read_to_string(&path) {
-        Ok(content) => match serde_json::from_str(&content) {
-            Ok(data) => return Some(data),
-            Err(e) => e.to_string(),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(HashMap::new()),
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => e.to_string(),
-        Err(e) => {
-            crate::log::log_warn("pidtrack", "pidfile.unreadable", &e.to_string());
-            return None;
-        }
-    };
-    let aside = with_suffix(&path, ".corrupt");
-    let moved = std::fs::rename(&path, &aside);
-    crate::log::log_warn(
-        "pidtrack",
-        "pidfile.corrupt",
-        &format!("{error}; moved to {}: {moved:?}", aside.display()),
-    );
-    moved.ok().map(|()| HashMap::new())
-}
-
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_os_string();
-    name.push(suffix);
-    name.into()
-}
-
-/// Read, edit and (when changed) write the pidfile under its lock. The lock is
-/// not re-entrant: `edit` must not call back into this module's public
-/// functions.
-fn edit_pidfile<T>(hcom_dir: &Path, edit: impl FnOnce(&mut HashMap<String, PidEntry>) -> T) -> T {
-    let path = pidfile_path(hcom_dir);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    // Lock a stable sibling: the pidfile itself is replaced by rename. Losing
-    // the lock only risks a lost update, so carry on without it.
-    let lock = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(with_suffix(&path, ".lock"))
-        .and_then(|file| crate::sys::fs::lock_exclusive(&file).map(|()| file));
-    if let Err(e) = &lock {
-        crate::log::log_warn("pidtrack", "pidfile.lock_failed", &e.to_string());
-    }
-
-    let Some(before) = load(hcom_dir) else {
-        return edit(&mut HashMap::new());
-    };
-    let mut data = before.clone();
-    let result = edit(&mut data);
-    if data != before
-        && let Ok(content) = serde_json::to_string(&data)
-        && let Err(e) = crate::paths::atomic_write_io(&path, &content)
-    {
-        crate::log::log_warn("pidtrack", "pidfile.write_failed", &e.to_string());
-    }
-    result
-}
-
-/// Parameters for recording a launched process.
-#[derive(Debug)]
-pub struct PidRecord<'a> {
-    pub hcom_dir: &'a Path,
-    pub pid: u32,
-    pub tool: &'a str,
-    pub name: &'a str,
-    pub directory: &'a str,
-    pub process_id: &'a str,
-    pub terminal_preset: &'a str,
-    pub pane_id: &'a str,
-    pub terminal_id: &'a str,
-    pub kitty_listen_on: &'a str,
-    pub zellij_session_name: &'a str,
-    pub herdr_socket_path: &'a str,
-    pub wezterm_unix_socket: &'a str,
-    pub tmux: &'a str,
-    pub session_id: &'a str,
-    pub notify_port: u16,
-    pub inject_port: u16,
-    pub tag: &'a str,
-}
-
-impl<'a> PidRecord<'a> {
-    /// Create with required fields, defaulting optional ones.
-    pub fn new(
-        hcom_dir: &'a Path,
-        pid: u32,
-        tool: &'a str,
-        name: &'a str,
-        directory: &'a str,
-    ) -> Self {
-        Self {
-            hcom_dir,
-            pid,
-            tool,
-            name,
-            directory,
-            process_id: "",
-            terminal_preset: "",
-            pane_id: "",
-            terminal_id: "",
-            kitty_listen_on: "",
-            zellij_session_name: "",
-            herdr_socket_path: "",
-            wezterm_unix_socket: "",
-            tmux: "",
-            session_id: "",
-            notify_port: 0,
-            inject_port: 0,
-            tag: "",
+/// Every tracked process, running or not.
+pub fn load(conn: &Connection) -> Result<Vec<TrackedProcess>> {
+    let mut stmt = conn.prepare("SELECT pid, data FROM processes ORDER BY pid")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, u32>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut processes = Vec::new();
+    for row in rows {
+        let (pid, data) = row?;
+        match serde_json::from_str::<TrackedProcess>(&data) {
+            Ok(process) => processes.push(TrackedProcess { pid, ..process }),
+            Err(e) => crate::log::log_warn("pidtrack", "entry.damaged", &format!("{pid}: {e}")),
         }
     }
+    Ok(processes)
 }
 
-/// Record a launched process PID.
-pub fn record_pid(rec: &PidRecord<'_>) {
-    let PidRecord {
-        hcom_dir,
-        pid,
-        tool,
-        name,
-        directory,
-        process_id,
-        terminal_preset,
-        pane_id,
-        terminal_id,
-        kitty_listen_on,
-        zellij_session_name,
-        herdr_socket_path,
-        wezterm_unix_socket,
-        tmux,
-        session_id,
-        notify_port,
-        inject_port,
-        tag,
-    } = rec;
-    let key = pid.to_string();
-    let pid_identity = crate::sys::process::identity(*pid).unwrap_or_default();
-    let pid_namespace = if pid_identity.is_empty() {
-        String::new()
-    } else {
-        crate::sys::process::own_pid_namespace().unwrap_or_default()
-    };
-
-    edit_pidfile(hcom_dir, |data| {
-        // The old entry's names and panes belong to a process that is gone.
-        if data.get(&key).is_some_and(|entry| entry.reused(*pid)) {
-            data.remove(&key);
-        }
-        if let Some(entry) = data.get_mut(&key) {
-            // Append name if not already present
-            if !entry.names.contains(&name.to_string()) {
-                entry.names.push(name.to_string());
-            }
-            // Fill in fields that are empty
-            if !process_id.is_empty() && entry.process_id.is_empty() {
-                entry.process_id = process_id.to_string();
-            }
-            if !terminal_preset.is_empty() && entry.terminal_preset.is_empty() {
-                entry.terminal_preset = terminal_preset.to_string();
-            }
-            if !pane_id.is_empty() && entry.pane_id.is_empty() {
-                entry.pane_id = pane_id.to_string();
-            }
-            if !terminal_id.is_empty() && entry.terminal_id.is_empty() {
-                entry.terminal_id = terminal_id.to_string();
-            }
-            if !kitty_listen_on.is_empty() && entry.kitty_listen_on.is_empty() {
-                entry.kitty_listen_on = kitty_listen_on.to_string();
-            }
-            if !zellij_session_name.is_empty() && entry.zellij_session_name.is_empty() {
-                entry.zellij_session_name = zellij_session_name.to_string();
-            }
-            if !herdr_socket_path.is_empty() && entry.herdr_socket_path.is_empty() {
-                entry.herdr_socket_path = herdr_socket_path.to_string();
-            }
-            if !wezterm_unix_socket.is_empty() && entry.wezterm_unix_socket.is_empty() {
-                entry.wezterm_unix_socket = wezterm_unix_socket.to_string();
-            }
-            if !tmux.is_empty() && entry.tmux.is_empty() {
-                entry.tmux = tmux.to_string();
-            }
-            if !session_id.is_empty() && entry.session_id.is_empty() {
-                entry.session_id = session_id.to_string();
-            }
-            if *notify_port != 0 && entry.notify_port == 0 {
-                entry.notify_port = *notify_port;
-            }
-            if *inject_port != 0 && entry.inject_port == 0 {
-                entry.inject_port = *inject_port;
-            }
-            if !tag.is_empty() && entry.tag.is_empty() {
-                entry.tag = tag.to_string();
-            }
-            if entry.pid_identity.is_empty() {
-                entry.pid_identity = pid_identity;
-                entry.pid_namespace = pid_namespace;
-            }
-        } else {
-            data.insert(
-                key,
-                PidEntry {
-                    tool: tool.to_string(),
-                    names: vec![name.to_string()],
-                    launched_at: crate::shared::time::now_epoch_f64(),
-                    directory: directory.to_string(),
-                    process_id: process_id.to_string(),
-                    terminal_preset: terminal_preset.to_string(),
-                    pane_id: pane_id.to_string(),
-                    terminal_id: terminal_id.to_string(),
-                    kitty_listen_on: kitty_listen_on.to_string(),
-                    zellij_session_name: zellij_session_name.to_string(),
-                    herdr_socket_path: herdr_socket_path.to_string(),
-                    wezterm_unix_socket: wezterm_unix_socket.to_string(),
-                    tmux: tmux.to_string(),
-                    session_id: session_id.to_string(),
-                    notify_port: *notify_port,
-                    inject_port: *inject_port,
-                    tag: tag.to_string(),
-                    pid_identity,
-                    pid_namespace,
-                },
-            );
-        }
-    });
-}
-
-/// Track agents whose rows are about to be archived. An entry that is already
-/// there keeps what `running` doesn't know, such as its terminal pane.
-pub fn track_running(hcom_dir: &Path, running: Vec<(u32, PidEntry)>) {
-    if running.is_empty() {
-        return;
-    }
-    edit_pidfile(hcom_dir, |data| {
-        for (pid, new) in running {
-            let key = pid.to_string();
-            let Some(entry) = data
-                .get_mut(&key)
-                .filter(|entry| !entry.is_other_process(pid, &new))
-            else {
-                data.insert(key, new);
-                continue;
-            };
-            // Recovery reuses the last name.
-            for name in new.names {
-                entry.names.retain(|known| *known != name);
-                entry.names.push(name);
-            }
-            for (known, value) in [
-                (&mut entry.tool, new.tool),
-                (&mut entry.directory, new.directory),
-                (&mut entry.process_id, new.process_id),
-                (&mut entry.session_id, new.session_id),
-                (&mut entry.pid_identity, new.pid_identity),
-                (&mut entry.pid_namespace, new.pid_namespace),
-            ] {
-                if !value.is_empty() {
-                    *known = value;
-                }
-            }
-            for (known, value) in [
-                (&mut entry.notify_port, new.notify_port),
-                (&mut entry.inject_port, new.inject_port),
-            ] {
-                if value != 0 {
-                    *known = value;
-                }
-            }
-        }
-    });
-}
-
-/// Tracked processes that run now and can be judged from here, for display:
-/// neither locks nor cleans up the pidfile. `None` if it can't be read.
-pub fn read_running(hcom_dir: &Path) -> Option<Vec<(u32, PidEntry)>> {
-    let content = std::fs::read_to_string(pidfile_path(hcom_dir)).ok()?;
-    let entries: HashMap<String, serde_json::Value> = serde_json::from_str(&content).ok()?;
-    let own_namespace = crate::sys::process::own_pid_namespace();
-    Some(
-        entries
-            .into_iter()
-            .filter_map(|(pid, entry)| {
-                Some((pid.parse().ok()?, serde_json::from_value(entry).ok()?))
-            })
-            .filter(|(pid, entry): &(u32, PidEntry)| {
-                !entry.in_foreign_namespace(own_namespace.as_deref())
-                    && is_alive(*pid)
-                    && !entry.reused(*pid)
-            })
-            .collect(),
-    )
-}
-
-/// Get running hcom processes not accounted for by active instances.
-///
-/// Auto-prunes PIDs that are dead or have passed to another process from the
-/// file. If `active_pids` is provided, also prunes PIDs that are now active
-/// from the file and filters them from the result. Entries from another PID
-/// namespace stay in the file for a caller that can judge them.
-pub fn get_orphan_processes(
-    hcom_dir: &Path,
-    active_pids: Option<&std::collections::HashSet<u32>>,
-) -> Vec<OrphanProcess> {
-    if !pidfile_path(hcom_dir).exists() {
-        return Vec::new();
-    }
-    let own_namespace = crate::sys::process::own_pid_namespace();
-    edit_pidfile(hcom_dir, |data| {
-        let mut orphans = Vec::new();
-        data.retain(|key, entry| {
-            let Ok(pid) = key.parse::<u32>() else {
-                return false;
-            };
-            if entry.in_foreign_namespace(own_namespace.as_deref()) {
-                return true;
-            }
-            if !is_alive(pid) || active_pids.is_some_and(|active| active.contains(&pid)) {
-                return false;
-            }
-            if entry.reused(pid) {
-                crate::log::log_info(
-                    "pidtrack",
-                    "orphan.pid_reused",
-                    &format!("pid={pid} names={}", entry.names.join(",")),
-                );
-                return false;
-            }
-            orphans.push(OrphanProcess::from((pid, &*entry)));
-            true
+/// Remember a process. What is already known about it and `process` doesn't
+/// say, such as its terminal pane, is kept.
+pub fn track(db: &HcomDb, process: &TrackedProcess) -> Result<()> {
+    db.with_write_scope(|| {
+        // The same number in two known namespaces is two processes.
+        let known = load(db.conn())?.into_iter().find(|known| {
+            known.pid == process.pid && !differ(&known.pid_namespace, &process.pid_namespace)
         });
-        orphans
+        let mut entry = process.clone();
+        if let Some(known) = known {
+            forget(db, &known)?;
+            if !known.is_other_process(process) {
+                entry = known.updated_with(process)?;
+            }
+        }
+        db.conn().execute(
+            "INSERT OR REPLACE INTO processes (pid, pid_namespace, data) VALUES (?1, ?2, ?3)",
+            params![
+                entry.pid,
+                entry.pid_namespace,
+                Value::Object(entry.known_fields()).to_string()
+            ],
+        )?;
+        Ok(())
     })
 }
 
-/// Remove a PID from tracking (after kill).
-pub fn remove_pid(hcom_dir: &Path, pid: u32) {
-    if pidfile_path(hcom_dir).exists() {
-        edit_pidfile(hcom_dir, |data| data.remove(&pid.to_string()));
+/// [`track`], for callers that carry on without it.
+pub fn track_or_log(db: &HcomDb, process: &TrackedProcess) {
+    if let Err(e) = track(db, process) {
+        crate::log::log_warn(
+            "pidtrack",
+            "track_failed",
+            &format!("pid={}: {e:#}", process.pid),
+        );
+    }
+}
+
+/// Stop tracking a process (it was killed, or a live row owns it again).
+pub fn forget(db: &HcomDb, process: &TrackedProcess) -> Result<()> {
+    db.conn().execute(
+        "DELETE FROM processes WHERE pid = ?1 AND pid_namespace = ?2",
+        params![process.pid, process.pid_namespace],
+    )?;
+    Ok(())
+}
+
+/// PIDs that rows of this device say are theirs.
+fn active_pids(conn: &Connection) -> Result<HashSet<u32>> {
+    let mut stmt = conn.prepare(
+        "SELECT pid FROM instances
+         WHERE pid IS NOT NULL AND COALESCE(origin_device_id, '') = ''",
+    )?;
+    let pids = stmt.query_map([], |row| row.get(0))?;
+    Ok(pids.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Running processes that no live row has the PID of.
+///
+/// Forgets those that are gone, whose PID passed to another process, or that a
+/// live row accounts for. Entries from another PID namespace are kept for a
+/// caller that can judge them, but not returned.
+pub fn orphans(db: &HcomDb) -> Vec<TrackedProcess> {
+    let list = || {
+        if load(db.conn())?.is_empty() {
+            return Ok(Vec::new());
+        }
+        db.with_write_scope(|| {
+            let active = active_pids(db.conn())?;
+            let mut orphans = Vec::new();
+            for process in load(db.conn())? {
+                if process.in_foreign_namespace() {
+                    continue;
+                }
+                if active.contains(&process.pid) || !process.may_be_running() {
+                    forget(db, &process)?;
+                    continue;
+                }
+                orphans.push(process);
+            }
+            Ok(orphans)
+        })
+    };
+    list().unwrap_or_else(|e: anyhow::Error| {
+        crate::log::log_warn("pidtrack", "orphans.unreadable", &format!("{e:#}"));
+        Vec::new()
+    })
+}
+
+/// [`orphans`] that no live row owns either, for display: writes nothing.
+pub fn unowned_orphans(conn: &Connection) -> Result<Vec<TrackedProcess>> {
+    let active = active_pids(conn)?;
+    let mut processes = load(conn)?;
+    processes.retain(|process| {
+        !process.in_foreign_namespace()
+            && !active.contains(&process.pid)
+            && process.may_be_running()
+            && owning_instance(conn, &process.terminal.process_id, &process.session_id).is_none()
+    });
+    Ok(processes)
+}
+
+/// Take over what an older version left in, or since wrote to, its own file.
+pub fn import_legacy_file(db: &HcomDb) {
+    let hcom_dir = db.path().parent().unwrap_or_else(|| Path::new("."));
+    let path = hcom_dir.join(LEGACY_FILE);
+    if !path.exists() {
+        return;
+    }
+    let import = || -> Result<()> {
+        // The lock older versions edit the file under.
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("json.lock"))?;
+        crate::sys::fs::lock_exclusive(&lock)?;
+        let content = match std::fs::read(&path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let entries: HashMap<u32, TrackedProcess> = match serde_json::from_slice(&content) {
+            Ok(entries) => entries,
+            Err(e) => {
+                std::fs::rename(&path, path.with_extension("json.corrupt"))?;
+                return Err(e).context("damaged, moved aside");
+            }
+        };
+        db.with_write_scope(|| {
+            for (pid, process) in entries {
+                track(db, &TrackedProcess { pid, ..process })?;
+            }
+            Ok(())
+        })?;
+        Ok(std::fs::remove_file(&path)?)
+    };
+    if let Err(e) = import() {
+        crate::log::log_warn("pidtrack", "legacy_import_failed", &format!("{e:#}"));
     }
 }
 
@@ -531,8 +294,8 @@ pub fn remove_pid(hcom_dir: &Path, pid: u32) {
 ///
 /// A stopped PTY can rejoin through a hook or `hcom start` without going
 /// through orphan recovery. That leaves a live row with no `pid` while the
-/// pidfile still lists the process, so it looks orphaned; recovering it again
-/// would split one agent across two identities.
+/// process is still tracked, so it looks orphaned; recovering it again would
+/// split one agent across two identities.
 ///
 /// Only a row without a pid of its own can own the entry: through the PTY's
 /// process binding, or through its session when no other PTY is bound to it.
@@ -577,42 +340,36 @@ pub fn owning_instance(
 /// Alive orphans nothing owns, after handing owned entries back to their rows.
 ///
 /// Returns the remaining orphans and each adopted entry with the row it went to.
-pub fn claim_orphans(
-    db: &crate::db::HcomDb,
-    hcom_dir: &Path,
-) -> (Vec<OrphanProcess>, Vec<(OrphanProcess, String)>) {
-    let active_pids: std::collections::HashSet<u32> = db
-        .iter_instances_full()
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|i| i.pid.map(|p| p as u32))
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut orphans = get_orphan_processes(hcom_dir, Some(&active_pids));
+pub fn claim_orphans(db: &HcomDb) -> (Vec<TrackedProcess>, Vec<(TrackedProcess, String)>) {
+    let mut unowned = Vec::new();
     let mut adopted = Vec::new();
-    orphans.retain(|orphan| {
-        let Some(name) = owning_instance(db.conn(), &orphan.process_id, &orphan.session_id) else {
-            return true;
+    for orphan in orphans(db) {
+        let owner = owning_instance(db.conn(), &orphan.terminal.process_id, &orphan.session_id);
+        let Some(name) = owner else {
+            unowned.push(orphan);
+            continue;
         };
-        if let Err(e) = adopt_orphan(db, orphan, &name) {
+        let adoption = db.with_write_scope(|| {
+            adopt_orphan(db, &orphan, &name)?;
+            forget(db, &orphan)
+        });
+        if let Err(e) = adoption {
             crate::log::log_warn(
                 "pidtrack",
                 "orphan.adopt_failed",
-                &format!("pid={} instance={name}: {e}", orphan.pid),
+                &format!("pid={} instance={name}: {e:#}", orphan.pid),
             );
-            return true;
+            unowned.push(orphan);
+            continue;
         }
-        remove_pid(hcom_dir, orphan.pid);
         crate::log::log_info(
             "pidtrack",
             "orphan.adopted",
             &format!("pid={} instance={name}", orphan.pid),
         );
-        adopted.push((orphan.clone(), name));
-        false
-    });
-    (orphans, adopted)
+        adopted.push((orphan, name));
+    }
+    (unowned, adopted)
 }
 
 /// Give a PTY back to the live row that owns it.
@@ -620,50 +377,36 @@ pub fn claim_orphans(
 /// Restores what `stop` took from the row (pid, terminal, notify endpoints) so
 /// kill, pane close and wake reach the process again. Status and session
 /// bindings are left alone: the row is already live.
-fn adopt_orphan(
-    db: &crate::db::HcomDb,
-    orphan: &OrphanProcess,
-    instance_name: &str,
-) -> Result<(), String> {
-    if !orphan.process_id.is_empty()
-        && db
-            .get_process_binding(&orphan.process_id)
-            .ok()
-            .flatten()
-            .as_deref()
-            != Some(instance_name)
+fn adopt_orphan(db: &HcomDb, orphan: &TrackedProcess, instance_name: &str) -> Result<()> {
+    let process_id = &orphan.terminal.process_id;
+    if !process_id.is_empty()
+        && db.get_process_binding(process_id)?.as_deref() != Some(instance_name)
     {
-        db.set_process_binding(&orphan.process_id, &orphan.session_id, instance_name)
-            .map_err(|e| format!("failed to set process binding: {}", e))?;
+        db.set_process_binding(process_id, &orphan.session_id, instance_name)
+            .context("failed to set process binding")?;
     }
     attach_runtime_state(db, orphan, instance_name)
 }
 
 /// Point a row at a tracked PTY: notify endpoints, terminal context and pid.
-///
-/// The pid is written last and must succeed: once a row has it, the pidfile
-/// entry is dropped, so every other route to the process has to be in place.
-fn attach_runtime_state(
-    db: &crate::db::HcomDb,
-    orphan: &OrphanProcess,
-    instance_name: &str,
-) -> Result<(), String> {
+fn attach_runtime_state(db: &HcomDb, orphan: &TrackedProcess, instance_name: &str) -> Result<()> {
     if orphan.notify_port != 0 {
         db.register_notify_port(instance_name, orphan.notify_port)
-            .map_err(|e| format!("failed to register notify port: {}", e))?;
+            .context("failed to register notify port")?;
     }
     if orphan.inject_port != 0 {
         // The agent's own proxy adds its token back on its next refresh.
         db.upsert_notify_endpoint(instance_name, "inject", orphan.inject_port)
-            .map_err(|e| format!("failed to register inject port: {}", e))?;
+            .context("failed to register inject port")?;
     }
 
+    let terminal = &orphan.terminal;
     db.with_write_scope(|| {
         let mut updates = serde_json::Map::new();
-        if !orphan.terminal_preset.is_empty() {
+        if !terminal.preset_name.is_empty() {
             updates.insert(
                 "terminal_preset_effective".into(),
-                serde_json::json!(orphan.terminal_preset),
+                serde_json::json!(terminal.preset_name),
             );
         }
 
@@ -675,20 +418,20 @@ fn attach_runtime_state(
             .and_then(|v| v.as_object().cloned());
         let mut launch_context = existing.clone().unwrap_or_default();
         for (key, value) in [
-            ("process_id", &orphan.process_id),
-            ("pane_id", &orphan.pane_id),
-            ("terminal_id", &orphan.terminal_id),
-            ("kitty_listen_on", &orphan.kitty_listen_on),
+            ("process_id", &terminal.process_id),
+            ("pane_id", &terminal.pane_id),
+            ("terminal_id", &terminal.terminal_id),
+            ("kitty_listen_on", &terminal.kitty_listen_on),
         ] {
             if !value.is_empty() {
                 launch_context.insert(key.into(), serde_json::json!(value));
             }
         }
         for (key, value) in [
-            ("ZELLIJ_SESSION_NAME", &orphan.zellij_session_name),
-            ("HERDR_SOCKET_PATH", &orphan.herdr_socket_path),
-            ("WEZTERM_UNIX_SOCKET", &orphan.wezterm_unix_socket),
-            ("TMUX", &orphan.tmux),
+            ("ZELLIJ_SESSION_NAME", &terminal.zellij_session_name),
+            ("HERDR_SOCKET_PATH", &terminal.herdr_socket_path),
+            ("WEZTERM_UNIX_SOCKET", &terminal.wezterm_unix_socket),
+            ("TMUX", &terminal.tmux),
         ] {
             if value.is_empty() {
                 continue;
@@ -711,17 +454,17 @@ fn attach_runtime_state(
         }
         db.update_instance_pid_with_fields(instance_name, orphan.pid, &updates)
     })
-    .map_err(|e| format!("failed to attach runtime state to '{instance_name}': {e}"))?;
-    Ok(())
+    .with_context(|| format!("failed to attach runtime state to '{instance_name}'"))
 }
 
 /// Where a recovered agent resumes reading: the cursor saved when it was
 /// stopped, else the newest event. Never 0, which would deliver the whole
-/// broadcast backlog. After a reset event ids start over, so a saved cursor
-/// past the newest event is stale and would hide new messages.
-fn recovered_cursor(db: &crate::db::HcomDb, orphan: &OrphanProcess, name: &str) -> i64 {
+/// broadcast backlog. Event ids start over when the database had to be
+/// replaced, so a saved cursor past the newest event is stale and would hide
+/// new messages.
+fn recovered_cursor(db: &HcomDb, orphan: &TrackedProcess, name: &str) -> i64 {
     // Another agent may have used the name since. Either id is enough: the
-    // session in the pidfile can be older than the one the agent stopped with.
+    // tracked session can be older than the one the agent stopped with.
     let is_ours = |snapshot: &serde_json::Value| {
         let pid = snapshot["pid"].as_i64();
         let session = snapshot["session_id"].as_str().unwrap_or("");
@@ -738,70 +481,46 @@ fn recovered_cursor(db: &crate::db::HcomDb, orphan: &OrphanProcess, name: &str) 
         .unwrap_or(newest)
 }
 
-/// Re-register a single orphan into the DB.
+/// Re-register an orphan as `instance_name`, and stop tracking it.
 ///
-/// Creates instance row, sets PID/directory, creates process/session bindings,
-/// and sets status to listening so the PTY delivery gate can inject messages.
-/// Does NOT log events, print output, or remove from pidtrack — caller handles those.
-///
-/// Returns `Err` if the critical instance INSERT fails. Caller must leave the
-/// pidtrack entry intact on failure so recovery can be retried later.
-pub fn recover_single_orphan_to_db(
-    db: &crate::db::HcomDb,
-    orphan: &OrphanProcess,
-    instance_name: &str,
-) -> Result<(), String> {
+/// Creates the instance row and its bindings, sets PID and directory, and sets
+/// the status to listening so the PTY delivery gate can inject messages. Logs
+/// no event. On an error nothing changed, so recovery can be retried later.
+pub fn recover_orphan(db: &HcomDb, orphan: &TrackedProcess, instance_name: &str) -> Result<()> {
     use crate::shared::constants::ST_LISTENING;
 
     let now = crate::shared::time::now_epoch_i64();
     let cursor = recovered_cursor(db, orphan, instance_name);
 
-    db.conn()
-        .execute_batch("SAVEPOINT hcom_recover_orphan")
-        .map_err(|e| format!("failed to begin orphan recovery: {e}"))?;
-    let recovery = (|| -> Result<(), String> {
-        // Create instance row — this is the critical step; fail = abort recovery
+    db.with_write_scope(|| {
         db.conn()
             .execute(
                 "INSERT OR IGNORE INTO instances (name, tool, status, status_context, created_at, last_event_id) VALUES (?1, ?2, 'inactive', 'new', ?3, ?4)",
-                rusqlite::params![instance_name, orphan.tool, now, cursor],
+                params![instance_name, orphan.tool, now, cursor],
             )
-            .map_err(|e| format!("failed to insert instance '{}': {}", instance_name, e))?;
+            .with_context(|| format!("failed to insert instance '{instance_name}'"))?;
 
+        let mut updates = Map::new();
         if !orphan.directory.is_empty() {
-            let mut updates = serde_json::Map::new();
-            updates.insert("directory".into(), serde_json::json!(orphan.directory));
-            db.update_instance_fields(instance_name, &updates)
-                .map_err(|e| format!("failed to set orphan directory: {e}"))?;
+            updates.insert("directory".into(), json!(orphan.directory));
         }
-
-        // Create process binding
-        if !orphan.process_id.is_empty() {
-            db.set_process_binding(&orphan.process_id, &orphan.session_id, instance_name)
-                .map_err(|e| format!("failed to set process binding: {}", e))?;
+        let process_id = &orphan.terminal.process_id;
+        if !process_id.is_empty() {
+            db.set_process_binding(process_id, &orphan.session_id, instance_name)
+                .context("failed to set process binding")?;
         }
-
-        // Create session binding
         if !orphan.session_id.is_empty() {
             db.rebind_session(&orphan.session_id, instance_name)
-                .map_err(|e| format!("failed to rebind session: {}", e))?;
-            let mut sid_update = serde_json::Map::new();
-            sid_update.insert("session_id".into(), serde_json::json!(orphan.session_id));
-            db.update_instance_fields(instance_name, &sid_update)
-                .map_err(|e| format!("failed to set orphan session id: {e}"))?;
+                .context("failed to rebind session")?;
+            updates.insert("session_id".into(), json!(orphan.session_id));
         }
-
-        attach_runtime_state(db, orphan, instance_name)
-    })();
-
-    if let Err(error) = recovery {
-        let _ = db.conn().execute_batch("ROLLBACK TO hcom_recover_orphan");
-        let _ = db.conn().execute_batch("RELEASE hcom_recover_orphan");
-        return Err(error);
-    }
-    db.conn()
-        .execute_batch("RELEASE hcom_recover_orphan")
-        .map_err(|e| format!("failed to commit orphan recovery: {e}"))?;
+        if !updates.is_empty() {
+            db.update_instance_fields(instance_name, &updates)
+                .context("failed to set directory and session")?;
+        }
+        attach_runtime_state(db, orphan, instance_name)?;
+        forget(db, orphan)
+    })?;
 
     // Set listening so PTY delivery gate allows message injection.
     lifecycle::set_status(
@@ -818,67 +537,160 @@ pub fn recover_single_orphan_to_db(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
 
-    fn make_temp_dir() -> tempfile::TempDir {
+    fn test_db() -> (tempfile::TempDir, HcomDb) {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".tmp")).unwrap();
-        dir
+        let db = HcomDb::open_at(&dir.path().join("hcom.db")).unwrap();
+        (dir, db)
     }
 
-    fn read_raw(dir: &Path) -> HashMap<String, PidEntry> {
-        load(dir).unwrap()
-    }
-
-    /// A pidfile with one entry for this test's own, live process.
-    fn track_self(dir: &Path, pid_identity: &str, pid_namespace: &str) -> u32 {
-        let pid = std::process::id();
-        let entry = PidEntry {
+    fn process(pid: u32, name: &str) -> TrackedProcess {
+        TrackedProcess {
+            pid,
             tool: "claude".into(),
-            names: vec!["luna".into()],
+            names: vec![name.into()],
+            ..Default::default()
+        }
+    }
+
+    /// An entry for this test's own, live process.
+    fn own_process(pid_identity: &str, pid_namespace: &str) -> TrackedProcess {
+        TrackedProcess {
             pid_identity: pid_identity.into(),
             pid_namespace: pid_namespace.into(),
-            ..Default::default()
-        };
-        edit_pidfile(dir, |data| data.insert(pid.to_string(), entry));
-        pid
+            ..process(std::process::id(), "luna")
+        }
+    }
+
+    fn tracked(db: &HcomDb) -> Vec<TrackedProcess> {
+        load(db.conn()).unwrap()
     }
 
     #[test]
-    fn a_reused_pid_is_pruned_not_listed() {
-        let dir = make_temp_dir();
-        track_self(dir.path(), "some-other-process", "");
-        assert!(read_running(dir.path()).unwrap().is_empty());
-        assert!(get_orphan_processes(dir.path(), None).is_empty());
-        assert!(read_raw(dir.path()).is_empty());
+    fn everything_known_is_stored_and_nothing_else() {
+        let (_dir, db) = test_db();
+        let full = TrackedProcess {
+            launched_at: 1.5,
+            directory: "/tmp".into(),
+            terminal: TerminalInfo {
+                preset_name: "kitty".into(),
+                pane_id: "pane-1".into(),
+                process_id: "proc-1".into(),
+                kitty_listen_on: "/tmp/kitty.sock".into(),
+                terminal_id: "term-1".into(),
+                zellij_session_name: "wise-kangaroo".into(),
+                herdr_socket_path: "/run/herdr/sessions/work/herdr.sock".into(),
+                wezterm_unix_socket: "/run/wezterm".into(),
+                tmux: "/tmp/tmux-1000/default,4242,0".into(),
+            },
+            session_id: "sess-1".into(),
+            notify_port: 8080,
+            inject_port: 8081,
+            tag: "red".into(),
+            pid_identity: "identity".into(),
+            pid_namespace: "pid:[1]".into(),
+            ..process(12345, "luna")
+        };
+        track(&db, &full).unwrap();
+        assert_eq!(tracked(&db), vec![full.clone()]);
+
+        // Knowing less later loses nothing.
+        track(&db, &process(12345, "luna")).unwrap();
+        assert_eq!(tracked(&db), vec![full]);
+
+        track(&db, &process(777, "nova")).unwrap();
+        let data: String = db
+            .conn()
+            .query_row("SELECT data FROM processes WHERE pid = 777", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(data, r#"{"names":["nova"],"tool":"claude"}"#);
+    }
+
+    #[test]
+    fn tracking_again_updates_and_moves_the_name_last() {
+        let (_dir, db) = test_db();
+        // This PID isn't running, but nothing says it was reused either.
+        for (name, session, launched_at) in
+            [("luna", "s1", 1.0), ("nova", "s2", 2.0), ("luna", "", 3.0)]
+        {
+            let entry = TrackedProcess {
+                session_id: session.into(),
+                launched_at,
+                ..process(12345, name)
+            };
+            track(&db, &entry).unwrap();
+        }
+        let entry = &tracked(&db)[0];
+        assert_eq!(entry.names, vec!["nova", "luna"]);
+        assert_eq!(entry.session_id, "s2");
+        assert_eq!(entry.launched_at, 1.0);
+    }
+
+    #[test]
+    fn a_dead_or_reused_pid_is_forgotten_not_listed() {
+        let (_dir, db) = test_db();
+        track(&db, &own_process("some-other-process", "")).unwrap();
+        track(&db, &process(99_999_999, "dead")).unwrap();
+        assert!(unowned_orphans(db.conn()).unwrap().is_empty());
+        assert_eq!(tracked(&db).len(), 2, "displaying forgets nothing");
+        assert!(orphans(&db).is_empty());
+        assert!(tracked(&db).is_empty());
     }
 
     #[test]
     fn a_matching_or_unknown_identity_is_listed() {
-        let own = crate::sys::process::identity(std::process::id()).unwrap();
-        for identity in [own.as_str(), ""] {
-            let dir = make_temp_dir();
-            let pid = track_self(dir.path(), identity, "");
-            assert_eq!(read_running(dir.path()).unwrap().len(), 1);
-            let orphans = get_orphan_processes(dir.path(), None);
-            assert_eq!(orphans.len(), 1, "identity {identity:?}");
-            assert_eq!(orphans[0].pid, pid);
+        let own = own_process("", "").observed();
+        assert!(!own.pid_identity.is_empty());
+        for entry in [own, own_process("", "")] {
+            let (_dir, db) = test_db();
+            track(&db, &entry).unwrap();
+            assert_eq!(unowned_orphans(db.conn()).unwrap().len(), 1);
+            let orphans = orphans(&db);
+            assert_eq!(orphans, vec![entry]);
             assert!(!orphans[0].pid_reused());
+        }
+    }
+
+    #[test]
+    fn a_process_with_a_live_row_is_no_orphan() {
+        for (origin, listed) in [("", false), ("other-device", true)] {
+            let (_dir, db) = test_db();
+            db.conn()
+                .execute(
+                    "INSERT INTO instances (name, pid, origin_device_id, created_at)
+                     VALUES ('luna', ?1, ?2, 1)",
+                    params![std::process::id(), origin],
+                )
+                .unwrap();
+            track(&db, &own_process("", "")).unwrap();
+            assert_eq!(!unowned_orphans(db.conn()).unwrap().is_empty(), listed);
+            assert_eq!(!orphans(&db).is_empty(), listed);
+            assert_eq!(!tracked(&db).is_empty(), listed);
         }
     }
 
     #[test]
     fn an_entry_from_another_namespace_is_kept_but_not_offered() {
         // Its number names some unrelated process here, dead or alive.
-        let dir = make_temp_dir();
-        track_self(dir.path(), "their-process", "pid:[1]");
-        assert!(read_running(dir.path()).unwrap().is_empty());
-        assert!(get_orphan_processes(dir.path(), None).is_empty());
-        assert_eq!(read_raw(dir.path()).len(), 1);
+        let (_dir, db) = test_db();
+        track(&db, &own_process("their-process", "pid:[1]")).unwrap();
+        assert!(unowned_orphans(db.conn()).unwrap().is_empty());
+        assert!(orphans(&db).is_empty());
+        assert_eq!(tracked(&db).len(), 1);
+
+        // Nor does tracking our process with that number replace it.
+        let own = TrackedProcess {
+            pid_namespace: "pid:[2]".into(),
+            ..own_process("ours", "")
+        };
+        track(&db, &own).unwrap();
+        assert_eq!(tracked(&db).len(), 2);
     }
 
     #[test]
-    fn tracking_a_running_agent_compares_it_with_the_recorded_one() {
+    fn tracking_compares_the_process_with_the_recorded_one() {
         let own = crate::sys::process::identity(std::process::id()).unwrap();
         // (recorded identity and namespace, incoming ones, same process)
         for (recorded, incoming, same) in [
@@ -886,326 +698,99 @@ mod tests {
             (("theirs", "pid:[1]"), ("theirs", "pid:[1]"), true),
             (("theirs", "pid:[1]"), ("", ""), true),
             (("theirs", "pid:[1]"), ("other", "pid:[1]"), false),
-            (("theirs", "pid:[1]"), ("theirs", "pid:[2]"), false),
             ((own.as_str(), ""), ("", ""), true),
             (("gone", ""), ("", ""), false),
             (("", ""), (own.as_str(), ""), true),
         ] {
-            let dir = make_temp_dir();
-            let pid = track_self(dir.path(), recorded.0, recorded.1);
-            edit_pidfile(dir.path(), |data| {
-                data.get_mut(&pid.to_string()).unwrap().pane_id = "pane-1".into();
-            });
-            let new = PidEntry {
-                names: vec!["nova".into()],
-                pid_identity: incoming.0.into(),
-                pid_namespace: incoming.1.into(),
-                ..Default::default()
-            };
-            track_running(dir.path(), vec![(pid, new)]);
-            let entry = &read_raw(dir.path())[&pid.to_string()];
+            let (_dir, db) = test_db();
+            let mut entry = own_process(recorded.0, recorded.1);
+            entry.terminal.pane_id = "pane-1".into();
+            track(&db, &entry).unwrap();
+            track(&db, &own_process(incoming.0, incoming.1)).unwrap();
+            let entries = tracked(&db);
+            assert_eq!(entries.len(), 1, "{recorded:?} {incoming:?}");
             let expected = if same { "pane-1" } else { "" };
-            assert_eq!(entry.pane_id, expected, "{recorded:?} {incoming:?}");
-        }
-    }
-
-    #[test]
-    fn recording_a_reused_pid_starts_a_fresh_entry() {
-        let dir = make_temp_dir();
-        let pid = track_self(dir.path(), "some-other-process", "");
-        record_pid(&rec(dir.path(), pid, "codex", "nova"));
-        let data = read_raw(dir.path());
-        let entry = &data[&pid.to_string()];
-        assert_eq!(entry.names, vec!["nova"]);
-        assert_eq!(entry.tool, "codex");
-        assert_eq!(
-            Some(entry.pid_identity.clone()),
-            crate::sys::process::identity(pid)
-        );
-    }
-
-    #[test]
-    fn a_damaged_pidfile_is_moved_aside() {
-        let dir = make_temp_dir();
-        for damaged in [&b"{\"123\": {\"tool\""[..], b"\xff\xfe"] {
-            std::fs::write(pidfile_path(dir.path()), damaged).unwrap();
-            record_pid(&rec(dir.path(), 12345, "claude", "luna"));
-            assert_eq!(read_raw(dir.path()).len(), 1);
-            let aside = with_suffix(&pidfile_path(dir.path()), ".corrupt");
-            assert_eq!(std::fs::read(aside).unwrap(), damaged);
+            assert_eq!(
+                entries[0].terminal.pane_id, expected,
+                "{recorded:?} {incoming:?}"
+            );
         }
     }
 
     #[test]
     fn concurrent_records_are_all_kept() {
-        let dir = make_temp_dir();
+        let (dir, _db) = test_db();
         std::thread::scope(|scope| {
             for i in 0..8u32 {
-                let dir = dir.path();
+                let path = dir.path().join("hcom.db");
                 scope.spawn(move || {
-                    record_pid(&rec(dir, 90_000_000 + i, "claude", "luna"));
+                    let db = HcomDb::open_at(&path).unwrap();
+                    track(&db, &process(90_000_000 + i, "luna")).unwrap();
                 });
             }
         });
-        assert_eq!(read_raw(dir.path()).len(), 8);
-    }
-
-    fn rec<'a>(dir: &'a Path, pid: u32, tool: &'a str, name: &'a str) -> PidRecord<'a> {
-        PidRecord::new(dir, pid, tool, name, "/tmp")
+        assert_eq!(tracked(&_db).len(), 8);
     }
 
     #[test]
-    fn test_record_and_read() {
-        let dir = make_temp_dir();
-        record_pid(&PidRecord {
-            hcom_dir: dir.path(),
-            pid: 12345,
-            tool: "claude",
-            name: "luna",
-            directory: "/tmp",
-            process_id: "pid-1",
-            terminal_preset: "kitty",
-            pane_id: "pane-1",
-            terminal_id: "term-1",
-            kitty_listen_on: "/tmp/kitty.sock",
-            zellij_session_name: "wise-kangaroo",
-            herdr_socket_path: "/run/herdr/sessions/work/herdr.sock",
-            wezterm_unix_socket: "",
-            tmux: "/tmp/tmux-1000/default,4242,0",
-            session_id: "sess-1",
-            notify_port: 8080,
-            inject_port: 8081,
-            tag: "test-tag",
-        });
-
-        let data = read_raw(dir.path());
-        assert_eq!(data.len(), 1);
-        let entry = data.get("12345").unwrap();
-        assert_eq!(entry.tool, "claude");
-        assert_eq!(entry.names, vec!["luna"]);
-        assert_eq!(entry.process_id, "pid-1");
-        assert_eq!(entry.terminal_preset, "kitty");
-        assert_eq!(entry.pane_id, "pane-1");
-        assert_eq!(entry.terminal_id, "term-1");
-        assert_eq!(entry.kitty_listen_on, "/tmp/kitty.sock");
-        assert_eq!(entry.zellij_session_name, "wise-kangaroo");
-        assert_eq!(
-            entry.herdr_socket_path,
-            "/run/herdr/sessions/work/herdr.sock"
-        );
-        assert_eq!(entry.session_id, "sess-1");
-        assert_eq!(entry.notify_port, 8080);
-        assert_eq!(entry.inject_port, 8081);
-
-        // An orphan closes its pane on the herdr server that owns it.
-        let orphan = OrphanProcess::from((12345, entry));
-        let info = orphan.terminal_info();
-        assert_eq!(info.preset_name, "kitty");
-        assert_eq!(info.pane_id, "pane-1");
-        assert_eq!(
-            info.herdr_socket_path,
-            "/run/herdr/sessions/work/herdr.sock"
-        );
-        assert_eq!(info.tmux, "/tmp/tmux-1000/default,4242,0");
-    }
-
-    #[test]
-    fn test_record_appends_name() {
-        let dir = make_temp_dir();
-        record_pid(&rec(dir.path(), 12345, "claude", "luna"));
-        record_pid(&rec(dir.path(), 12345, "claude", "nova"));
-
-        let data = read_raw(dir.path());
-        let entry = data.get("12345").unwrap();
+    fn a_file_from_an_older_version_is_imported_whenever_it_appears() {
+        let (dir, _db) = test_db();
+        let path = dir.path().join(LEGACY_FILE);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let open = || HcomDb::open_at(&dir.path().join("hcom.db")).unwrap();
+        for (name, pane) in [("luna", "pane-1"), ("nova", "")] {
+            // As written by 0.7.32.
+            let entry = json!({"12345": {
+                "tool": "claude", "names": [name], "launched_at": 1.0, "directory": "/tmp",
+                "process_id": "proc-1", "terminal_preset": "kitty", "pane_id": pane,
+                "notify_port": 8080,
+            }});
+            std::fs::write(&path, entry.to_string()).unwrap();
+            open();
+            assert!(!path.exists());
+        }
+        let entry = &tracked(&open())[0];
+        assert_eq!(entry.pid, 12345);
         assert_eq!(entry.names, vec!["luna", "nova"]);
-    }
-
-    #[test]
-    fn test_record_fills_empty_fields() {
-        let dir = make_temp_dir();
-        record_pid(&rec(dir.path(), 12345, "claude", "luna"));
-        record_pid(&PidRecord {
-            process_id: "pid-1",
-            terminal_preset: "kitty",
-            zellij_session_name: "wise-kangaroo",
-            notify_port: 8080,
-            ..rec(dir.path(), 12345, "claude", "luna")
-        });
-
-        let data = read_raw(dir.path());
-        let entry = data.get("12345").unwrap();
-        assert_eq!(entry.process_id, "pid-1");
-        assert_eq!(entry.terminal_preset, "kitty");
-        assert_eq!(entry.zellij_session_name, "wise-kangaroo");
+        assert_eq!(entry.terminal.preset_name, "kitty");
+        assert_eq!(entry.terminal.pane_id, "pane-1");
+        assert_eq!(entry.terminal.process_id, "proc-1");
         assert_eq!(entry.notify_port, 8080);
     }
 
     #[test]
-    fn test_record_does_not_overwrite_existing_fields() {
-        let dir = make_temp_dir();
-        record_pid(&PidRecord {
-            process_id: "pid-1",
-            terminal_preset: "kitty",
-            ..rec(dir.path(), 12345, "claude", "luna")
-        });
-        record_pid(&PidRecord {
-            process_id: "pid-2",
-            terminal_preset: "wezterm",
-            ..rec(dir.path(), 12345, "claude", "luna")
-        });
-
-        let data = read_raw(dir.path());
-        let entry = data.get("12345").unwrap();
-        assert_eq!(entry.process_id, "pid-1");
-        assert_eq!(entry.terminal_preset, "kitty");
+    fn a_damaged_file_from_an_older_version_is_moved_aside() {
+        let (dir, db) = test_db();
+        let path = dir.path().join(LEGACY_FILE);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for damaged in [&b"{\"123\": {\"tool\""[..], b"\xff\xfe"] {
+            std::fs::write(&path, damaged).unwrap();
+            import_legacy_file(&db);
+            assert!(!path.exists());
+            let aside = path.with_extension("json.corrupt");
+            assert_eq!(std::fs::read(aside).unwrap(), damaged);
+        }
+        assert!(tracked(&db).is_empty());
     }
 
     #[test]
-    fn test_remove_pid() {
-        let dir = make_temp_dir();
-        record_pid(&rec(dir.path(), 12345, "claude", "luna"));
-        record_pid(&rec(dir.path(), 67890, "gemini", "nova"));
+    fn a_failed_recovery_changes_nothing() {
+        let (_dir, db) = test_db();
+        let mut orphan = process(u32::MAX, "luna");
+        orphan.terminal.process_id = "proc-retry".into();
+        orphan.session_id = "sess-retry".into();
+        track(&db, &orphan).unwrap();
 
-        remove_pid(dir.path(), 12345);
-        let data = read_raw(dir.path());
-        assert_eq!(data.len(), 1);
-        assert!(data.contains_key("67890"));
-        assert!(!data.contains_key("12345"));
-    }
-
-    #[test]
-    fn test_remove_nonexistent_pid() {
-        let dir = make_temp_dir();
-        record_pid(&rec(dir.path(), 12345, "claude", "luna"));
-        remove_pid(dir.path(), 99999);
-        let data = read_raw(dir.path());
-        assert_eq!(data.len(), 1);
-    }
-
-    #[test]
-    fn test_orphan_prunes_dead_pids() {
-        let dir = make_temp_dir();
-        record_pid(&rec(dir.path(), 99999999, "claude", "dead"));
-
-        let orphans = get_orphan_processes(dir.path(), None);
-        let data = read_raw(dir.path());
-        assert!(!data.contains_key("99999999"));
-        assert!(orphans.iter().all(|o| o.pid != 99999999));
-    }
-
-    #[test]
-    fn test_orphan_active_pids_pruned() {
-        let dir = make_temp_dir();
-        let our_pid = std::process::id();
-        record_pid(&rec(dir.path(), our_pid, "claude", "luna"));
-
-        let mut active = HashSet::new();
-        active.insert(our_pid);
-
-        let orphans = get_orphan_processes(dir.path(), Some(&active));
-        // Our PID is active — should be filtered from results AND pruned from file
-        assert!(orphans.is_empty());
-        let data = read_raw(dir.path());
-        assert!(!data.contains_key(&our_pid.to_string()));
-    }
-
-    #[test]
-    fn test_empty_pidfile() {
-        let dir = make_temp_dir();
-        let orphans = get_orphan_processes(dir.path(), None);
-        assert!(orphans.is_empty());
-    }
-
-    #[test]
-    fn test_is_alive_current_process() {
-        assert!(is_alive(std::process::id()));
-    }
-
-    #[test]
-    fn test_is_alive_dead_process() {
-        assert!(!is_alive(99999999));
-    }
-
-    #[test]
-    fn test_recover_single_orphan_returns_error_on_db_failure() {
-        // DB without init_db → no instances table → INSERT fails
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("test.db");
-        let db = crate::db::HcomDb::open_raw(&db_path).unwrap();
-        // Deliberately NOT calling db.init_db()
-
-        let orphan = OrphanProcess {
-            pid: std::process::id(),
-            tool: "claude".into(),
-            names: vec!["luna".into()],
-            directory: "/tmp".into(),
-            process_id: "pid-1".into(),
-            terminal_preset: String::new(),
-            pane_id: String::new(),
-            terminal_id: String::new(),
-            kitty_listen_on: String::new(),
-            zellij_session_name: String::new(),
-            herdr_socket_path: String::new(),
-            wezterm_unix_socket: String::new(),
-            tmux: String::new(),
-            session_id: String::new(),
-            notify_port: 0,
-            inject_port: 0,
-            tag: String::new(),
-            pid_identity: String::new(),
-        };
-
-        let result = recover_single_orphan_to_db(&db, &orphan, "luna");
-        assert!(
-            result.is_err(),
-            "expected error when DB has no instances table"
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn test_recover_single_orphan_rolls_back_partial_registration() {
-        let (_dir, _hcom_dir, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
-        let db = crate::db::HcomDb::open().unwrap();
-        let orphan = OrphanProcess {
-            pid: u32::MAX,
-            tool: "claude".into(),
-            names: vec!["luna".into()],
-            directory: "/tmp".into(),
-            process_id: "proc-retry".into(),
-            terminal_preset: String::new(),
-            pane_id: String::new(),
-            terminal_id: String::new(),
-            kitty_listen_on: String::new(),
-            zellij_session_name: String::new(),
-            herdr_socket_path: String::new(),
-            wezterm_unix_socket: String::new(),
-            tmux: String::new(),
-            session_id: "sess-retry".into(),
-            notify_port: 0,
-            inject_port: 0,
-            tag: String::new(),
-            pid_identity: String::new(),
-        };
-
-        let result = recover_single_orphan_to_db(&db, &orphan, "luna");
+        let result = recover_orphan(&db, &orphan, "luna");
         assert!(result.is_err(), "unobservable PID must fail recovery");
-        assert!(
-            db.get_instance_full("luna").unwrap().is_none(),
-            "failed recovery must not strand an inactive row"
-        );
-        assert_eq!(
-            db.get_process_binding("proc-retry").unwrap(),
-            None,
-            "failed recovery must roll back process ownership"
-        );
+        assert!(db.get_instance_full("luna").unwrap().is_none());
+        assert_eq!(db.get_process_binding("proc-retry").unwrap(), None);
+        assert_eq!(tracked(&db), vec![orphan], "still there for a retry");
     }
 
     #[test]
-    #[serial_test::serial]
-    fn test_owning_instance_ignores_rows_with_their_own_process() {
-        let (_dir, _hcom_dir, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
-        let db = crate::db::HcomDb::open().unwrap();
+    fn a_row_with_its_own_process_owns_no_other() {
+        let (_dir, db) = test_db();
         db.conn()
             .execute(
                 "INSERT INTO instances (name, session_id, pid, tool, status, created_at)

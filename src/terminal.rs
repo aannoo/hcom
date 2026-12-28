@@ -169,8 +169,10 @@ fn tmux_pane_on_server(tmux_bin: &str, tmux: &str, pane_id: &str) -> bool {
 }
 
 /// Terminal info resolved for an instance.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct TerminalInfo {
+    #[serde(rename = "terminal_preset")]
     pub preset_name: String,
     pub pane_id: String,
     pub process_id: String,

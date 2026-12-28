@@ -104,9 +104,6 @@ pub(crate) fn reset_config() -> i32 {
 }
 
 pub(crate) fn clear_full_reset_artifacts() {
-    let pidtrack = hcom_dir().join(".tmp").join("launched_pids.json");
-    let _ = fs::remove_file(pidtrack);
-
     let device_id_file = hcom_dir().join(".tmp").join("device_id");
     let _ = fs::remove_file(&device_id_file);
 
