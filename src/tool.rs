@@ -160,11 +160,6 @@ impl Tool {
     pub(crate) fn hook_installer(&self) -> Option<HookInstaller> {
         use crate::hooks::{antigravity, cursor, gemini, hermes, kimi, vibe};
         Some(match self {
-            Tool::Genie => HookInstaller {
-                verify: |_| crate::hooks::genie::installed(),
-                setup: |_| crate::hooks::genie::setup().map_err(|e| format!("{e:#}")),
-                settings_path: crate::hooks::genie::settings_path,
-            },
             Tool::Gemini => HookInstaller {
                 verify: gemini::verify_gemini_hooks_installed,
                 setup: |p| gemini::try_setup_gemini_hooks(p).map_err(|e| e.to_string()),

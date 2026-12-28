@@ -1941,7 +1941,6 @@ pub fn launch(db: &HcomDb, mut params: LaunchParams) -> Result<LaunchResult> {
             }
             None
         }
-        None if normalized.tool() == Tool::Genie => None,
         None => {
             ensure_hooks_installed(&normalized, hcom_config.auto_approve)?;
             None

@@ -2007,6 +2007,15 @@ fn build_adopt_plan(
             .get_or_insert_with(Default::default)
             .insert("VIBE_HOME".to_string(), home.to_string_lossy().into_owned());
     }
+    // Same for a relative GENIE_HOME.
+    if tool == Tool::Genie
+        && let Ok(home) = std::path::absolute(crate::hooks::genie::home())
+    {
+        plan.launch.env.get_or_insert_with(Default::default).insert(
+            "GENIE_HOME".to_string(),
+            home.to_string_lossy().into_owned(),
+        );
+    }
     Ok(plan)
 }
 

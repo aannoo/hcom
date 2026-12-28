@@ -354,6 +354,14 @@ const CODEX_HOOKS: &[&str] = &[
     "codex-interrupt",
 ];
 
+const GENIE_HOOKS: &[&str] = &[
+    "genie-sessionstart",
+    "genie-userpromptsubmit",
+    "genie-pretooluse",
+    "genie-posttooluse",
+    "genie-stop",
+];
+
 const OPENCODE_HOOKS: &[&str] = &[
     "opencode-start",
     "opencode-standby",
@@ -1779,8 +1787,8 @@ pub static GENIE: IntegrationSpec = IntegrationSpec {
     instance_state_env: &[],
     detection: DetectionSpec::NONE,
     hooks: HooksSpec {
-        names: CODEX_HOOKS,
-        shared_hooks_with: Some(Tool::Codex),
+        names: GENIE_HOOKS,
+        shared_hooks_with: None,
         invocation: HookInvocation::JsonStdin,
     },
     launch: LaunchSpec {
@@ -2928,6 +2936,7 @@ mod tests {
             let expected_per_run = match spec.tool {
                 Tool::Claude
                 | Tool::Codex
+                | Tool::Genie
                 | Tool::OpenCode
                 | Tool::Kilo
                 | Tool::Pi
@@ -2935,8 +2944,7 @@ mod tests {
                 | Tool::Copilot
                 | Tool::Qoder
                 | Tool::Grok => true,
-                Tool::Genie
-                | Tool::Gemini
+                Tool::Gemini
                 | Tool::Antigravity
                 | Tool::Cursor
                 | Tool::Kimi

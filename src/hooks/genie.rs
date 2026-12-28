@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use super::runtime::{LaunchCtx, insert_before_separator, take_flag_values};
-use crate::tool::Tool;
+use super::runtime::{
+    LaunchCtx, PerRunAdapter, RuntimeInjection, insert_before_separator, take_flag_values,
+};
 
 const HEADER: &str = "# Managed by hcom; remove with hcom hooks remove genie.\n";
 
@@ -21,9 +22,32 @@ pub fn home() -> PathBuf {
         .unwrap_or_else(|| crate::runtime_env::tool_home().join(".genie"))
 }
 
-pub fn settings_path() -> PathBuf {
-    home().join("hcom.config.toml")
+/// The home of the Genie process that fired a hook, which `--env` may have set.
+pub fn home_for_hook(ctx: &crate::shared::context::HcomContext) -> PathBuf {
+    match ctx.raw_env.get("GENIE_HOME").filter(|s| !s.is_empty()) {
+        Some(value) => ctx.cwd.join(value),
+        None => home(),
+    }
 }
+
+/// Genie only reads layers from its own home, and the layer carries the bootstrap, so the
+/// launcher writes it with [`launch_args`] once the agent has its name.
+pub static PER_RUN: PerRunAdapter = PerRunAdapter {
+    prepare: |ctx| {
+        let errors = validate_args(&ctx.args);
+        if !errors.is_empty() {
+            bail!("{}", errors.join("\n"));
+        }
+        Ok(RuntimeInjection {
+            args: ctx.args.clone(),
+            env: Vec::new(),
+        })
+    },
+    cleanup_legacy: |_| Ok(()),
+    ensure_permissions: None,
+    managed_value_flags: &[],
+    strip_legacy_args: None,
+};
 
 fn read_table(path: &Path) -> Result<toml::Table> {
     match std::fs::read_to_string(path) {
@@ -129,7 +153,7 @@ pub fn launch_args(
         merge(&mut layer, read_table(&path)?, false)?;
     }
     add_hcom_writable_root(&mut layer, &base, &root)?;
-    let expected = super::codex::build_expected_hook_json();
+    let expected = super::codex::hook_json_for("genie");
     let mut expected: toml::Table = toml::from_str(&toml::to_string(&expected)?)?;
     // Interrupt was added after Genie's measured hook surface.
     expected
@@ -178,14 +202,8 @@ pub fn launch_args(
     }
     let text = format!("{HEADER}{}", toml::to_string(&layer)?);
     // Per-content names avoid one concurrent launch replacing another's identity.
-    let name = if bootstrap.is_empty() && system_prompt.is_none() && profile.is_none() {
-        "hcom".to_string()
-    } else {
-        format!(
-            "hcom-{}",
-            super::runtime::content_digest(&[("config.toml", text.as_bytes())])
-        )
-    };
+    let digest = super::runtime::content_digest(&[("config.toml", text.as_bytes())]);
+    let name = format!("hcom-{digest}");
     let path = root.join(format!("{name}.config.toml"));
     match std::fs::read_to_string(&path) {
         Ok(old) if old == text => {}
@@ -240,17 +258,10 @@ fn remove_old_launch_layers(root: &Path, keep: &Path) {
             .metadata()
             .and_then(|m| m.modified())
             .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > MAX_AGE));
-        if old && path != keep && path != root.join("hcom.config.toml") {
+        if old && path != keep {
             let _ = std::fs::remove_file(path);
         }
     }
-}
-
-pub fn setup() -> Result<()> {
-    let mut ctx = LaunchCtx::ambient(Tool::Genie, false);
-    ctx.env
-        .insert("GENIE_HOME".into(), home().to_string_lossy().into_owned());
-    launch_args(&ctx, "", None).map(|_| ())
 }
 
 fn owned_layers(root: &Path) -> Result<Vec<PathBuf>> {
@@ -273,10 +284,6 @@ fn owned_layers(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-pub fn installed() -> bool {
-    owned_layers(&home()).is_ok_and(|paths| !paths.is_empty())
-}
-
 pub fn remove() -> Result<bool> {
     remove_at(&home())
 }
@@ -292,9 +299,14 @@ fn remove_at(root: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hooks::test_helpers::{EnvVarGuard, isolated_test_env};
+    use crate::tool::Tool;
+    use serial_test::serial;
 
     #[test]
+    #[serial]
     fn genie_layer_preserves_profile_hooks_and_resume_fork() {
+        let (_dir, _hcom_dir, _home, _guard) = isolated_test_env();
         let tmp = tempfile::tempdir().unwrap();
         let base = "developer_instructions = 'User instructions'\n[sandbox_workspace_write]\nwritable_roots = ['shared']\n[hooks]\nStop = [{hooks = [{type = 'command', command = 'base-hook'}]}]\n";
         std::fs::write(tmp.path().join("config.toml"), base).unwrap();
@@ -324,7 +336,7 @@ mod tests {
             let text = std::fs::read_to_string(&path).unwrap();
             let table: toml::Table = toml::from_str(&text).unwrap();
             assert_eq!(table["hooks"]["Stop"].as_array().unwrap().len(), 2);
-            assert!(text.contains("user-hook") && text.contains("codex-stop"));
+            assert!(text.contains("user-hook") && text.contains("genie-stop"));
             // Genie runs the base config's own hooks itself.
             assert!(!text.contains("base-hook"));
             let roots = table["sandbox_workspace_write"]["writable_roots"]
@@ -355,7 +367,9 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn genie_rejects_unsafe_profile_names_and_config_overrides() {
+        let (_dir, _hcom_dir, _home, _guard) = isolated_test_env();
         let tmp = tempfile::tempdir().unwrap();
         for args in [
             vec!["-p", "../escape"],
@@ -381,7 +395,9 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn genie_default_home_and_remove_preserve_user_files() {
+        let (_dir, _hcom_dir, _home, _guard) = isolated_test_env();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join(".genie");
         let ctx = LaunchCtx {
@@ -392,8 +408,9 @@ mod tests {
             auto_approve: false,
         };
         let args = launch_args(&ctx, "", None).unwrap();
-        assert_eq!(&args[..2], &["-p", "hcom"]);
-        let path = root.join("hcom.config.toml");
+        assert_eq!(args[0], "-p");
+        assert!(args[1].starts_with("hcom-"));
+        let path = root.join(format!("{}.config.toml", args[1]));
         let table = read_table(&path).unwrap();
         for event in [
             "SessionStart",
@@ -406,7 +423,7 @@ mod tests {
                 table["hooks"][event][0]["hooks"][0]["command"]
                     .as_str()
                     .unwrap()
-                    .contains("codex-")
+                    .contains("genie-")
             );
         }
         assert!(table["hooks"].get("Interrupt").is_none());
@@ -440,12 +457,39 @@ mod tests {
         let kept = [
             write("hcom-new.config.toml", HEADER, 29),
             write("hcom-current.config.toml", HEADER, 31),
-            write("hcom.config.toml", HEADER, 31),
             write("hcom-user.config.toml", "# user file\n", 31),
         ];
         remove_old_launch_layers(tmp.path(), &kept[1]);
         assert!(!old.exists());
         assert!(kept.iter().all(|path| path.exists()));
+    }
+
+    #[test]
+    #[serial]
+    fn genie_custom_home_owns_its_hooks_and_transcripts() {
+        let (_dir, _hcom_dir, home, _guard) = isolated_test_env();
+        let custom = home.join("custom-genie");
+        let _env = EnvVarGuard::set("GENIE_HOME", &custom);
+        let rollout = custom.join("sessions/2026/12/28/rollout-time-id.jsonl");
+        assert_eq!(
+            crate::transcript::detect_tool_from_path(&rollout.to_string_lossy()),
+            Some(Tool::Genie)
+        );
+        let codex = home.join("other/sessions/rollout-time-id.jsonl");
+        assert_eq!(
+            crate::transcript::detect_tool_from_path(&codex.to_string_lossy()),
+            Some(Tool::Codex)
+        );
+        // The hook's own process env wins over hcom's configured default.
+        std::fs::write(
+            crate::paths::hcom_path(&["env"]),
+            "GENIE_HOME=/configured\n",
+        )
+        .unwrap();
+        let mut ctx = crate::shared::context::HcomContext::from_os();
+        ctx.raw_env
+            .insert("GENIE_HOME".into(), custom.to_string_lossy().into_owned());
+        assert_eq!(home_for_hook(&ctx), custom);
     }
 
     #[test]

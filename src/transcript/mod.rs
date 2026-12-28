@@ -366,7 +366,11 @@ pub fn detect_tool_from_path(path: &str) -> Option<Tool> {
     } else if lower.contains("/logs/session/unified/") && file_name == "meta.json" {
         // Vibe's unified session store; the session's meta.json stands for it.
         Some(Tool::Vibe)
-    } else if lower.contains("/.genie/sessions/") {
+    } else if lower.contains("/.genie/sessions/")
+        || (file_name.starts_with("rollout-")
+            && std::path::Path::new(path).starts_with(crate::hooks::genie::home().join("sessions")))
+    {
+        // Genie's files look like Codex's, so a custom GENIE_HOME goes by its location.
         Some(Tool::Genie)
     } else if lower.contains("/.codex/sessions/")
         || (file_name.starts_with("rollout-") && file_name.ends_with(".jsonl"))

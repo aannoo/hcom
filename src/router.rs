@@ -127,8 +127,12 @@ fn dispatch_hook_for_tool(tool: Tool, hook: &str, args: &[String]) -> (i32, Stri
             crate::hooks::gemini::dispatch_gemini_hook(hook),
             String::new(),
         ),
-        Tool::Codex | Tool::Genie => (
+        Tool::Codex => (
             crate::hooks::codex::dispatch_codex_hook_native(hook),
+            String::new(),
+        ),
+        Tool::Genie => (
+            crate::hooks::codex::dispatch_genie_hook_native(hook),
             String::new(),
         ),
         Tool::OpenCode => crate::hooks::opencode::dispatch_opencode_hook(hook, args),
