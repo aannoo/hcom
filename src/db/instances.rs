@@ -1605,14 +1605,6 @@ mod tests {
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn own_pid_namespace() -> String {
-        std::fs::read_link("/proc/self/ns/pid")
-            .expect("test needs a readable /proc/self/ns/pid")
-            .to_string_lossy()
-            .into_owned()
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn stored_launch_context(db: &HcomDb, name: &str) -> serde_json::Value {
         let launch_context: String = db
             .conn
@@ -1640,20 +1632,21 @@ mod tests {
                 [],
             )
             .unwrap();
-        let own = own_pid_namespace();
+        let own = "pid:[4026531836]";
+        let _forced = crate::sys::process::test_pid_namespace::force(own);
 
         db.update_instance_pid_with_identity("luna", 4242, Some("spawn-1"))
             .unwrap();
         let ctx = stored_launch_context(&db, "luna");
         assert_eq!(ctx["pid_identity"], "spawn-1");
-        assert_eq!(ctx["pid_namespace"], own.as_str());
+        assert_eq!(ctx["pid_namespace"], own);
         assert_eq!(ctx["pane_id"], "42");
 
         // The observing path (`observe_pid_identity`) records it as well.
         db.update_instance_pid("nova", std::process::id()).unwrap();
         let ctx = stored_launch_context(&db, "nova");
         assert!(ctx.get("pid_identity").is_some());
-        assert_eq!(ctx["pid_namespace"], own.as_str());
+        assert_eq!(ctx["pid_namespace"], own);
 
         cleanup_test_db(db_path);
     }

@@ -1355,14 +1355,14 @@ pub(crate) mod tests {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     const FOREIGN_PID_NAMESPACE: &str = "pid:[1]";
 
-    /// The PID namespace of this test process, as `readlink /proc/self/ns/pid`.
+    /// The PID namespace this test thread pretends to run in. Forced rather
+    /// than read, because some Android kernels have no `/proc/self/ns/pid`.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn own_pid_namespace() -> String {
-        let link = std::fs::read_link("/proc/self/ns/pid")
-            .expect("test needs a readable /proc/self/ns/pid");
-        let own = link.to_string_lossy().into_owned();
-        assert_ne!(own, FOREIGN_PID_NAMESPACE, "foreign fixture must differ");
-        own
+    const OWN_PID_NAMESPACE: &str = "pid:[4026531836]";
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn force_own_pid_namespace() -> crate::sys::process::test_pid_namespace::Forced {
+        crate::sys::process::test_pid_namespace::force(OWN_PID_NAMESPACE)
     }
 
     /// A fresh `active` row whose launch context records `pid_identity` and,
@@ -1493,8 +1493,14 @@ pub(crate) mod tests {
     fn test_reap_stops_dead_pid_recorded_in_own_pid_namespace() {
         let _guard = wake_test_guard();
         let (db, path) = setup_test_db();
-        let own = own_pid_namespace();
-        insert_with_pid_namespace(&db, "exited", DEAD_PID, "exited-process", Some(&own));
+        let _own = force_own_pid_namespace();
+        insert_with_pid_namespace(
+            &db,
+            "exited",
+            DEAD_PID,
+            "exited-process",
+            Some(OWN_PID_NAMESPACE),
+        );
         let row = db.get_instance_full("exited").unwrap().unwrap();
 
         assert_eq!(reap_if_process_gone(&db, &row), TrackedProcess::Reaped);
@@ -1532,7 +1538,7 @@ pub(crate) mod tests {
     fn test_throttled_sweep_spares_row_from_foreign_pid_namespace() {
         let _guard = wake_test_guard();
         let (db, path) = setup_test_db();
-        let own = own_pid_namespace();
+        let _own = force_own_pid_namespace();
         insert_with_pid_namespace(
             &db,
             "host-agent",
@@ -1540,7 +1546,13 @@ pub(crate) mod tests {
             "linux:host-boot:12345",
             Some(FOREIGN_PID_NAMESPACE),
         );
-        insert_with_pid_namespace(&db, "exited", DEAD_PID, "exited-process", Some(&own));
+        insert_with_pid_namespace(
+            &db,
+            "exited",
+            DEAD_PID,
+            "exited-process",
+            Some(OWN_PID_NAMESPACE),
+        );
 
         assert_eq!(reap_dead_processes_throttled(&db), 1);
         assert!(instance_exists(&db, "host-agent"), "foreign row kept");
@@ -1555,7 +1567,7 @@ pub(crate) mod tests {
     fn test_cleanup_spares_row_from_foreign_pid_namespace() {
         let _guard = wake_test_guard();
         let (db, path) = setup_test_db();
-        let own = own_pid_namespace();
+        let _own = force_own_pid_namespace();
         insert_with_pid_namespace(
             &db,
             "host-agent",
@@ -1563,7 +1575,13 @@ pub(crate) mod tests {
             "linux:host-boot:12345",
             Some(FOREIGN_PID_NAMESPACE),
         );
-        insert_with_pid_namespace(&db, "exited", DEAD_PID, "exited-process", Some(&own));
+        insert_with_pid_namespace(
+            &db,
+            "exited",
+            DEAD_PID,
+            "exited-process",
+            Some(OWN_PID_NAMESPACE),
+        );
 
         let deleted = cleanup_stale_instances(&db, 3600, 3600);
 
@@ -1582,8 +1600,13 @@ pub(crate) mod tests {
     fn test_reap_skips_row_with_pid_namespace_when_own_namespace_is_unreadable() {
         let _guard = wake_test_guard();
         let (db, path) = setup_test_db();
-        let own = own_pid_namespace();
-        insert_with_pid_namespace(&db, "recorded", DEAD_PID, "exited-process", Some(&own));
+        insert_with_pid_namespace(
+            &db,
+            "recorded",
+            DEAD_PID,
+            "exited-process",
+            Some(OWN_PID_NAMESPACE),
+        );
         insert_with_pid_namespace(&db, "legacy", DEAD_PID, "exited-process", None);
         let recorded = db.get_instance_full("recorded").unwrap().unwrap();
         let legacy = db.get_instance_full("legacy").unwrap().unwrap();

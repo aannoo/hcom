@@ -2561,7 +2561,7 @@ done
     #[test]
     fn sweep_stops_only_leaders_of_dead_hcom_processes() {
         let dir = tempfile::tempdir().unwrap();
-        let mut gone = Command::new("/usr/bin/env").spawn().unwrap();
+        let mut gone = Command::new("true").spawn().unwrap();
         gone.wait().unwrap();
         let path = |name: String| dir.path().join(name);
         let orphan_lock = path(format!("hcom-grok-{}-0123456789abcdef.lock", gone.id()));

@@ -190,6 +190,7 @@ mod tests {
     use super::*;
     use nix::fcntl::{FcntlArg, fcntl};
     use std::io::Read;
+    use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
     use std::time::{Duration, Instant};
 
@@ -217,6 +218,19 @@ mod tests {
     fn stdout_worker_preserves_flags_and_order_when_reader_pauses() {
         let (writer, mut reader) = UnixStream::pair().unwrap();
         reader.set_nonblocking(true).unwrap();
+        // Some systems buffer a whole batch, and the worker would not block.
+        let size: libc::c_int = 16 * 1024;
+        // SAFETY: a valid socket, and an option value of the size given.
+        let set = unsafe {
+            libc::setsockopt(
+                writer.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&raw const size).cast(),
+                size_of_val(&size) as libc::socklen_t,
+            )
+        };
+        assert_eq!(set, 0);
         let flags = fcntl(writer.as_fd(), FcntlArg::F_GETFL).unwrap() & libc::O_NONBLOCK;
         let output = TerminalOutput::new(writer.as_fd()).unwrap();
         assert_eq!(

@@ -63,6 +63,14 @@ pub(crate) mod test_pid_namespace {
         }
     }
 
+    /// Pretend this thread runs in `namespace`, for kernels without the link
+    /// (Android). Bind the guard to a named variable: `_` drops it at once.
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    pub(crate) fn force(namespace: &str) -> Forced {
+        FORCED.with(|cell| *cell.borrow_mut() = Some(Some(namespace.to_string())));
+        Forced
+    }
+
     /// Make the namespace lookup fail, as in a sandbox that hides `/proc/self/ns`.
     pub(crate) fn force_unreadable() -> Forced {
         FORCED.with(|cell| *cell.borrow_mut() = Some(None));
@@ -853,8 +861,16 @@ mod tests {
     #[cfg(any(target_os = "android", target_os = "linux"))]
     #[test]
     fn test_own_pid_namespace_is_the_proc_self_ns_link() {
-        let namespace = own_pid_namespace().expect("/proc/self/ns/pid must be readable");
-        assert!(namespace.starts_with("pid:["), "got {namespace}");
+        // Some Android kernels are built without PID namespaces and lack the link.
+        let link = std::fs::read_link("/proc/self/ns/pid").ok();
+        let namespace = own_pid_namespace();
+        assert_eq!(
+            namespace,
+            link.map(|link| link.to_string_lossy().into_owned())
+        );
+        if let Some(namespace) = namespace {
+            assert!(namespace.starts_with("pid:["), "got {namespace}");
+        }
     }
 
     #[test]
