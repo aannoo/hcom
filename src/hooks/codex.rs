@@ -651,6 +651,14 @@ pub fn derive_codex_transcript_path(session_id: &str) -> Option<String> {
     derive_transcript_path_at(session_id, Path::new(&codex_base))
 }
 
+/// Escape a directory for a glob. The `?` in a Windows `\\?\` prefix is part of the path root.
+fn escape_glob_dir(dir: &str) -> String {
+    match dir.strip_prefix(r"\\?\") {
+        Some(rest) => format!(r"\\?\{}", glob::Pattern::escape(rest)),
+        None => glob::Pattern::escape(dir),
+    }
+}
+
 pub(crate) fn derive_transcript_path_at(session_id: &str, home: &Path) -> Option<String> {
     if session_id.is_empty() || session_id.contains(['/', '\\', '*', '?', '[', ']']) {
         return None;
@@ -658,7 +666,7 @@ pub(crate) fn derive_transcript_path_at(session_id: &str, home: &Path) -> Option
     let sessions_dir = home.join("sessions");
     let pattern = format!(
         "{}/**/rollout-*-{}.jsonl",
-        glob::Pattern::escape(&sessions_dir.to_string_lossy()),
+        escape_glob_dir(&sessions_dir.to_string_lossy()),
         session_id
     );
 

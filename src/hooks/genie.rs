@@ -486,6 +486,14 @@ mod tests {
         std::fs::write(&file, "").unwrap();
         let found = crate::hooks::codex::derive_transcript_path_at("thread-id", &bracketed);
         assert_eq!(found.map(PathBuf::from), Some(file));
+        #[cfg(windows)]
+        {
+            let verbatim = bracketed.canonicalize().unwrap();
+            assert!(verbatim.to_string_lossy().starts_with(r"\\?\"));
+            assert!(
+                crate::hooks::codex::derive_transcript_path_at("thread-id", &verbatim).is_some()
+            );
+        }
         // The hook's own process env wins over hcom's configured default.
         std::fs::write(
             crate::paths::hcom_path(&["env"]),
