@@ -195,9 +195,21 @@ pub fn forget(db: &HcomDb, process: &TrackedProcess) -> Result<()> {
     Ok(())
 }
 
-/// PIDs that rows of this device say are theirs. One recorded in another PID
-/// namespace is some other process than ours with that number.
-fn active_pids(conn: &Connection) -> Result<HashSet<u32>> {
+/// What rows of this device with a process say is theirs.
+struct Active {
+    pids: HashSet<u32>,
+    /// Of their launches. A headless launch is tracked under its runner's PID,
+    /// but the row moves on to the PID of the agent that runner started.
+    process_ids: HashSet<String>,
+}
+
+impl Active {
+    fn includes(&self, process: &TrackedProcess) -> bool {
+        self.pids.contains(&process.pid) || self.process_ids.contains(&process.terminal.process_id)
+    }
+}
+
+fn active(conn: &Connection) -> Result<Active> {
     let own_namespace = crate::sys::process::own_pid_namespace();
     let mut stmt = conn.prepare(
         "SELECT pid, CASE WHEN json_valid(launch_context)
@@ -208,15 +220,23 @@ fn active_pids(conn: &Connection) -> Result<HashSet<u32>> {
     let mut rows = stmt.query([])?;
     let mut pids = HashSet::new();
     while let Some(row) = rows.next()? {
+        // A PID from another namespace is some other process than ours.
         let namespace: Option<String> = row.get(1)?;
         if namespace.is_none() || namespace == own_namespace {
             pids.insert(row.get(0)?);
         }
     }
-    Ok(pids)
+    let mut stmt = conn.prepare(
+        "SELECT process_id FROM process_bindings
+         WHERE instance_name IN (SELECT name FROM instances WHERE pid IS NOT NULL)",
+    )?;
+    let process_ids = stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Active { pids, process_ids })
 }
 
-/// Running processes that no live row has the PID of.
+/// Running processes that belong to no live row with a process.
 ///
 /// Forgets those that are gone or whose PID passed to another process. Kept but
 /// not returned: entries from another PID namespace, for a caller that can
@@ -227,7 +247,7 @@ pub fn orphans(db: &HcomDb) -> Vec<TrackedProcess> {
             return Ok(Vec::new());
         }
         db.with_write_scope(|| {
-            let active = active_pids(db.conn())?;
+            let active = active(db.conn())?;
             let mut orphans = Vec::new();
             for process in load(db.conn())? {
                 if process.in_foreign_namespace() {
@@ -235,7 +255,7 @@ pub fn orphans(db: &HcomDb) -> Vec<TrackedProcess> {
                 }
                 if !process.may_be_running() {
                     forget(db, &process)?;
-                } else if !active.contains(&process.pid) {
+                } else if !active.includes(&process) {
                     orphans.push(process);
                 }
             }
@@ -250,11 +270,11 @@ pub fn orphans(db: &HcomDb) -> Vec<TrackedProcess> {
 
 /// [`orphans`] that no live row owns either, for display: writes nothing.
 pub fn unowned_orphans(conn: &Connection) -> Result<Vec<TrackedProcess>> {
-    let active = active_pids(conn)?;
+    let active = active(conn)?;
     let mut processes = load(conn)?;
     processes.retain(|process| {
         !process.in_foreign_namespace()
-            && !active.contains(&process.pid)
+            && !active.includes(process)
             && process.may_be_running()
             && owning_instance(conn, &process.terminal.process_id, &process.session_id).is_none()
     });
@@ -535,6 +555,12 @@ pub fn recover_orphan(db: &HcomDb, orphan: &TrackedProcess, instance_name: &str)
         if !orphan.session_id.is_empty() {
             db.rebind_session(&orphan.session_id, instance_name)
                 .context("failed to rebind session")?;
+            // hcom recorded the session itself. A reset clears this mark, and
+            // Claude's mod delivers nothing without it.
+            if orphan.tool == "claude" {
+                db.mark_claude_session_validated(&orphan.session_id, instance_name)
+                    .context("failed to validate the Claude session")?;
+            }
             updates.insert("session_id".into(), json!(orphan.session_id));
         }
         if !updates.is_empty() {
@@ -842,6 +868,41 @@ mod tests {
             let aside = path.with_extension("json.corrupt");
             assert_eq!(std::fs::read(aside).unwrap(), damaged);
         }
+        assert!(tracked(&db).is_empty());
+    }
+
+    #[test]
+    fn the_runner_of_a_live_headless_agent_is_no_orphan() {
+        let (_dir, db) = test_db();
+        db.conn()
+            .execute(
+                "INSERT INTO instances (name, pid, background, created_at)
+                 VALUES ('luna', 99999999, 1, 1)",
+                [],
+            )
+            .unwrap();
+        db.set_process_binding("proc-1", "", "luna").unwrap();
+        let mut runner = own_process("", "");
+        runner.terminal.process_id = "proc-1".into();
+        track(&db, &runner).unwrap();
+        assert!(unowned_orphans(db.conn()).unwrap().is_empty());
+        assert!(orphans(&db).is_empty());
+
+        db.conn().execute("DELETE FROM instances", []).unwrap();
+        assert_eq!(orphans(&db).len(), 1, "it is once the agent is gone");
+    }
+
+    #[test]
+    fn a_recovered_claude_agent_owns_its_session_again() {
+        let (_dir, db) = test_db();
+        let mut orphan = own_process("", "");
+        orphan.terminal.process_id = "proc-1".into();
+        orphan.session_id = "sess-1".into();
+        track(&db, &orphan).unwrap();
+
+        recover_orphan(&db, &orphan, "luna").unwrap();
+        let owner = db.get_validated_claude_session_owner("sess-1").unwrap();
+        assert_eq!(owner.as_deref(), Some("luna"));
         assert!(tracked(&db).is_empty());
     }
 
