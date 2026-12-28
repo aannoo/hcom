@@ -14,6 +14,7 @@ pub enum Tool {
     Claude,
     Gemini,
     Codex,
+    Genie,
     OpenCode,
     Kilo,
     Antigravity,
@@ -128,6 +129,7 @@ impl Tool {
             Tool::Hermes => {
                 crate::hooks::hermes::remove_hermes_plugin().map_err(|e| format!("{e:#}"))
             }
+            Tool::Genie => crate::hooks::genie::remove().map_err(|e| format!("{e:#}")),
             // Per-run from the start: never installed anything globally.
             Tool::Qoder | Tool::Grok => Ok(false),
             Tool::Gemini => persistent(installed(), crate::hooks::gemini::remove_gemini_hooks),
@@ -158,6 +160,11 @@ impl Tool {
     pub(crate) fn hook_installer(&self) -> Option<HookInstaller> {
         use crate::hooks::{antigravity, cursor, gemini, hermes, kimi, vibe};
         Some(match self {
+            Tool::Genie => HookInstaller {
+                verify: |_| crate::hooks::genie::installed(),
+                setup: |_| crate::hooks::genie::setup().map_err(|e| format!("{e:#}")),
+                settings_path: crate::hooks::genie::settings_path,
+            },
             Tool::Gemini => HookInstaller {
                 verify: gemini::verify_gemini_hooks_installed,
                 setup: |p| gemini::try_setup_gemini_hooks(p).map_err(|e| e.to_string()),

@@ -648,7 +648,14 @@ pub fn derive_codex_transcript_path(session_id: &str) -> Option<String> {
             .unwrap_or_default()
     });
 
-    let sessions_dir = PathBuf::from(&codex_base).join("sessions");
+    derive_transcript_path_at(session_id, Path::new(&codex_base))
+}
+
+pub(crate) fn derive_transcript_path_at(session_id: &str, home: &Path) -> Option<String> {
+    if session_id.is_empty() || session_id.contains(['/', '\\', '*', '?', '[', ']']) {
+        return None;
+    }
+    let sessions_dir = home.join("sessions");
     let pattern = format!(
         "{}/**/rollout-*-{}.jsonl",
         sessions_dir.display(),
@@ -733,10 +740,13 @@ fn update_codex_position(
         updates.insert("session_id".into(), Value::String(session_id.clone()));
     }
     let transcript_path = payload.transcript_path.clone().or_else(|| {
-        payload
-            .session_id
-            .as_deref()
-            .and_then(derive_codex_transcript_path)
+        payload.session_id.as_deref().and_then(|sid| {
+            if payload.tool == "genie" {
+                derive_transcript_path_at(sid, &crate::hooks::genie::home())
+            } else {
+                derive_codex_transcript_path(sid)
+            }
+        })
     });
     if let Some(tp) = transcript_path {
         updates.insert(
@@ -880,7 +890,7 @@ fn handle_sessionstart(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) ->
                 ctx,
                 &instance_name,
                 launched,
-                "codex",
+                &payload.tool,
             )),
             system_message: None,
             delivery_ack: None,
@@ -1099,7 +1109,14 @@ pub fn dispatch_codex_hook_native(hook_name: &str) -> i32 {
         return 0;
     }
 
-    let payload = HookPayload::from_codex_native(codex_event_name(hook_name), raw);
+    let mut payload = HookPayload::from_codex_native(codex_event_name(hook_name), raw);
+    if ctx
+        .raw_env
+        .get("HCOM_TOOL")
+        .is_some_and(|tool| tool == "genie")
+    {
+        payload.tool = "genie".to_string();
+    }
     let result = common::dispatch_with_panic_guard("codex", hook_name, hook_noop(), || {
         get_codex_handler(hook_name)
             .map(|handler| handler(&db, &ctx, &payload))
@@ -1227,7 +1244,7 @@ fn build_codex_hook_command(command: &str) -> String {
     parts.join(" ")
 }
 
-fn build_expected_hook_json() -> Value {
+pub(crate) fn build_expected_hook_json() -> Value {
     let mut hooks = serde_json::Map::new();
     for (event, command, matcher) in CODEX_HOOK_COMMANDS {
         let mut group = serde_json::Map::new();

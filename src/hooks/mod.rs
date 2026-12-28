@@ -9,6 +9,7 @@ pub mod copilot;
 pub mod cursor;
 pub mod family;
 pub mod gemini;
+pub mod genie;
 pub mod hermes;
 pub mod hermes_bridge;
 pub mod kimi;

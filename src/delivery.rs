@@ -2415,11 +2415,10 @@ pub fn run_delivery_loop(
                         let cols = state.screen.read().map(|s| s.cols).unwrap_or(80);
                         let input_box_width = (cols as usize).saturating_sub(15).max(10);
                         let text = match parsed_tool {
-                            Some(Tool::Claude) | Some(Tool::Codex) | Some(Tool::Cursor)
-                            | Some(Tool::Kimi) | Some(Tool::Copilot) | Some(Tool::Qoder)
-                            | Some(Tool::Vibe) | Some(Tool::Pi) | Some(Tool::Omp) => {
-                                WAKE_TRIGGER.to_string()
-                            }
+                            Some(Tool::Claude) | Some(Tool::Codex) | Some(Tool::Genie)
+                            | Some(Tool::Cursor) | Some(Tool::Kimi) | Some(Tool::Copilot)
+                            | Some(Tool::Qoder) | Some(Tool::Vibe) | Some(Tool::Pi)
+                            | Some(Tool::Omp) => WAKE_TRIGGER.to_string(),
                             _ => build_wake_inject_text(db, &current_name, input_box_width),
                         };
 
@@ -2518,7 +2517,9 @@ pub fn run_delivery_loop(
                         };
                         // Codex Stop/Interrupt hooks own idle status; quiet
                         // terminal output can still mean active work.
-                        if config.tool != "codex" && !approval_showing && gate.reason == "not_idle"
+                        if !matches!(config.tool.as_str(), "codex" | "genie")
+                            && !approval_showing
+                            && gate.reason == "not_idle"
                         {
                             // Stability-based recovery: if status stuck "active" but output stable 10s,
                             // or stale PTY approval was left behind after the PTY cleared,

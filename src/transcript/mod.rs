@@ -77,6 +77,7 @@ enum TranscriptDiscovery {
     QoderProjects,
     GeminiTree,
     CodexSessions,
+    GenieSessions,
     OpenCodeDatabase,
     KiloDatabase,
     CursorProjects,
@@ -106,6 +107,11 @@ static TRANSCRIPT_PROFILES: &[TranscriptProfile] = &[
         tool: Tool::Gemini,
         backend: TranscriptBackend::GeminiJson,
         discovery: TranscriptDiscovery::GeminiTree,
+    },
+    TranscriptProfile {
+        tool: Tool::Genie,
+        backend: TranscriptBackend::CodexJsonl,
+        discovery: TranscriptDiscovery::GenieSessions,
     },
     TranscriptProfile {
         tool: Tool::Codex,
@@ -360,6 +366,8 @@ pub fn detect_tool_from_path(path: &str) -> Option<Tool> {
     } else if lower.contains("/logs/session/unified/") && file_name == "meta.json" {
         // Vibe's unified session store; the session's meta.json stands for it.
         Some(Tool::Vibe)
+    } else if lower.contains("/.genie/sessions/") {
+        Some(Tool::Genie)
     } else if lower.contains("/.codex/sessions/")
         || (file_name.starts_with("rollout-") && file_name.ends_with(".jsonl"))
     {
@@ -631,6 +639,7 @@ pub fn disk_search_roots(tool: Tool) -> Vec<PathBuf> {
                 .unwrap_or_else(|| home.join(".gemini"));
             vec![root]
         }
+        TranscriptDiscovery::GenieSessions => vec![crate::hooks::genie::home().join("sessions")],
         TranscriptDiscovery::CodexSessions => {
             vec![env_or_default_dir("CODEX_HOME", home.join(".codex")).join("sessions")]
         }

@@ -925,8 +925,9 @@ fn build_resume_prompts(input: ResumePromptInput<'_>) -> (Option<String>, Option
     // preserve its saved system prompt across resume/fork, and Grok keeps the
     // parent's, old name included, whatever `--rules` the fork is given.
     // Adoption-fork has no prior hcom identity, so normal bootstrap handles it.
-    let resets_identity =
-        fork && matches!(tool, Tool::Codex | Tool::Qoder | Tool::Grok) && !is_adoption;
+    let resets_identity = fork
+        && matches!(tool, Tool::Codex | Tool::Genie | Tool::Qoder | Tool::Grok)
+        && !is_adoption;
     let initial_prompt = if resets_identity {
         let child_name = child_name.expect("tracked fork child name should be available");
         let child_display = effective_tag
@@ -1470,6 +1471,12 @@ fn find_session_on_disk(session_id: &str) -> Option<(Tool, Option<String>)> {
         }
     }
 
+    if let Some(path) =
+        crate::hooks::codex::derive_transcript_path_at(session_id, &crate::hooks::genie::home())
+    {
+        return Some((Tool::Genie, Some(path)));
+    }
+
     // 3. Codex
     if let Some(path) = derive_codex_transcript_path(session_id)
         && let Some(tool) = detect_tool_from_path(&path)
@@ -1777,7 +1784,7 @@ fn extract_cwd_from_transcript(path: &str, tool: Tool) -> Option<String> {
         Tool::Claude | Tool::Qoder => {
             scan_lines_for_cwd(path, 20, |v| v.get("cwd").and_then(|c| c.as_str()))
         }
-        Tool::Codex => scan_lines_for_cwd(path, 1, |v| {
+        Tool::Codex | Tool::Genie => scan_lines_for_cwd(path, 1, |v| {
             v.get("payload")
                 .and_then(|p| p.get("cwd"))
                 .and_then(|c| c.as_str())
@@ -2330,6 +2337,18 @@ mod tests {
     fn test_build_resume_args_codex_fork() {
         let args = build_resume_args(Tool::Codex, "sess-456", true);
         assert_eq!(args, s(&["fork", "sess-456"]));
+    }
+
+    #[test]
+    fn genie_resume_and_fork_keep_the_session_first() {
+        assert_eq!(
+            build_resume_args(Tool::Genie, "thread-id", false),
+            s(&["resume", "thread-id"])
+        );
+        assert_eq!(
+            build_resume_args(Tool::Genie, "thread-id", true),
+            s(&["fork", "thread-id"])
+        );
     }
 
     #[test]

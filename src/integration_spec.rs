@@ -1699,7 +1699,7 @@ pub static GEMINI: IntegrationSpec = IntegrationSpec {
     },
 };
 
-pub static CODEX: IntegrationSpec = IntegrationSpec {
+pub const CODEX: IntegrationSpec = IntegrationSpec {
     tool: Tool::Codex,
     name: "codex",
     label: "Codex",
@@ -1768,6 +1768,32 @@ pub static CODEX: IntegrationSpec = IntegrationSpec {
         file: &["apply_patch"],
         delegate: &["spawn_agent"],
     },
+};
+
+pub static GENIE: IntegrationSpec = IntegrationSpec {
+    tool: Tool::Genie,
+    name: "genie",
+    label: "Genie Code",
+    cli_binary: "genie",
+    tui_prefix: "gen ",
+    instance_state_env: &[],
+    detection: DetectionSpec::NONE,
+    hooks: HooksSpec {
+        names: CODEX_HOOKS,
+        shared_hooks_with: Some(Tool::Codex),
+        invocation: HookInvocation::JsonStdin,
+    },
+    launch: LaunchSpec {
+        args_env: Some("HCOM_GENIE_ARGS"),
+        config_dir_env: Some("GENIE_HOME"),
+        ..CODEX.launch
+    },
+    help: HelpSpec {
+        unique_examples: &[("hcom genie", "Start Genie Code with messaging")],
+        extra_env: &[("GENIE_HOME", "Genie configuration and sessions directory")],
+        notes: &["Complete Genie onboarding before launching through hcom."],
+    },
+    ..CODEX
 };
 
 pub static OPENCODE: IntegrationSpec = IntegrationSpec {
@@ -2685,6 +2711,7 @@ pub static ALL: &[&IntegrationSpec] = &[
     &CLAUDE,
     &GEMINI,
     &CODEX,
+    &GENIE,
     &OPENCODE,
     &KILO,
     &PI,
@@ -2707,6 +2734,7 @@ impl Tool {
             Tool::Claude => &CLAUDE,
             Tool::Gemini => &GEMINI,
             Tool::Codex => &CODEX,
+            Tool::Genie => &GENIE,
             Tool::OpenCode => &OPENCODE,
             Tool::Kilo => &KILO,
             Tool::Omp => &OMP,
@@ -2907,7 +2935,8 @@ mod tests {
                 | Tool::Copilot
                 | Tool::Qoder
                 | Tool::Grok => true,
-                Tool::Gemini
+                Tool::Genie
+                | Tool::Gemini
                 | Tool::Antigravity
                 | Tool::Cursor
                 | Tool::Kimi
@@ -3075,7 +3104,7 @@ mod tests {
         assert!(names.contains(&"omp"));
         assert!(names.contains(&"hermes"));
         assert!(names.contains(&"vibe"));
-        assert_eq!(names.len(), 15);
+        assert_eq!(names.len(), 16);
     }
 
     #[test]

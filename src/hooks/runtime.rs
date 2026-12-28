@@ -143,7 +143,8 @@ pub fn adapter(tool: Tool) -> Option<&'static PerRunAdapter> {
         // profile (`hooks::hermes::ensure_installed`). Vibe has no per-run
         // hooks flag either; hcom's plugin lives in the launch's `$VIBE_HOME`
         // and an env var turns it on per launch (`hooks::vibe`).
-        Tool::Cursor
+        Tool::Genie
+        | Tool::Cursor
         | Tool::Gemini
         | Tool::Kimi
         | Tool::Vibe

@@ -46,6 +46,8 @@ fn shell_only_markers(tool: Tool) -> &'static [&'static str] {
 fn runs_hooks_of(parent: Tool, hook_tool: Tool, env: &HashMap<String, String>) -> bool {
     match (parent, hook_tool) {
         _ if parent == hook_tool => true,
+        // Genie selects hcom's Codex hooks through its generated settings layer.
+        (Tool::Genie, Tool::Codex) => true,
         // Kilo shares OpenCode's hook names. Kilo sets KILO_PID; only a real
         // OpenCode sets OPENCODE_PID.
         (Tool::Kilo, Tool::OpenCode) => !env.contains_key("OPENCODE_PID"),
@@ -156,6 +158,7 @@ mod tests {
 
     #[test]
     fn parent_own_hooks_are_not_nested() {
+        assert_eq!(detect(&launched("genie", &[]), Tool::Codex), None);
         assert_eq!(
             detect(&launched("claude", &[("CLAUDECODE", "1")]), Tool::Claude),
             None

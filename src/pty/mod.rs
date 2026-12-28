@@ -1169,7 +1169,10 @@ impl Proxy {
                     for origin in child_input.flush(&self.pty_master)? {
                         match origin {
                             InputOrigin::User => {
-                                if !matches!(self.config.target.name(), "cursor" | "codex") {
+                                if !matches!(
+                                    self.config.target.name(),
+                                    "cursor" | "codex" | "genie"
+                                ) {
                                     self.screen.clear_approval();
                                 }
                                 shared::note_user_keystroke(

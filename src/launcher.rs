@@ -1941,6 +1941,7 @@ pub fn launch(db: &HcomDb, mut params: LaunchParams) -> Result<LaunchResult> {
             }
             None
         }
+        None if normalized.tool() == Tool::Genie => None,
         None => {
             ensure_hooks_installed(&normalized, hcom_config.auto_approve)?;
             None
@@ -2303,6 +2304,29 @@ pub fn launch(db: &HcomDb, mut params: LaunchParams) -> Result<LaunchResult> {
                         json!(&stored_launch_args),
                     )]);
                     match normalized.tool() {
+                        Tool::Genie => {
+                            let bootstrap = build_launch_bootstrap(
+                                db,
+                                &paths::hcom_dir(),
+                                &instance_name,
+                                "genie",
+                                params.background,
+                                &instance_env,
+                            );
+                            let ctx = crate::hooks::runtime::LaunchCtx {
+                                tool: Tool::Genie,
+                                env: instance_env.clone(),
+                                cwd: canonical_dir.clone(),
+                                args: effective_args,
+                                auto_approve: false,
+                            };
+                            effective_args = crate::hooks::genie::launch_args(
+                                &ctx,
+                                &bootstrap,
+                                params.system_prompt.as_deref(),
+                            )?;
+                            position.insert("name_announced".to_string(), json!(true));
+                        }
                         Tool::Codex => {
                             // Preserve the announcement before rendering the launch bootstrap.
                             instances::update_instance_position(
@@ -2477,6 +2501,7 @@ pub fn launch(db: &HcomDb, mut params: LaunchParams) -> Result<LaunchResult> {
 /// Validate tool args (pure parsing, no mutation).
 pub(crate) fn validate_tool_args(tool: &LaunchTool, args: &[String]) -> Vec<String> {
     match tool.tool() {
+        Tool::Genie => crate::hooks::genie::validate_args(args),
         Tool::Claude | Tool::Codex | Tool::Adhoc => Vec::new(),
         Tool::Gemini => validate_rejected_args("Gemini", "hcom gemini", args, GEMINI_REJECTED_ARGS),
         Tool::Cursor => crate::tools::cursor_preprocessing::validate_cursor_args(args),

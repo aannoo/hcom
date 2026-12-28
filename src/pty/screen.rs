@@ -185,8 +185,8 @@ fn debug_prompt_glyph(tool: &str, line: &str) -> Option<&'static str> {
     let line = line.trim_start();
     match Tool::from_str(tool).ok()? {
         Tool::Claude if line.contains('❯') => Some("❯"),
-        Tool::Codex if line == "»" || line.starts_with("» ") => Some("»"),
-        Tool::Codex if line == "›" || line.starts_with("› ") => Some("›"),
+        Tool::Codex | Tool::Genie if line == "»" || line.starts_with("» ") => Some("»"),
+        Tool::Codex | Tool::Genie if line == "›" || line.starts_with("› ") => Some("›"),
         Tool::Gemini if line.contains("│ >") => Some(">"),
         Tool::Antigravity if line.starts_with("> ") || line == ">" => Some(">"),
         Tool::Cursor if line.contains('→') => Some("→"),
@@ -855,7 +855,7 @@ impl ScreenTracker {
         match Tool::from_str(tool) {
             Ok(Tool::Claude) => self.get_claude_input_text(),
             Ok(Tool::Gemini) => self.get_gemini_input_text(),
-            Ok(Tool::Codex) => self.get_codex_input_text(),
+            Ok(Tool::Codex | Tool::Genie) => self.get_codex_input_text(),
             Ok(Tool::OpenCode) => None, // OpenCode: plugin handles delivery, no PTY input detection needed
             Ok(Tool::Kilo) => None,     // Kilo shares OpenCode's plugin delivery model
             Ok(Tool::Pi) => None,       // Pi plugin handles delivery after bootstrap
