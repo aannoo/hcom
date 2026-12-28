@@ -102,7 +102,8 @@ fn render_reset_all_preview(state: &ResetPreviewState) -> String {
          \u{2022} {instance_count} local instance{plural}: {names_display}\n  \
          \u{2022} {event_count} events in database\n\n\
          Actions:\n  \
-         1. Stop all {instance_count} local instances (kills processes, logs snapshots)\n  \
+         1. Stop all {instance_count} local instances (logs snapshots). Headless agents are killed.\n     \
+         Agents in a terminal keep running, and hcom forgets them: to end them, run {hcom_cmd} kill all first\n  \
          2. Archive database to {archive}/session-<timestamp>/\n  \
          3. Clear database (hcom.db)\n  \
          4. Remove hooks and legacy installs ({hook_labels})\n  \

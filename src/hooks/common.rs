@@ -1284,12 +1284,15 @@ fn stop_instance_inner(
     // (stored identity mismatch): never signal it or track it as an orphan.
     // A merely dead leader still gets its group signalled, which reaches any
     // children it left behind.
+    // From another PID namespace the number says nothing: only track it, as the
+    // row recorded it, for a caller who can tell.
+    let foreign = instance_data.pid_in_foreign_namespace();
     if pid_guard.is_none()
         && let Some(pid_val) = pid
-        && !instance_data.pid_reused(pid_val as u32)
+        && (foreign || !instance_data.pid_reused(pid_val as u32))
     {
         let pid_u32 = pid_val as u32;
-        if kill_process {
+        if kill_process && !foreign {
             // Graceful-then-forceful group kill: terminate_group (Unix: SIGTERM;
             // Windows: forceful process-tree kill) → poll up to 2s for exit →
             // kill_group (Unix: SIGKILL; Windows: tree kill again). The poll also
@@ -1310,8 +1313,8 @@ fn stop_instance_inner(
             }
             // NotFound/PermissionDenied from initial signal is fine — process already gone or foreign
         } else {
-            // The row is about to go: remember a surviving PTY process.
-            if crate::sys::process::is_alive(pid_u32) {
+            // The row is about to go: remember a surviving process.
+            if foreign || crate::sys::process::is_alive(pid_u32) {
                 let mut terminal = crate::terminal::resolve_terminal_info(
                     instance_data.terminal_preset_effective.as_deref(),
                     instance_data.launch_context.as_deref(),
@@ -1334,7 +1337,7 @@ fn stop_instance_inner(
                         )
                         .unwrap_or(0)
                 };
-                let process = crate::pidtrack::TrackedProcess {
+                let mut process = crate::pidtrack::TrackedProcess {
                     pid: pid_u32,
                     tool: instance_data.tool.clone(),
                     names: vec![instance_name.to_string()],
@@ -1345,9 +1348,12 @@ fn stop_instance_inner(
                     notify_port: port("pty"),
                     inject_port: port("inject"),
                     tag: instance_data.tag.clone().unwrap_or_default(),
-                    ..Default::default()
+                    pid_identity: instance_data.pid_identity().unwrap_or_default(),
+                    pid_namespace: instance_data.pid_namespace().unwrap_or_default(),
+                };
+                if !foreign {
+                    process = process.observed();
                 }
-                .observed();
                 crate::pidtrack::track_or_log(db, &process);
                 log::log_info(
                     "stop",
@@ -2319,6 +2325,39 @@ mod tests {
         let instance = db.get_instance_full("nova").unwrap().unwrap();
         assert_eq!(instance.status, ST_ACTIVE);
         assert!(instance.status_context.starts_with("deliver:"));
+    }
+
+    #[test]
+    fn stopping_from_another_pid_namespace_tracks_the_process_as_recorded() {
+        crate::config::Config::init();
+        // Ours can't be read, so no recorded one counts as ours.
+        let _unreadable = crate::sys::process::test_pid_namespace::force_unreadable();
+        // Here the first number is some other process, and the second is none.
+        for (pid, identity) in [(std::process::id(), "elsewhere"), (99_999_999, "")] {
+            for headless in [false, true] {
+                let (_dir, db) = make_test_db();
+                let context =
+                    serde_json::json!({"pid_identity": identity, "pid_namespace": "pid:[1]"});
+                db.conn()
+                    .execute(
+                        "INSERT INTO instances
+                             (name, tool, pid, background, launch_context, created_at)
+                         VALUES ('luna', 'claude', ?1, ?2, ?3, 0)",
+                        params![pid, headless, context.to_string()],
+                    )
+                    .unwrap();
+
+                stop_instance(&db, "luna", "test", "test");
+
+                assert!(db.get_instance_full("luna").unwrap().is_none());
+                let tracked = crate::pidtrack::load(db.conn()).unwrap();
+                assert_eq!(tracked.len(), 1);
+                assert_eq!(tracked[0].pid, pid);
+                assert_eq!(tracked[0].names, vec!["luna"]);
+                assert_eq!(tracked[0].pid_identity, identity);
+                assert_eq!(tracked[0].pid_namespace, "pid:[1]");
+            }
+        }
     }
 
     #[test]

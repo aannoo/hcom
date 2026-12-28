@@ -265,40 +265,52 @@ pub fn unowned_orphans(conn: &Connection) -> Result<Vec<TrackedProcess>> {
 pub fn import_legacy_file(db: &HcomDb) {
     let hcom_dir = db.path().parent().unwrap_or_else(|| Path::new("."));
     let path = hcom_dir.join(LEGACY_FILE);
-    if !path.exists() {
+    let taken = path.with_extension("json.importing");
+    if !path.exists() && !taken.exists() {
         return;
     }
     let import = || -> Result<()> {
-        // The lock older versions edit the file under.
+        // One importer at a time.
         let lock = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
             .open(path.with_extension("json.lock"))?;
         crate::sys::fs::lock_exclusive(&lock)?;
-        let content = match std::fs::read(&path) {
-            Ok(content) => content,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.into()),
-        };
-        let entries: HashMap<u32, TrackedProcess> = match serde_json::from_slice(&content) {
-            Ok(entries) => entries,
-            Err(e) => {
-                std::fs::rename(&path, path.with_extension("json.corrupt"))?;
-                return Err(e).context("damaged, moved aside");
-            }
-        };
-        db.with_write_scope(|| {
-            for (pid, process) in entries {
-                track(db, &TrackedProcess { pid, ..process })?;
-            }
-            Ok(())
-        })?;
-        Ok(std::fs::remove_file(&path)?)
+        // Left by an import that didn't finish.
+        if taken.exists() {
+            import_file(db, &taken)?;
+        }
+        // Released versions replace the file without a lock. Moved aside first,
+        // it can't be replaced between reading and deleting it.
+        match std::fs::rename(&path, &taken) {
+            Ok(()) => import_file(db, &taken),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
     };
     if let Err(e) = import() {
         crate::log::log_warn("pidtrack", "legacy_import_failed", &format!("{e:#}"));
     }
+}
+
+/// Track what `taken` lists and delete it. A damaged one is moved aside.
+fn import_file(db: &HcomDb, taken: &Path) -> Result<()> {
+    let content = std::fs::read(taken)?;
+    let entries: HashMap<u32, TrackedProcess> = match serde_json::from_slice(&content) {
+        Ok(entries) => entries,
+        Err(e) => {
+            std::fs::rename(taken, taken.with_extension("corrupt"))?;
+            return Err(e).context("damaged, moved aside");
+        }
+    };
+    db.with_write_scope(|| {
+        for (pid, process) in entries {
+            track(db, &TrackedProcess { pid, ..process })?;
+        }
+        Ok(())
+    })?;
+    Ok(std::fs::remove_file(taken)?)
 }
 
 /// Name of the live row that already owns this PTY, if any.
@@ -774,6 +786,48 @@ mod tests {
         assert_eq!(entry.terminal.pane_id, "pane-1");
         assert_eq!(entry.terminal.process_id, "proc-1");
         assert_eq!(entry.notify_port, 8080);
+    }
+
+    #[test]
+    fn an_entry_an_older_version_writes_during_the_import_is_kept() {
+        let (dir, db) = test_db();
+        let path = dir.path().join(LEGACY_FILE);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = |pid: &str| json!({pid: {"tool": "claude", "names": ["luna"]}}).to_string();
+        std::fs::write(&path, file("111")).unwrap();
+
+        // Holds the import up after it took the file.
+        db.conn().execute_batch("BEGIN IMMEDIATE").unwrap();
+        std::thread::scope(|scope| {
+            let import = scope.spawn(|| HcomDb::open_at(&dir.path().join("hcom.db")).map(drop));
+            let waited = std::time::Instant::now();
+            while path.exists() {
+                assert!(waited.elapsed().as_secs() < 4, "the file was never taken");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            std::fs::write(&path, file("222")).unwrap();
+            db.conn().execute_batch("COMMIT").unwrap();
+            import.join().unwrap().unwrap();
+        });
+
+        import_legacy_file(&db);
+        let pids: Vec<u32> = tracked(&db).iter().map(|process| process.pid).collect();
+        assert_eq!(pids, vec![111, 222]);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn an_unfinished_import_is_picked_up() {
+        let (dir, db) = test_db();
+        let taken = dir
+            .path()
+            .join(LEGACY_FILE)
+            .with_extension("json.importing");
+        std::fs::create_dir_all(taken.parent().unwrap()).unwrap();
+        std::fs::write(&taken, r#"{"111": {"tool": "claude", "names": ["luna"]}}"#).unwrap();
+        import_legacy_file(&db);
+        assert_eq!(tracked(&db)[0].pid, 111);
+        assert!(!taken.exists());
     }
 
     #[test]

@@ -17,6 +17,10 @@ const RESET_COUNT_KEY: &str = "reset_count";
 /// Longer than the usual timeout: this is a user command, and worth waiting for.
 const RESET_BUSY_TIMEOUT_MS: u32 = 15_000;
 
+/// How long a finished reset waits for readers of the old conversation before
+/// it leaves shrinking the files to a later checkpoint.
+const COMPACT_BUSY_TIMEOUT_MS: u32 = 500;
+
 /// What a long-lived connection found out about the database it holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DbReset {
@@ -83,11 +87,13 @@ impl HcomDb {
         }
         // Give the space back, and don't leave deleted messages in free pages.
         // The reset itself is done, so a reader in the way is no error.
-        if let Err(e) = self
-            .conn
-            .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
-        {
-            crate::log::log_warn("db", "reset.compact_failed", &e.to_string());
+        let compacted = (|| -> Result<()> {
+            self.conn.execute_batch("VACUUM")?;
+            self.set_busy_timeout(COMPACT_BUSY_TIMEOUT_MS)?;
+            Ok(self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?)
+        })();
+        if let Err(e) = compacted {
+            crate::log::log_warn("db", "reset.compact_failed", &format!("{e:#}"));
         }
         Ok(archive)
     }
@@ -275,6 +281,34 @@ mod tests {
         assert_eq!(count(other.conn(), FOUND), 1);
         other.conn().execute("DELETE FROM events", []).unwrap();
         assert_eq!(count(other.conn(), FOUND), 0);
+    }
+
+    #[test]
+    fn a_reset_does_not_wait_for_a_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hcom.db");
+        let db = HcomDb::open_at(&path).unwrap();
+        let count = |db: &HcomDb| -> i64 {
+            db.conn()
+                .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+                .unwrap()
+        };
+        for _ in 0..3 {
+            db.log_event("message", "luna", &serde_json::json!({"text": "hi"}))
+                .unwrap();
+        }
+        let reader = HcomDb::open_at(&path).unwrap();
+        reader.conn().execute_batch("BEGIN").unwrap();
+        assert_eq!(count(&reader), 3);
+
+        let started = std::time::Instant::now();
+        db.reset(false).unwrap().unwrap();
+        let limit = u128::from(RESET_BUSY_TIMEOUT_MS / 2);
+        assert!(started.elapsed().as_millis() < limit);
+
+        assert_eq!(count(&reader), 3, "still in its snapshot");
+        reader.conn().execute_batch("COMMIT").unwrap();
+        assert_eq!(count(&reader), 1, "only the reset event");
     }
 
     #[test]
