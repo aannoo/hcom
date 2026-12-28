@@ -480,6 +480,12 @@ mod tests {
             crate::transcript::detect_tool_from_path(&codex.to_string_lossy()),
             Some(Tool::Codex)
         );
+        let bracketed = home.join("genie[work]");
+        let file = bracketed.join("sessions/2026/rollout-time-thread-id.jsonl");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "").unwrap();
+        let found = crate::hooks::codex::derive_transcript_path_at("thread-id", &bracketed);
+        assert_eq!(found.map(PathBuf::from), Some(file));
         // The hook's own process env wins over hcom's configured default.
         std::fs::write(
             crate::paths::hcom_path(&["env"]),

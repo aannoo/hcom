@@ -658,7 +658,7 @@ pub(crate) fn derive_transcript_path_at(session_id: &str, home: &Path) -> Option
     let sessions_dir = home.join("sessions");
     let pattern = format!(
         "{}/**/rollout-*-{}.jsonl",
-        sessions_dir.display(),
+        glob::Pattern::escape(&sessions_dir.to_string_lossy()),
         session_id
     );
 
