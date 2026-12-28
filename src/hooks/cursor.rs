@@ -535,14 +535,32 @@ fn handle_sessionstart(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) ->
     Value::Object(output)
 }
 
+/// The agent a hook speaks for. `None` for a hook from another conversation,
+/// such as a subagent's: it runs with the agent's environment, but must not take
+/// the agent's messages or change its status or session. A new conversation of
+/// the agent's own is adopted at sessionStart or with its first prompt.
 fn resolved_instance(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) -> Option<InstanceRow> {
     let instance = resolve_instance(db, ctx, payload)?;
+    if from_another_session(payload, &instance) {
+        return None;
+    }
     update_position(db, ctx, payload, &instance.name);
     Some(instance)
 }
 
+fn from_another_session(payload: &HookPayload, instance: &InstanceRow) -> bool {
+    matches!(
+        (payload.session_id.as_deref(), instance.session_id.as_deref()),
+        (Some(incoming), Some(own))
+            if !incoming.is_empty() && !own.is_empty() && incoming != own
+    )
+}
+
 fn handle_beforesubmitprompt(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) -> Value {
-    if let Some(instance) = resolved_instance(db, ctx, payload) {
+    // Not `resolved_instance`: a prompt is the user's, so its conversation is the
+    // agent's from now on.
+    if let Some(instance) = resolve_instance(db, ctx, payload) {
+        update_position(db, ctx, payload, &instance.name);
         let prompt = payload
             .raw
             .get("prompt")
@@ -588,6 +606,8 @@ fn handle_posttooluse(
     }
 }
 
+/// Stop. Waiting messages continue the turn; the agent only counts as listening
+/// when nothing is handed over, or idle delivery would type the same batch.
 fn handle_stop(
     db: &HcomDb,
     ctx: &HcomContext,
@@ -596,22 +616,35 @@ fn handle_stop(
     let Some(instance) = resolved_instance(db, ctx, payload) else {
         return (json!({}), None);
     };
-    lifecycle::set_status(db, &instance.name, ST_LISTENING, "", Default::default());
-    common::notify_hook_instance_with_db(db, &instance.name);
-    if payload.raw.get("status").and_then(Value::as_str) != Some("completed") {
-        return (json!({}), None);
-    }
-    match common::prepare_waking_messages(db, &instance.name) {
-        Some(prepared) => (
+    if payload.raw.get("status").and_then(Value::as_str) == Some("completed")
+        && let Some(prepared) = common::prepare_waking_messages(db, &instance.name)
+    {
+        return (
             json!({ "followup_message": prepared.formatted }),
             Some(prepared.ack),
-        ),
-        None => (json!({}), None),
+        );
     }
+    lifecycle::set_status(db, &instance.name, ST_LISTENING, "", Default::default());
+    // Every endpoint, not just hook waiters: a message that arrived after the
+    // check above found the agent active, so its wake was declined.
+    crate::notify::wake(db, &instance.name, &[]);
+    (json!({}), None)
 }
 
+/// SessionEnd. The end of another conversation is not the agent's.
 fn handle_sessionend(db: &HcomDb, ctx: &HcomContext, payload: &HookPayload) -> Value {
-    if let Some(instance) = resolved_instance(db, ctx, payload) {
+    if let Some(instance) = resolve_instance(db, ctx, payload) {
+        if from_another_session(payload, &instance) {
+            crate::log::log_info(
+                "hooks",
+                "cursor.sessionend_ignored",
+                &format!(
+                    "instance={} ending={:?} own={:?}",
+                    instance.name, payload.session_id, instance.session_id
+                ),
+            );
+            return json!({});
+        }
         let reason = payload
             .raw
             .get("reason")
@@ -1017,5 +1050,119 @@ mod tests {
                 serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
             assert_eq!(root["permissions"]["allow"], json!(["Shell(custom)"]));
         }
+    }
+
+    fn active_agent_db() -> (tempfile::TempDir, HcomDb, HcomContext) {
+        crate::config::Config::init();
+        let dir = tempfile::tempdir().unwrap();
+        let db = HcomDb::open_at(&dir.path().join("test.db")).unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO instances (name, tool, status, created_at, last_event_id, session_id)
+                 VALUES ('memo', 'cursor', 'active', 0, 0, 'own')",
+                [],
+            )
+            .unwrap();
+        db.set_process_binding("proc-1", "own", "memo").unwrap();
+        let env = [("HCOM_PROCESS_ID".to_string(), "proc-1".to_string())].into();
+        let ctx = HcomContext::from_env(&env, dir.path().to_path_buf());
+        (dir, db, ctx)
+    }
+
+    fn payload(raw: Value) -> HookPayload {
+        HookPayload::from_cursor_native("Stop", raw)
+    }
+
+    #[test]
+    fn stop_hands_over_messages_without_going_idle() {
+        let (_dir, db, ctx) = active_agent_db();
+        let data = json!({"from": "luna", "text": "hello", "scope": "broadcast"});
+        db.log_event("message", "luna", &data).unwrap();
+        let stop = |status: &str| {
+            let raw = json!({"conversation_id": "own", "status": status});
+            handle_stop(&db, &ctx, &payload(raw))
+        };
+
+        let (out, ack) = stop("completed");
+        assert!(out["followup_message"].as_str().unwrap().contains("hello"));
+        assert!(
+            !db.is_idle("memo"),
+            "listening would invite a second delivery"
+        );
+
+        // An interrupted turn takes no follow-up.
+        assert_eq!(stop("aborted"), (json!({}), None));
+        assert!(db.is_idle("memo"));
+
+        common::commit_delivery_ack(&db, &ack.unwrap());
+        assert!(!db.is_idle("memo"));
+        assert_eq!(stop("completed"), (json!({}), None));
+        assert!(db.is_idle("memo"));
+    }
+
+    #[test]
+    fn a_subagents_hooks_leave_the_agent_alone() {
+        let (_dir, db, ctx) = active_agent_db();
+        let data = json!({"from": "luna", "text": "hello", "scope": "broadcast"});
+        db.log_event("message", "luna", &data).unwrap();
+        let sub = payload(json!({
+            "conversation_id": "subagent", "tool_name": "Shell",
+            "tool_input": {"command": "ls"}, "status": "completed",
+        }));
+
+        handle_pretooluse(&db, &ctx, &sub);
+        assert_eq!(handle_posttooluse(&db, &ctx, &sub), (json!({}), None));
+        assert_eq!(handle_stop(&db, &ctx, &sub), (json!({}), None));
+        handle_sessionend(&db, &ctx, &sub);
+        let row = db.get_instance_full("memo").unwrap().unwrap();
+        assert_eq!(row.session_id.as_deref(), Some("own"));
+        assert_eq!(row.status, "active");
+        assert_eq!(row.status_context, "");
+
+        let own = payload(json!({"conversation_id": "own"}));
+        let (out, ack) = handle_posttooluse(&db, &ctx, &own);
+        assert!(
+            out["additional_context"]
+                .as_str()
+                .unwrap()
+                .contains("hello")
+        );
+        assert!(ack.is_some());
+    }
+
+    #[test]
+    fn a_new_conversation_of_the_agent_is_adopted() {
+        // Either hook alone is enough. sessionStart may give it a new name.
+        for start in [handle_sessionstart, handle_beforesubmitprompt] {
+            let (_dir, db, ctx) = active_agent_db();
+            let new = payload(json!({"conversation_id": "new", "prompt": "hi"}));
+            start(&db, &ctx, &new);
+            let agent = resolved_instance(&db, &ctx, &new).expect("hooks are accepted");
+            let row = db.get_instance_full(&agent.name).unwrap().unwrap();
+            assert_eq!(row.session_id.as_deref(), Some("new"));
+
+            let data = json!({"from": "luna", "text": "hello", "scope": "broadcast"});
+            db.log_event("message", "luna", &data).unwrap();
+            assert!(handle_posttooluse(&db, &ctx, &new).1.is_some());
+        }
+    }
+
+    #[test]
+    fn only_its_own_session_end_stops_the_agent() {
+        let (_dir, db, ctx) = active_agent_db();
+        let end = |id: &str| {
+            let raw = json!({"conversation_id": id, "reason": "completed"});
+            handle_sessionend(&db, &ctx, &payload(raw))
+        };
+        end("subagent");
+        let row = db.get_instance_full("memo").unwrap().unwrap();
+        assert_eq!(row.session_id.as_deref(), Some("own"));
+        assert_eq!(row.status, "active");
+        end("own");
+        assert!(
+            db.get_instance_full("memo")
+                .unwrap()
+                .is_none_or(|row| row.status == "inactive")
+        );
     }
 }

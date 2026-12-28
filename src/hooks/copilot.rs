@@ -551,6 +551,8 @@ fn pending_additional_context(db: &HcomDb, instance: &InstanceRow) -> (Value, Op
     }
 }
 
+/// PostToolUse. A subagent's tool call must not take the agent's messages:
+/// they would go into the subagent's session and never reach the agent.
 fn handle_posttooluse(
     db: &HcomDb,
     ctx: &HcomContext,
@@ -559,6 +561,9 @@ fn handle_posttooluse(
     let Some(instance) = resolved_instance(db, ctx, payload) else {
         return (json!({}), None);
     };
+    if from_subagent_session(payload, &instance) {
+        return (json!({}), None);
+    }
     pending_additional_context(db, &instance)
 }
 
@@ -1149,6 +1154,22 @@ mod tests {
             .collect();
         let ctx = HcomContext::from_env(&env, dir.path().to_path_buf());
         (dir, db, ctx)
+    }
+
+    #[test]
+    fn a_subagents_tool_call_leaves_the_agents_messages() {
+        let (_dir, db, ctx) = stop_test_db();
+        let post_tool = |session: &str| {
+            handle_posttooluse(
+                &db,
+                &ctx,
+                &HookPayload::from_copilot_native("PostToolUse", json!({"sessionId": session})),
+            )
+        };
+        assert_eq!(post_tool("sid-subagent"), (json!({}), None));
+        let (out, ack) = post_tool("sid-fg");
+        assert!(out["additionalContext"].as_str().unwrap().contains("hello"));
+        assert!(ack.is_some());
     }
 
     #[test]
