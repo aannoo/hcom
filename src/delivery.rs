@@ -16,6 +16,7 @@ use crate::db::HcomDb;
 use crate::instance_lifecycle as lifecycle;
 use crate::log::{log_error, log_info, log_warn};
 use crate::notify::NotifyServer;
+use crate::pty::inject::InjectAddr;
 use crate::shared::time::now_epoch_f64;
 use crate::shared::{ST_ACTIVE, ST_BLOCKED, ST_INACTIVE, ST_LISTENING};
 use crate::tool::Tool;
@@ -793,7 +794,7 @@ pub struct DeliveryState {
     /// terminal outcome (ready/failed/blocked) fires, so the PTY proxy can
     /// stop computing launch-only signals (e.g. `visible_tail`).
     pub launch_phase_active: Arc<AtomicBool>,
-    pub inject_port: u16,
+    pub inject: InjectAddr,
     pub user_activity_cooldown_ms: u64,
 }
 
@@ -1321,28 +1322,23 @@ fn maybe_emit_launch_blocked(
 /// Inject text to PTY via TCP (text only, no Enter).
 /// Strips all C0 control chars (0x00-0x1F) except tab. This blocks ESC (0x1B),
 /// so ANSI escape sequences cannot pass through.
-pub(crate) fn inject_text(port: u16, text: &str) -> bool {
+pub(crate) fn inject_text(inject: &InjectAddr, text: &str) -> bool {
     let safe_text: String = text
         .chars()
         .filter(|c| *c >= ' ' || *c == '\t') // >= 0x20 or tab; blocks ESC, NULL, BEL, etc.
         .collect();
 
-    if safe_text.is_empty() {
-        return false;
-    }
-
-    match TcpStream::connect(format!("127.0.0.1:{}", port)) {
-        Ok(mut stream) => stream.write_all(safe_text.as_bytes()).is_ok(),
-        Err(_) => false,
-    }
+    !safe_text.is_empty() && send_to_pty(inject, safe_text.as_bytes())
 }
 
 /// Inject Enter key to PTY via TCP
-pub(crate) fn inject_enter(port: u16) -> bool {
-    match TcpStream::connect(format!("127.0.0.1:{}", port)) {
-        Ok(mut stream) => stream.write_all(b"\r").is_ok(),
-        Err(_) => false,
-    }
+pub(crate) fn inject_enter(inject: &InjectAddr) -> bool {
+    send_to_pty(inject, b"\r")
+}
+
+fn send_to_pty(inject: &InjectAddr, text: &[u8]) -> bool {
+    TcpStream::connect(("127.0.0.1", inject.port))
+        .is_ok_and(|mut stream| stream.write_all(&inject.text_request(text)).is_ok())
 }
 
 /// How long a side chat or draft must block typing before the wake goes through
@@ -1532,7 +1528,7 @@ fn start_plugin_session(db: &HcomDb, state: &DeliveryState, name: &str) -> Optio
     let typed_at = Instant::now();
     let input_box_width = (cols as usize).saturating_sub(15).max(10);
     let text = build_wake_inject_text(db, name, input_box_width);
-    if !inject_text(state.inject_port, &text) {
+    if !inject_text(&state.inject, &text) {
         return None;
     }
     log_info(
@@ -1624,7 +1620,7 @@ impl TypedWake {
             Err(_) => return,
         };
         if enter {
-            inject_enter(state.inject_port);
+            inject_enter(&state.inject);
             if self.last_enter.replace(now).is_some() {
                 log_info(
                     "native",
@@ -1827,14 +1823,14 @@ impl LivenessRefresh {
         db: &HcomDb,
         name: &str,
         notify_port: u16,
-        inject_port: u16,
+        inject: &InjectAddr,
         next_gap: Duration,
         now: f64,
     ) {
         // Read on the delivery connection; a missing row (DB reset, recreated
         // instance) forces a write.
         let endpoint_ok = db.get_notify_endpoint_port(name, "pty") == Some(notify_port);
-        if endpoint_ok && !self.due((name, notify_port, inject_port), now, next_gap) {
+        if endpoint_ok && !self.due((name, notify_port, inject.port), now, next_gap) {
             return;
         }
         // Reopen only when a write is due.
@@ -1850,13 +1846,13 @@ impl LivenessRefresh {
             crate::instance_lifecycle::is_in_wake_grace_publishing(w);
             w.update_heartbeat(name)?;
             let alive = w.conn().changes() > 0;
-            w.refresh_pty_endpoints(name, notify_port, inject_port)?;
+            w.refresh_pty_endpoints(name, notify_port, inject)?;
             Ok(alive)
         });
         match result {
             Ok(true) => {
                 self.last_ok = Some(now);
-                self.key = Some((name.to_string(), notify_port, inject_port));
+                self.key = Some((name.to_string(), notify_port, inject.port));
             }
             // Instance row missing: retry on the next pass.
             Ok(false) => {}
@@ -2176,7 +2172,7 @@ pub fn run_delivery_loop(
                 db,
                 &current_name,
                 notify.port(),
-                state.inject_port,
+                &state.inject,
                 plugin_wait(awaiting_ready || launching, claude_mod),
                 now_epoch_f64(),
             );
@@ -2259,7 +2255,7 @@ pub fn run_delivery_loop(
                         db,
                         &current_name,
                         notify.port(),
-                        state.inject_port,
+                        &state.inject,
                         idle_wait,
                         now_epoch_f64(),
                     );
@@ -2304,7 +2300,7 @@ pub fn run_delivery_loop(
                         db,
                         &current_name,
                         notify.port(),
-                        state.inject_port,
+                        &state.inject,
                         INJECT_PHASES_MAX,
                         now_epoch_f64(),
                     );
@@ -2373,7 +2369,7 @@ pub fn run_delivery_loop(
                         log_info(
                             "native",
                             "delivery.gate_pass",
-                            &format!("Gate passed, injecting to port {}", state.inject_port),
+                            &format!("Gate passed, injecting to port {}", state.inject.port),
                         );
 
                         // Snapshot cursor before injection
@@ -2423,7 +2419,7 @@ pub fn run_delivery_loop(
                             _ => build_wake_inject_text(db, &current_name, input_box_width),
                         };
 
-                        if inject_text(state.inject_port, &text) {
+                        if inject_text(&state.inject, &text) {
                             log_info(
                                 "native",
                                 "delivery.injected",
@@ -2453,7 +2449,7 @@ pub fn run_delivery_loop(
                             db,
                             &current_name,
                             notify.port(),
-                            state.inject_port,
+                            &state.inject,
                             INJECT_PHASES_MAX,
                             now_epoch_f64(),
                         );
@@ -2680,7 +2676,7 @@ pub fn run_delivery_loop(
 
                             if !user_active && !approval {
                                 log_info("native", "delivery.send_enter", "Sending Enter key");
-                                inject_enter(state.inject_port);
+                                inject_enter(&state.inject);
                             } else if approval {
                                 log_info(
                                     "native",
@@ -2786,7 +2782,7 @@ pub fn run_delivery_loop(
                                         enter_attempt, input_text
                                     ),
                                 );
-                                inject_enter(state.inject_port);
+                                inject_enter(&state.inject);
                                 enter_attempt += 1;
                                 phase_started_at = Instant::now();
                                 let backoff = Duration::from_millis(200 * (1 << enter_attempt));
@@ -2804,7 +2800,7 @@ pub fn run_delivery_loop(
                                     db,
                                     &current_name,
                                     notify.port(),
-                                    state.inject_port,
+                                    &state.inject,
                                     INJECT_PHASES_MAX,
                                     now_epoch_f64(),
                                 );
@@ -2991,7 +2987,7 @@ pub fn run_delivery_loop(
                         db,
                         &current_name,
                         notify.port(),
-                        state.inject_port,
+                        &state.inject,
                         IDLE_WAIT,
                         now_epoch_f64(),
                     );
@@ -3208,7 +3204,7 @@ mod tests {
             grok_acp: None,
             screen: Arc::new(std::sync::RwLock::new(screen)),
             launch_phase_active: Arc::new(AtomicBool::new(true)),
-            inject_port: 0,
+            inject: InjectAddr::default(),
             user_activity_cooldown_ms: cooldown_ms,
         }
     }
@@ -3292,6 +3288,10 @@ mod tests {
         side
     }
 
+    fn addr(port: u16) -> InjectAddr {
+        InjectAddr { port, token: None }
+    }
+
     fn commits(n: &Arc<AtomicUsize>) -> usize {
         n.load(Ordering::SeqCst)
     }
@@ -3330,8 +3330,8 @@ mod tests {
         let mut lr = LivenessRefresh::with_side(Some(side));
         for k in 0..60 {
             let t = T0 + k as f64;
-            lr.refresh(&fx.delivery, "halo", NP, IP, GAP, t);
-            lr.refresh(&fx.delivery, "halo", NP, IP, GAP, t + 0.5);
+            lr.refresh(&fx.delivery, "halo", NP, &addr(IP), GAP, t);
+            lr.refresh(&fx.delivery, "halo", NP, &addr(IP), GAP, t + 0.5);
         }
         // Old code: 4 autocommits per pass x 60 passes = 240.
         assert_eq!(commits(&n), 7, "k = 0, 9, 18, 27, 36, 45, 54");
@@ -3346,7 +3346,7 @@ mod tests {
             let mut side = relaxed_side(&fx.path, 5000);
             let n = side.count_commits();
             let mut lr = LivenessRefresh::with_side(Some(side));
-            lr.refresh(&fx.delivery, "halo", NP, IP, GAP, T0);
+            lr.refresh(&fx.delivery, "halo", NP, &addr(IP), GAP, T0);
             assert_eq!(commits(&n), 1);
             let (mut name, mut ip) = ("halo", IP);
             match case {
@@ -3358,7 +3358,7 @@ mod tests {
                 "invalidate" => lr.invalidate(),
                 _ => {}
             }
-            lr.refresh(&fx.delivery, name, NP, ip, GAP, T0 + 1.0);
+            lr.refresh(&fx.delivery, name, NP, &addr(ip), GAP, T0 + 1.0);
             commits(&n) - 1
         };
         for case in ["name", "inject", "row", "invalidate"] {
@@ -3377,18 +3377,18 @@ mod tests {
 
         let blocker = HcomDb::open_raw_with(&fx.path, PROD).unwrap();
         blocker.conn().execute_batch("BEGIN IMMEDIATE").unwrap();
-        lr.refresh(&fx.delivery, "halo", NP, IP, GAP, T0);
+        lr.refresh(&fx.delivery, "halo", NP, &addr(IP), GAP, T0);
         assert_eq!(commits(&n), 0);
         assert!(lr.last_ok.is_none(), "a busy failure takes no stamp");
         blocker.conn().execute_batch("ROLLBACK").unwrap();
 
-        lr.refresh(&fx.delivery, "halo", NP, IP, GAP, T0 + 1.0);
+        lr.refresh(&fx.delivery, "halo", NP, &addr(IP), GAP, T0 + 1.0);
         assert_eq!(commits(&n), 1);
         assert_eq!(lr.last_ok, Some(T0 + 1.0));
 
         // Missing instance row: the commit lands but nothing is stamped.
         let mut lr = LivenessRefresh::with_side(Some(relaxed_side(&fx.path, 50)));
-        lr.refresh(&fx.delivery, "ghost", NP, IP, GAP, T0 + 2.0);
+        lr.refresh(&fx.delivery, "ghost", NP, &addr(IP), GAP, T0 + 2.0);
         assert!(lr.last_ok.is_none());
     }
 
@@ -3406,13 +3406,13 @@ mod tests {
         };
         assert_eq!((sync(&side), sync(&fx.delivery)), (1, 2));
         let mut lr = LivenessRefresh::with_side(Some(side));
-        lr.refresh(&fx.delivery, "halo", NP, IP, GAP, T0);
+        lr.refresh(&fx.delivery, "halo", NP, &addr(IP), GAP, T0);
         assert_eq!((commits(&side_n), commits(&delivery_n)), (1, 0));
 
         // Without a side connection the write falls back to the FULL delivery
         // connection: liveness is never skipped.
         let mut lr = LivenessRefresh::with_side(None);
-        lr.refresh(&fx.delivery, "halo", NP, IP, GAP, T0);
+        lr.refresh(&fx.delivery, "halo", NP, &addr(IP), GAP, T0);
         assert_eq!(commits(&delivery_n), 1);
     }
 

@@ -653,7 +653,8 @@ fn attach_runtime_state(
             .map_err(|e| format!("failed to register notify port: {}", e))?;
     }
     if orphan.inject_port != 0 {
-        db.register_inject_port(instance_name, orphan.inject_port)
+        // The agent's own proxy adds its token back on its next refresh.
+        db.upsert_notify_endpoint(instance_name, "inject", orphan.inject_port)
             .map_err(|e| format!("failed to register inject port: {}", e))?;
     }
 

@@ -23,6 +23,7 @@ pub struct TermArgs {
 }
 use crate::identity::resolve_display_name;
 use crate::paths::hcom_dir;
+use crate::pty::inject::InjectAddr;
 use crate::shared::CommandContext;
 
 /// PTY debug flag file path.
@@ -30,41 +31,36 @@ fn flag_path() -> PathBuf {
     hcom_dir().join(".tmp").join("pty_debug_on")
 }
 
-/// Look up inject port for an instance.
+/// How to reach the terminal of an instance.
 ///
-/// The inject port is a bidirectional RPC server (input bytes / `\x00SCREEN\n`
-/// query) — it shares the `notify_endpoints` table with wake endpoints but
+/// The inject port is a bidirectional RPC server (input bytes / screen
+/// queries) — it shares the `notify_endpoints` table with wake endpoints but
 /// uses a different protocol. See `crate::notify::WakeKind` for the wake kinds.
-fn get_inject_port(db: &HcomDb, instance_name: &str) -> Option<i32> {
-    db.conn()
-        .query_row(
-            "SELECT port FROM notify_endpoints WHERE instance = ?1 AND kind = 'inject'",
-            rusqlite::params![instance_name],
-            |row| row.get(0),
-        )
-        .ok()
+fn get_inject_addr(db: &HcomDb, instance_name: &str) -> Option<InjectAddr> {
+    db.get_inject_addr(instance_name).ok().flatten()
 }
 
 /// Get all instances that have an inject port registered.
 ///
-/// Returns `(instance_name, inject_port)` pairs. An inject port means the
-/// instance is running a PTY screen-query RPC server (registered by the PTY
-/// manager); having one is the queryable-via-`hcom term` signal.
-fn get_pty_instances(db: &HcomDb) -> Vec<(String, i32)> {
+/// An inject port means the instance is running a PTY screen-query RPC server
+/// (registered by the PTY manager); having one is the queryable-via-`hcom term`
+/// signal.
+fn get_pty_instances(db: &HcomDb) -> Vec<(String, InjectAddr)> {
     let mut stmt = match db
         .conn()
-        .prepare("SELECT instance, port FROM notify_endpoints WHERE kind = 'inject'")
+        .prepare("SELECT instance FROM notify_endpoints WHERE kind = 'inject'")
     {
         Ok(s) => s,
         Err(_) => return Vec::new(),
     };
 
-    stmt.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, i32>(1)?))
-    })
-    .ok()
-    .map(|rows| rows.filter_map(|r| r.ok()).collect())
-    .unwrap_or_default()
+    stmt.query_map([], |row| row.get::<_, String>(0))
+        .map(|rows| {
+            rows.flatten()
+                .filter_map(|name| get_inject_addr(db, &name).map(|inject| (name, inject)))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Why `name` has no screen to read or inject into.
@@ -85,12 +81,14 @@ fn no_terminal_error(db: &HcomDb, name: &str) -> String {
     }
 }
 
-/// Send data on a single TCP connection.
-fn inject_raw(port: i32, data: &[u8]) -> Result<(), String> {
+/// Have the PTY type `data`, sent on a single TCP connection.
+fn inject_raw(inject: &InjectAddr, data: &[u8]) -> Result<(), String> {
     let mut stream =
-        TcpStream::connect(format!("127.0.0.1:{port}")).map_err(|e| format!("connect: {e}"))?;
+        TcpStream::connect(("127.0.0.1", inject.port)).map_err(|e| format!("connect: {e}"))?;
     stream.set_write_timeout(Some(Duration::from_secs(2))).ok();
-    stream.write_all(data).map_err(|e| format!("write: {e}"))?;
+    stream
+        .write_all(&inject.text_request(data))
+        .map_err(|e| format!("write: {e}"))?;
     Ok(())
 }
 
@@ -100,17 +98,17 @@ pub fn inject_text_remote_result(
     text: &str,
     enter: bool,
 ) -> Result<String, String> {
-    let port = get_inject_port(db, name).ok_or_else(|| no_terminal_error(db, name))?;
+    let inject = &get_inject_addr(db, name).ok_or_else(|| no_terminal_error(db, name))?;
 
     if !text.is_empty() {
-        inject_raw(port, text.as_bytes())?;
+        inject_raw(inject, text.as_bytes())?;
     }
     if enter {
         if !text.is_empty() {
-            let rendered = wait_for_text_rendered(port, text);
+            let rendered = wait_for_text_rendered(inject, text);
             std::thread::sleep(crate::delivery::PRE_ENTER_SETTLE);
-            inject_raw(port, b"\r")?;
-            if rendered && !submit(port, text) {
+            inject_raw(inject, b"\r")?;
+            if rendered && !submit(inject, text) {
                 return Err(format!(
                     "Typed {} chars into {name}, but Enter did not submit them. \
                      Check `hcom term {name}`, then retry with: hcom term inject {name} --enter",
@@ -118,7 +116,7 @@ pub fn inject_text_remote_result(
                 ));
             }
         } else {
-            inject_raw(port, b"\r")?;
+            inject_raw(inject, b"\r")?;
         }
     }
 
@@ -138,10 +136,10 @@ pub fn inject_text_remote_result(
 /// through once the deadline passes — same best-effort behavior as before.
 const TEXT_RENDER_TIMEOUT: Duration = Duration::from_secs(2);
 
-fn wait_for_text_rendered(port: i32, text: &str) -> bool {
+fn wait_for_text_rendered(inject: &InjectAddr, text: &str) -> bool {
     let deadline = Instant::now() + TEXT_RENDER_TIMEOUT;
     while Instant::now() < deadline {
-        if input_box_holds(port, text) {
+        if input_box_holds(inject, text) {
             return true;
         }
         std::thread::sleep(Duration::from_millis(30));
@@ -150,8 +148,8 @@ fn wait_for_text_rendered(port: i32, text: &str) -> bool {
 }
 
 /// Whether the input box holds exactly `text`.
-fn input_box_holds(port: i32, text: &str) -> bool {
-    query_screen(port)
+fn input_box_holds(inject: &InjectAddr, text: &str) -> bool {
+    query_screen(inject)
         .is_some_and(|screen| screen.get("input_text").and_then(|v| v.as_str()) == Some(text))
 }
 
@@ -162,15 +160,15 @@ const SUBMIT_RETRY: Duration = Duration::from_secs(1);
 /// Wait until the text left the input box after Enter, pressing Enter again
 /// while it is still there: a TUI that is starting up can accept text before it
 /// accepts Enter. Presses only when the box still holds exactly our text.
-fn submit(port: i32, text: &str) -> bool {
+fn submit(inject: &InjectAddr, text: &str) -> bool {
     let start = Instant::now();
     let mut pressed = start;
-    while input_box_holds(port, text) {
+    while input_box_holds(inject, text) {
         if start.elapsed() >= SUBMIT_TIMEOUT {
             return false;
         }
         if pressed.elapsed() >= SUBMIT_RETRY {
-            if inject_raw(port, b"\r").is_err() {
+            if inject_raw(inject, b"\r").is_err() {
                 return false;
             }
             pressed = Instant::now();
@@ -195,11 +193,11 @@ fn inject_text(db: &HcomDb, name: &str, text: &str, enter: bool) -> i32 {
 }
 
 /// Send screen query to inject port, get back parsed JSON.
-fn query_screen(port: i32) -> Option<serde_json::Value> {
-    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).ok()?;
+fn query_screen(inject: &InjectAddr) -> Option<serde_json::Value> {
+    let mut stream = TcpStream::connect(("127.0.0.1", inject.port)).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(2))).ok();
-    stream.write_all(b"\x00SCREEN\n").ok()?;
+    stream.write_all(&inject.screen_request()).ok()?;
     stream.shutdown(std::net::Shutdown::Write).ok()?;
 
     let mut data = Vec::new();
@@ -216,9 +214,9 @@ pub fn read_instance_screen(
     raw_json: bool,
     clean: bool,
 ) -> Result<String, String> {
-    let port = get_inject_port(db, name).ok_or_else(|| no_terminal_error(db, name))?;
-    let result = query_screen(port)
-        .ok_or_else(|| format!("No response from '{}' (port {}).", name, port))?;
+    let inject = &get_inject_addr(db, name).ok_or_else(|| no_terminal_error(db, name))?;
+    let result = query_screen(inject)
+        .ok_or_else(|| format!("No response from '{name}' (port {}).", inject.port))?;
     if raw_json {
         Ok(serde_json::to_string(&result).unwrap_or_default())
     } else {
@@ -375,14 +373,14 @@ fn handle_screen(db: &HcomDb, argv: &[String]) -> i32 {
     let name = name.map(|n| resolve_display_name(db, n).unwrap_or_else(|| n.to_string()));
 
     if let Some(ref name) = name {
-        let port = match get_inject_port(db, name) {
+        let inject = match get_inject_addr(db, name) {
             Some(p) => p,
             None => {
                 eprintln!("Error: {}", no_terminal_error(db, name));
                 return 1;
             }
         };
-        match query_screen(port) {
+        match query_screen(&inject) {
             Some(result) => {
                 if raw_json {
                     println!("{}", serde_json::to_string(&result).unwrap_or_default());
@@ -392,7 +390,7 @@ fn handle_screen(db: &HcomDb, argv: &[String]) -> i32 {
                 0
             }
             None => {
-                println!("No response from '{name}' (port {port}).");
+                println!("No response from '{name}' (port {}).", inject.port);
                 1
             }
         }
@@ -405,8 +403,8 @@ fn handle_screen(db: &HcomDb, argv: &[String]) -> i32 {
         }
 
         let mut found = false;
-        for (inst_name, port) in &instances {
-            if let Some(result) = query_screen(*port) {
+        for (inst_name, inject) in &instances {
+            if let Some(result) = query_screen(inject) {
                 if found {
                     println!();
                 }
@@ -420,7 +418,7 @@ fn handle_screen(db: &HcomDb, argv: &[String]) -> i32 {
                 }
                 found = true;
             } else {
-                println!("[{inst_name}] not responding (port {port})");
+                println!("[{inst_name}] not responding (port {})", inject.port);
             }
         }
 

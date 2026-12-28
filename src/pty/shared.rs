@@ -492,7 +492,7 @@ pub(super) fn start_delivery_thread(
     running: Arc<AtomicBool>,
     delivery_state: Arc<RwLock<ScreenState>>,
     launch_phase_active: Arc<AtomicBool>,
-    inject_port: u16,
+    inject: super::inject::InjectAddr,
     target: PtyTarget,
     notify_port: Arc<AtomicU16>,
     current_name: Arc<RwLock<String>>,
@@ -548,7 +548,7 @@ pub(super) fn start_delivery_thread(
                     &format!("Registered notify port {}", notify.port()),
                 );
                 // Register inject port for screen queries
-                if let Err(e) = db.register_inject_port(&instance_name, inject_port) {
+                if let Err(e) = db.register_inject_port(&instance_name, &inject) {
                     log_warn(
                         "native",
                         "inject.register_fail",
@@ -577,7 +577,7 @@ pub(super) fn start_delivery_thread(
             screen: delivery_state,
             grok_acp,
             launch_phase_active,
-            inject_port,
+            inject,
             user_activity_cooldown_ms: USER_ACTIVITY_COOLDOWN_MS,
         };
 
@@ -2006,7 +2006,7 @@ No session found matching 'never-saved'"
                 screen: state,
                 grok_acp: None,
                 launch_phase_active: launch,
-                inject_port: 0,
+                inject: Default::default(),
                 user_activity_cooldown_ms: 3000,
             };
             let gate = crate::delivery::evaluate_gate(&config, &delivery, true);
@@ -2054,7 +2054,7 @@ No session found matching 'never-saved'"
                 screen: state,
                 grok_acp: None,
                 launch_phase_active: launch,
-                inject_port: 0,
+                inject: Default::default(),
                 user_activity_cooldown_ms: 3000,
             };
             let gate = crate::delivery::evaluate_gate(&config, &delivery, true);

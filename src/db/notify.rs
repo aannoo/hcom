@@ -15,7 +15,10 @@ use anyhow::Result;
 use rusqlite::params;
 
 use super::HcomDb;
+use crate::pty::inject::InjectAddr;
 use crate::shared::time::now_epoch_f64;
+
+const INJECT_TOKEN_PREFIX: &str = "inject_token:";
 
 impl HcomDb {
     /// Register notify endpoint for PTY wake-ups
@@ -26,8 +29,28 @@ impl HcomDb {
     }
 
     /// Register inject port for screen queries
-    pub fn register_inject_port(&self, name: &str, port: u16) -> Result<()> {
-        self.upsert_notify_endpoint(name, "inject", port)
+    pub fn register_inject_port(&self, name: &str, inject: &InjectAddr) -> Result<()> {
+        // The token first: a client that sees the port must find it.
+        self.publish_inject_token(inject)?;
+        self.upsert_notify_endpoint(name, "inject", inject.port)
+    }
+
+    /// Kept by port, so a renamed agent stays reachable and a new server that
+    /// gets an old port number replaces the token.
+    fn publish_inject_token(&self, inject: &InjectAddr) -> Result<()> {
+        self.kv_set(
+            &format!("{INJECT_TOKEN_PREFIX}{}", inject.port),
+            inject.token.as_deref(),
+        )
+    }
+
+    /// How to reach an instance's inject server, if it has one.
+    pub fn get_inject_addr(&self, name: &str) -> Result<Option<InjectAddr>> {
+        let Some(port) = self.get_notify_endpoint_port(name, "inject") else {
+            return Ok(None);
+        };
+        let token = self.kv_get(&format!("{INJECT_TOKEN_PREFIX}{port}"))?;
+        Ok(Some(InjectAddr { port, token }))
     }
 
     /// Delete notify endpoints for an instance
@@ -61,7 +84,7 @@ impl HcomDb {
         &self,
         name: &str,
         notify_port: u16,
-        inject_port: u16,
+        inject: &InjectAddr,
     ) -> Result<()> {
         let now = now_epoch_f64();
         let mut stmt = self.conn.prepare_cached(
@@ -72,19 +95,29 @@ impl HcomDb {
                  updated_at = excluded.updated_at",
         )?;
         stmt.execute(params![name, "pty", notify_port as i64, now])?;
-        stmt.execute(params![name, "inject", inject_port as i64, now])?;
+        if stmt.execute(params![name, "inject", inject.port as i64, now])? > 0 {
+            self.publish_inject_token(inject)?;
+        }
         Ok(())
     }
 
     /// Delete PTY endpoints of missing instances not refreshed within `grace_secs`.
     pub fn prune_orphan_endpoints(&self, grace_secs: f64) -> Result<usize> {
-        Ok(self.conn.execute(
+        let pruned = self.conn.execute(
             "DELETE FROM notify_endpoints
              WHERE kind IN ('pty', 'inject')
                AND updated_at < ?
                AND instance NOT IN (SELECT name FROM instances)",
             params![now_epoch_f64() - grace_secs],
-        )?)
+        )?;
+        self.conn.execute(
+            "DELETE FROM kv
+             WHERE key >= 'inject_token:' AND key < 'inject_token;'
+               AND NOT EXISTS (SELECT 1 FROM notify_endpoints
+                               WHERE kind = 'inject' AND 'inject_token:' || port = kv.key)",
+            [],
+        )?;
+        Ok(pruned)
     }
 
     /// Delete a specific notify endpoint by instance and kind.
@@ -139,12 +172,20 @@ impl HcomDb {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{cleanup_test_db, setup_full_test_db};
+    use super::InjectAddr;
+
+    fn addr(port: u16, token: &str) -> InjectAddr {
+        InjectAddr {
+            port,
+            token: Some(token.to_string()),
+        }
+    }
 
     #[test]
     fn test_register_inject_port_inserts() {
         let (db, db_path) = setup_full_test_db();
 
-        db.register_inject_port("test", 5555).unwrap();
+        db.register_inject_port("test", &addr(5555, "a")).unwrap();
 
         let port: i64 = db
             .conn
@@ -163,8 +204,8 @@ mod tests {
     fn test_register_inject_port_upserts() {
         let (db, db_path) = setup_full_test_db();
 
-        db.register_inject_port("test", 5555).unwrap();
-        db.register_inject_port("test", 6666).unwrap();
+        db.register_inject_port("test", &addr(5555, "a")).unwrap();
+        db.register_inject_port("test", &addr(6666, "b")).unwrap();
 
         let port: i64 = db
             .conn
@@ -204,8 +245,10 @@ mod tests {
         };
 
         // A stopped instance's delivery loop must not resurrect its endpoints.
-        db.refresh_pty_endpoints("gone", 5555, 5556).unwrap();
+        db.refresh_pty_endpoints("gone", 5555, &addr(5556, "gone"))
+            .unwrap();
         assert_eq!(count("gone"), 0);
+        assert_eq!(db.kv_get("inject_token:5556").unwrap(), None);
 
         db.conn
             .execute(
@@ -213,17 +256,33 @@ mod tests {
                 [],
             )
             .unwrap();
-        db.refresh_pty_endpoints("live", 6665, 6666).unwrap();
+        db.refresh_pty_endpoints("live", 6665, &addr(6666, "live"))
+            .unwrap();
         assert_eq!(count("live"), 2);
 
         // Pre-existing orphans: pruned only once past the grace window, and
         // only PTY kinds.
         db.register_notify_port("orphan", 7777).unwrap();
         db.upsert_notify_endpoint("orphan", "listen", 7778).unwrap();
+        db.register_inject_port("dead", &addr(8888, "dead"))
+            .unwrap();
         assert_eq!(db.prune_orphan_endpoints(60.0).unwrap(), 0);
+        let token_of = |name: &str| db.get_inject_addr(name).unwrap().and_then(|a| a.token);
+        assert_eq!(token_of("dead").as_deref(), Some("dead"));
+        db.delete_notify_endpoints("dead").unwrap();
         assert_eq!(db.prune_orphan_endpoints(-1.0).unwrap(), 1);
         assert_eq!(count("orphan"), 1);
         assert_eq!(count("live"), 2);
+        assert_eq!(token_of("live").as_deref(), Some("live"));
+        assert_eq!(db.kv_get("inject_token:8888").unwrap(), None);
+
+        // A proxy from before tokens that got a port someone else had.
+        let old = InjectAddr {
+            port: 6666,
+            token: None,
+        };
+        db.refresh_pty_endpoints("live", 6665, &old).unwrap();
+        assert_eq!(token_of("live"), None);
 
         cleanup_test_db(db_path);
     }

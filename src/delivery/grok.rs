@@ -1196,7 +1196,7 @@ pub(super) fn run(
             if super::instance_owns_process_binding(db, process_id, current_name) {
                 let _ = db.update_heartbeat(current_name);
                 let _ = db.register_notify_port(current_name, notify.port());
-                let _ = db.register_inject_port(current_name, state.inject_port);
+                let _ = db.register_inject_port(current_name, &state.inject);
             }
             heartbeat = Instant::now();
         }
@@ -2487,7 +2487,7 @@ done
             screen: Arc::new(RwLock::new(Default::default())),
             grok_acp: None,
             launch_phase_active: Arc::new(AtomicBool::new(false)),
-            inject_port: 0,
+            inject: Default::default(),
             user_activity_cooldown_ms: 0,
         };
         let mut name = "nova".to_string();

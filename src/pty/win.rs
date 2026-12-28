@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use super::ProxyConfig;
-use super::inject::{InjectResult, InjectServer, QueryCommand};
+use super::inject::{InjectAddr, InjectResult, InjectServer, QueryCommand};
 use super::screen::ScreenTracker;
 use super::shared;
 use super::stdout_queue::{Cutoff, StdoutQueue};
@@ -255,7 +255,7 @@ impl Proxy {
         // A dedicated coordinator owns delivery-thread startup (ready-or-timeout
         // gated); the reader can't, since it blocks in read() and cannot run a
         // timer while the child is idle.
-        let coordinator_handle = self.spawn_delivery_coordinator(inject_port);
+        let coordinator_handle = self.spawn_delivery_coordinator(inject_server.addr());
         self.spawn_stdin_thread();
         self.spawn_inject_thread(inject_server);
         self.spawn_resize_watcher();
@@ -384,7 +384,7 @@ impl Proxy {
     /// Pending`] it keeps the handle and stops retrying — a retry would spawn a
     /// second delivery thread and double-deliver (#6). A transient up-front
     /// `Err` sets `launch_failed` and retries on the next tick.
-    fn spawn_delivery_coordinator(&self, inject_port: u16) -> JoinHandle<()> {
+    fn spawn_delivery_coordinator(&self, inject: InjectAddr) -> JoinHandle<()> {
         let running = self.running.clone();
         let ready_signaled = self.ready_signaled.clone();
         let screen_state = self.screen_state.clone();
@@ -414,7 +414,7 @@ impl Proxy {
                         running.clone(),
                         screen_state.clone(),
                         launch_phase.clone(),
-                        inject_port,
+                        inject.clone(),
                         target.clone(),
                         notify_port.clone(),
                         current_name.clone(),
@@ -955,7 +955,7 @@ impl Proxy {
             let mut stalled_since: Option<Instant> = None;
             while running.load(Ordering::Acquire) {
                 // Drain the accept queue.
-                while matches!(inject_server.accept(), Ok(true)) {}
+                while inject_server.accept() {}
                 // Preserve connection order. `hcom term inject --enter` sends
                 // text and Enter on two consecutive TCP connections; processing
                 // newest-first delivers Enter before the text and leaves the
@@ -964,7 +964,7 @@ impl Proxy {
                 let mut index = 0;
                 while index < inject_server.client_count() {
                     let completed = match inject_server.read_client(index) {
-                        Ok(InjectResult::Inject(text)) => {
+                        InjectResult::Inject(text) => {
                             trace::bytes(Hop::Inject, text.as_bytes());
                             shared::note_injected_text(&screen_state, &text);
                             if let Ok(mut w) = writer.lock() {
@@ -995,7 +995,7 @@ impl Proxy {
                         // eagerly-maintained snapshot the reader refreshes, so an
                         // idle agent (reader blocked in read()) still answers
                         // immediately rather than hanging or returning "" (#4).
-                        Ok(InjectResult::Query(q)) => {
+                        InjectResult::Query(q) => {
                             match q.command {
                                 QueryCommand::Screen => {
                                     let dump = screen_snapshot
@@ -1008,8 +1008,8 @@ impl Proxy {
                             }
                             true
                         }
-                        Ok(InjectResult::Pending) => false,
-                        Err(_) => true,
+                        InjectResult::Pending => false,
+                        InjectResult::Dropped => true,
                     };
                     if completed {
                         stalled_since = None;

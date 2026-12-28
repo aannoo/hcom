@@ -5589,7 +5589,7 @@ mod tests {
             screen: std::sync::Arc::new(std::sync::RwLock::new(screen)),
             grok_acp: None,
             launch_phase_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            inject_port: 0,
+            inject: Default::default(),
             user_activity_cooldown_ms: 3000,
         }
     }
@@ -5704,7 +5704,10 @@ mod tests {
             })),
             grok_acp: None,
             launch_phase_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            inject_port,
+            inject: crate::pty::inject::InjectAddr {
+                port: inject_port,
+                token: None,
+            },
             user_activity_cooldown_ms: 3000,
         }
     }

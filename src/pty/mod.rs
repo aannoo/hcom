@@ -12,7 +12,7 @@ mod conpty;
 mod console_input;
 #[cfg(unix)]
 mod forward;
-mod inject;
+pub(crate) mod inject;
 #[cfg(unix)]
 mod program_resume;
 pub mod screen;
@@ -1108,7 +1108,7 @@ impl Proxy {
                             self.running.clone(),
                             self.delivery_state.clone(),
                             self.launch_phase_active.clone(),
-                            self.inject_server.port(),
+                            self.inject_server.addr(),
                             self.config.target.clone(),
                             self.notify_port.clone(),
                             self.current_name.clone(),
@@ -1315,7 +1315,7 @@ impl Proxy {
                                     self.running.clone(),
                                     self.delivery_state.clone(),
                                     self.launch_phase_active.clone(),
-                                    self.inject_server.port(),
+                                    self.inject_server.addr(),
                                     self.config.target.clone(),
                                     self.notify_port.clone(),
                                     self.current_name.clone(),
@@ -1418,9 +1418,9 @@ impl Proxy {
                 && let Some(revents) = poll_fds[idx].revents()
                 && revents.contains(PollFlags::POLLIN)
             {
-                // If accept() returns WouldBlock (false), skip the listener next
-                // iteration to break the macOS spurious-POLLIN busy-loop.
-                if !self.inject_server.accept()? {
+                // If nothing was accepted, skip the listener next iteration to
+                // break the macOS spurious-POLLIN busy-loop.
+                if !self.inject_server.accept() {
                     listener_backoff = true;
                 }
             }
@@ -1433,7 +1433,7 @@ impl Proxy {
                 {
                     match self
                         .inject_server
-                        .read_client_with_budget(i, QUEUE_LIMIT.saturating_sub(child_input.len()))?
+                        .read_client_with_budget(i, QUEUE_LIMIT.saturating_sub(child_input.len()))
                     {
                         inject::InjectResult::Inject(text) => {
                             if !child_exited {
@@ -1453,7 +1453,7 @@ impl Proxy {
                                 client.respond("error: unknown command\n");
                             }
                         },
-                        inject::InjectResult::Pending => {}
+                        inject::InjectResult::Pending | inject::InjectResult::Dropped => {}
                     }
                 }
             }
