@@ -195,21 +195,32 @@ pub fn forget(db: &HcomDb, process: &TrackedProcess) -> Result<()> {
     Ok(())
 }
 
-/// PIDs that rows of this device say are theirs.
+/// PIDs that rows of this device say are theirs. One recorded in another PID
+/// namespace is some other process than ours with that number.
 fn active_pids(conn: &Connection) -> Result<HashSet<u32>> {
+    let own_namespace = crate::sys::process::own_pid_namespace();
     let mut stmt = conn.prepare(
-        "SELECT pid FROM instances
+        "SELECT pid, CASE WHEN json_valid(launch_context)
+                     THEN json_extract(launch_context, '$.pid_namespace') END
+         FROM instances
          WHERE pid IS NOT NULL AND COALESCE(origin_device_id, '') = ''",
     )?;
-    let pids = stmt.query_map([], |row| row.get(0))?;
-    Ok(pids.collect::<rusqlite::Result<_>>()?)
+    let mut rows = stmt.query([])?;
+    let mut pids = HashSet::new();
+    while let Some(row) = rows.next()? {
+        let namespace: Option<String> = row.get(1)?;
+        if namespace.is_none() || namespace == own_namespace {
+            pids.insert(row.get(0)?);
+        }
+    }
+    Ok(pids)
 }
 
 /// Running processes that no live row has the PID of.
 ///
-/// Forgets those that are gone, whose PID passed to another process, or that a
-/// live row accounts for. Entries from another PID namespace are kept for a
-/// caller that can judge them, but not returned.
+/// Forgets those that are gone or whose PID passed to another process. Kept but
+/// not returned: entries from another PID namespace, for a caller that can
+/// judge them, and those of a live row, which may be about to be stopped.
 pub fn orphans(db: &HcomDb) -> Vec<TrackedProcess> {
     let list = || {
         if load(db.conn())?.is_empty() {
@@ -222,11 +233,11 @@ pub fn orphans(db: &HcomDb) -> Vec<TrackedProcess> {
                 if process.in_foreign_namespace() {
                     continue;
                 }
-                if active.contains(&process.pid) || !process.may_be_running() {
+                if !process.may_be_running() {
                     forget(db, &process)?;
-                    continue;
+                } else if !active.contains(&process.pid) {
+                    orphans.push(process);
                 }
-                orphans.push(process);
             }
             Ok(orphans)
         })
@@ -655,19 +666,26 @@ mod tests {
 
     #[test]
     fn a_process_with_a_live_row_is_no_orphan() {
-        for (origin, listed) in [("", false), ("other-device", true)] {
+        // (device and PID namespace of the row, whether it leaves ours an orphan)
+        for (origin, context, listed) in [
+            ("", "", false),
+            ("other-device", "", true),
+            ("", r#"{"pid_namespace":"pid:[1]"}"#, true),
+        ] {
             let (_dir, db) = test_db();
             db.conn()
                 .execute(
-                    "INSERT INTO instances (name, pid, origin_device_id, created_at)
-                     VALUES ('luna', ?1, ?2, 1)",
-                    params![std::process::id(), origin],
+                    "INSERT INTO instances
+                         (name, pid, origin_device_id, launch_context, created_at)
+                     VALUES ('luna', ?1, ?2, ?3, 1)",
+                    params![std::process::id(), origin, context],
                 )
                 .unwrap();
             track(&db, &own_process("", "")).unwrap();
             assert_eq!(!unowned_orphans(db.conn()).unwrap().is_empty(), listed);
             assert_eq!(!orphans(&db).is_empty(), listed);
-            assert_eq!(!tracked(&db).is_empty(), listed);
+            // Kept either way: a stop tracks the process before its row goes.
+            assert_eq!(tracked(&db).len(), 1);
         }
     }
 

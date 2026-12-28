@@ -707,11 +707,17 @@ impl HcomDb {
         self.reopen()?;
         self.init_db()?;
 
-        for process in &processes {
-            crate::pidtrack::track_or_log(self, process);
-        }
-        self.kv_set(DEV_ROOT_KV_KEY, dev_root.as_deref())?;
-        self.log_reset_event()?;
+        self.with_write_scope(|| {
+            for process in &processes {
+                crate::pidtrack::track(self, process)?;
+            }
+            self.kv_set(DEV_ROOT_KV_KEY, dev_root.as_deref())?;
+            self.log_reset_event()
+        })
+        .with_context(|| {
+            let archive = archive_path.as_deref().unwrap_or("the archive");
+            format!("the database was replaced, but its settings and running processes are only in {archive}")
+        })?;
         Ok(archive_path)
     }
 

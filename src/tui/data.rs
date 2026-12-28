@@ -24,5 +24,10 @@ pub trait DataSource {
 
 /// Create the DB-backed DataSource.
 pub fn create_data_source() -> Box<dyn DataSource> {
+    // The TUI reads through a connection of its own that can't write, so bring
+    // the database up to date first. A failure shows up in its reads.
+    if let Err(e) = crate::db::HcomDb::open() {
+        crate::log::log_warn("tui", "db.open_failed", &format!("{e:#}"));
+    }
     Box::new(crate::tui::db::DbDataSource::new())
 }
