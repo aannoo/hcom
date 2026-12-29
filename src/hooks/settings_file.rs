@@ -27,6 +27,12 @@ pub enum SettingsFileError {
     },
     #[error("{} must be a JSON object", path.display())]
     RootNotObject { path: PathBuf },
+    #[error("`{key}` in {} must be {expected}", path.display())]
+    WrongType {
+        path: PathBuf,
+        key: &'static str,
+        expected: &'static str,
+    },
     #[error("atomic write to {} failed: {source}", path.display())]
     WriteFailed {
         path: PathBuf,

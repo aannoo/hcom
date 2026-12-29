@@ -308,9 +308,10 @@ pub fn verify_antigravity_hooks_installed(check_permissions: bool) -> bool {
 /// hooks.json is missing, unreadable, or invalid \u2014 so a partially broken
 /// install does not leave stale `command(hcom ...)` allow-rules behind.
 pub fn remove_antigravity_hooks() -> bool {
-    antigravity_cleanup_dirs().iter().all(|dir| {
-        remove_hooks_lifecycle_block_at(&antigravity_hooks_path(dir))
-            && remove_antigravity_permissions_at(&antigravity_settings_path(dir))
+    antigravity_cleanup_dirs().iter().fold(true, |ok, dir| {
+        let hooks_ok = remove_hooks_lifecycle_block_at(&antigravity_hooks_path(dir));
+        let permissions_ok = remove_antigravity_permissions_at(&antigravity_settings_path(dir));
+        hooks_ok && permissions_ok && ok
     })
 }
 
@@ -717,23 +718,24 @@ fn antigravity_permission_rules() -> Vec<String> {
 /// Merge hcom permission rules into `~/.gemini/antigravity-cli/settings.json`.
 /// Preserves any other keys and pre-existing entries in `permissions.allow`.
 fn setup_antigravity_permissions() -> Result<(), SettingsFileError> {
-    let mut settings = SettingsFile::load(&get_antigravity_settings_path())?;
+    let path = get_antigravity_settings_path();
+    let mut settings = SettingsFile::load(&path)?;
+    let wrong_type = |key, expected| SettingsFileError::WrongType {
+        path: path.clone(),
+        key,
+        expected,
+    };
 
-    // A `permissions` or `allow` of another type is left alone; verify reports it.
-    let Some(allow) = settings
+    let allow = settings
         .root
         .entry("permissions")
         .or_insert_with(|| json!({}))
         .as_object_mut()
-        .and_then(|permissions| {
-            permissions
-                .entry("allow")
-                .or_insert_with(|| json!([]))
-                .as_array_mut()
-        })
-    else {
-        return Ok(());
-    };
+        .ok_or_else(|| wrong_type("permissions", "a JSON object"))?
+        .entry("allow")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| wrong_type("permissions.allow", "an array"))?;
 
     let mut existing: std::collections::HashSet<String> = allow
         .iter()
@@ -1057,11 +1059,13 @@ mod tests {
 
     #[test]
     #[serial]
-    fn test_setup_leaves_unparsable_settings_alone() {
+    fn test_setup_leaves_unusable_settings_alone() {
         for text in [
             r#"{"theme": "dark",}"#,
             r#"{"theme": "dark""#,
             r#"["dark"]"#,
+            r#"{"permissions": "none"}"#,
+            r#"{"permissions": {"allow": "none"}}"#,
         ] {
             let (_dir, _test_home, hooks_path, _guard) = antigravity_test_env();
             let settings_path = get_antigravity_settings_path();
@@ -1208,6 +1212,40 @@ mod tests {
         std::fs::write(&hooks_path, "{not json").unwrap();
 
         assert!(!remove_antigravity_hooks());
+    }
+
+    #[test]
+    #[serial]
+    fn test_remove_continues_after_invalid_hooks_json() {
+        let _guard = EnvGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let workspace = dir.path().join("workspace");
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::set_var("HCOM_DIR", workspace.join(".hcom"));
+            std::env::remove_var("GEMINI_CLI_HOME");
+        }
+        let gemini_dirs = [home.join(".gemini"), workspace.join(".gemini")];
+        for gemini_dir in &gemini_dirs {
+            let hooks = antigravity_hooks_path(gemini_dir);
+            let settings = antigravity_settings_path(gemini_dir);
+            std::fs::create_dir_all(hooks.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+            std::fs::write(&hooks, "{not json").unwrap();
+            std::fs::write(
+                &settings,
+                r#"{"permissions": {"allow": ["command(hcom send)", "custom"]}}"#,
+            )
+            .unwrap();
+        }
+
+        assert!(!remove_antigravity_hooks());
+
+        for gemini_dir in &gemini_dirs {
+            let settings = SettingsFile::load(&antigravity_settings_path(gemini_dir)).unwrap();
+            assert_eq!(settings.root["permissions"]["allow"], json!(["custom"]));
+        }
     }
 
     #[test]
