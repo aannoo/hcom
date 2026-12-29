@@ -266,13 +266,9 @@ pub fn try_setup_antigravity_hooks(include_permissions: bool) -> Result<(), Setu
 
     // Agy stores permissions in its own settings.json under `permissions.allow`
     // using `command(...)` rules (not the gemini-cli TOML policy engine).
-    // Before hooks.json, so a settings.json that can't be edited leaves both as
-    // they were.
-    if include_permissions {
-        setup_antigravity_permissions()?;
-    } else {
-        remove_antigravity_permissions();
-    }
+    // Edited in memory first, so a settings.json that can't be edited leaves
+    // both files as they were, and saved once hooks.json is written.
+    let settings = edit_antigravity_permissions(include_permissions)?;
 
     let json_str = serde_json::to_string_pretty(&Value::Object(hooks_root))
         .map_err(SetupError::SerializationFailed)?;
@@ -283,6 +279,9 @@ pub fn try_setup_antigravity_hooks(include_permissions: bool) -> Result<(), Setu
             source: e,
         }
     })?;
+    if let Some(settings) = settings {
+        settings.save()?;
+    }
 
     verify_hooks_at(&hooks_path, include_permissions).map_err(|reason| {
         SetupError::PostWriteVerifyFailed {
@@ -715,19 +714,32 @@ fn antigravity_permission_rules() -> Vec<String> {
     rules
 }
 
-/// Merge hcom permission rules into `~/.gemini/antigravity-cli/settings.json`.
-/// Preserves any other keys and pre-existing entries in `permissions.allow`.
-fn setup_antigravity_permissions() -> Result<(), SettingsFileError> {
+/// Add or remove hcom's rules in `~/.gemini/antigravity-cli/settings.json`.
+/// Returns the file to save, or `None` when it needs no change.
+fn edit_antigravity_permissions(include: bool) -> Result<Option<SettingsFile>, SettingsFileError> {
     let path = get_antigravity_settings_path();
     let mut settings = SettingsFile::load(&path)?;
+    let changed = if include {
+        add_permission_rules(&mut settings.root, &path)?
+    } else {
+        remove_permission_rules(&mut settings.root)
+    };
+    Ok(changed.then_some(settings))
+}
+
+/// Merge hcom permission rules into `permissions.allow`. Preserves any other
+/// keys and pre-existing entries. Returns whether anything changed.
+fn add_permission_rules(
+    root: &mut serde_json::Map<String, Value>,
+    path: &Path,
+) -> Result<bool, SettingsFileError> {
     let wrong_type = |key, expected| SettingsFileError::WrongType {
-        path: path.clone(),
+        path: path.to_path_buf(),
         key,
         expected,
     };
 
-    let allow = settings
-        .root
+    let allow = root
         .entry("permissions")
         .or_insert_with(|| json!({}))
         .as_object_mut()
@@ -741,29 +753,26 @@ fn setup_antigravity_permissions() -> Result<(), SettingsFileError> {
         .iter()
         .filter_map(|v| v.as_str().map(|s| s.to_string()))
         .collect();
+    let before = allow.len();
     for rule in antigravity_permission_rules() {
         if existing.insert(rule.clone()) {
             allow.push(json!(rule));
         }
     }
-    settings.save()
+    Ok(allow.len() != before)
 }
 
-/// Remove hcom rules from agy settings.json. Cleans `permissions.allow` and
-/// `permissions` if they become empty. Leaves the file otherwise untouched.
-fn remove_antigravity_permissions() -> bool {
-    remove_antigravity_permissions_at(&get_antigravity_settings_path())
-}
-
+/// Remove hcom rules from agy settings.json. Leaves the file otherwise untouched.
 fn remove_antigravity_permissions_at(path: &Path) -> bool {
-    if !path.exists() {
-        return true;
-    }
     let Ok(mut settings) = SettingsFile::load(path) else {
         return false;
     };
-    let root = &mut settings.root;
+    !remove_permission_rules(&mut settings.root) || settings.save().is_ok()
+}
 
+/// Remove hcom rules from `permissions.allow`. Cleans `permissions.allow` and
+/// `permissions` if they become empty. Returns whether anything changed.
+fn remove_permission_rules(root: &mut serde_json::Map<String, Value>) -> bool {
     let wanted: std::collections::HashSet<String> =
         antigravity_permission_rules().into_iter().collect();
 
@@ -785,12 +794,7 @@ fn remove_antigravity_permissions_at(path: &Path) -> bool {
             changed = true;
         }
     }
-
-    if !changed {
-        return true;
-    }
-
-    settings.save().is_ok()
+    changed
 }
 
 /// Check that every hcom rule we install is present in agy settings.json.
@@ -1077,6 +1081,38 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), text);
             assert!(!hooks_path.exists());
         }
+    }
+
+    #[test]
+    #[serial]
+    fn test_setup_without_permissions_reports_unparsable_settings() {
+        let (_dir, _test_home, hooks_path, _guard) = antigravity_test_env();
+        let settings_path = get_antigravity_settings_path();
+        std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+        let text = r#"{"permissions": {"allow": ["command(hcom send)"]},}"#;
+        std::fs::write(&settings_path, text).unwrap();
+
+        let err = try_setup_antigravity_hooks(false).unwrap_err().to_string();
+        assert!(err.contains(&settings_path.display().to_string()), "{err}");
+        assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), text);
+        assert!(!hooks_path.exists());
+    }
+
+    #[test]
+    #[serial]
+    fn test_setup_adds_no_permissions_when_hooks_write_fails() {
+        let (_dir, _test_home, hooks_path, _guard) = antigravity_test_env();
+        let settings_path = get_antigravity_settings_path();
+        std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+        std::fs::write(&settings_path, r#"{"theme": "dark"}"#).unwrap();
+        // A file where the hooks directory belongs, so hooks.json can't be written.
+        std::fs::write(hooks_path.parent().unwrap(), "").unwrap();
+
+        assert!(try_setup_antigravity_hooks(true).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&settings_path).unwrap(),
+            r#"{"theme": "dark"}"#
+        );
     }
 
     #[test]
