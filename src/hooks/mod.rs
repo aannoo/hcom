@@ -18,6 +18,7 @@ pub(crate) mod pi_family;
 pub(crate) mod plugin_rpc;
 pub mod qoder;
 pub mod runtime;
+pub(crate) mod settings_file;
 pub mod utils;
 pub mod vibe;
 

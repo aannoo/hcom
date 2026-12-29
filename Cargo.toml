@@ -38,6 +38,7 @@ unicode-segmentation = "1.13.2"
 shell-words = "1"
 toml = "1.1.2"
 toml_edit = "0.25.10"
+jsonc-parser = { version = "0.34.2", default-features = false, features = ["cst", "serde_json"] }
 tempfile = "3"
 rand = "0.10.0"
 glob = "0.3"
