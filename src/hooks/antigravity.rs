@@ -2,6 +2,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 use crate::bootstrap::BOOTSTRAP_MARKER;
+use crate::hooks::settings_file::{SettingsFile, SettingsFileError};
 use crate::transcript::antigravity::CHECKPOINT_TYPE;
 
 #[derive(Debug, thiserror::Error)]
@@ -52,6 +53,8 @@ pub enum SetupError {
     },
     #[error("existing hooks.json at {} must be a JSON object", path.display())]
     ExistingRootNotObject { path: PathBuf },
+    #[error(transparent)]
+    SettingsFile(#[from] SettingsFileError),
     #[error("JSON serialization failed: {0}")]
     SerializationFailed(#[from] serde_json::Error),
     #[error("atomic write to {} failed: {source}", path.display())]
@@ -261,6 +264,12 @@ pub fn try_setup_antigravity_hooks(include_permissions: bool) -> Result<(), Setu
 
     hooks_root.insert("hcom-lifecycle".to_string(), hcom_lifecycle);
 
+    // Agy stores permissions in its own settings.json under `permissions.allow`
+    // using `command(...)` rules (not the gemini-cli TOML policy engine).
+    // Edited in memory first, so a settings.json that can't be edited leaves
+    // both files as they were, and saved once hooks.json is written.
+    let settings = edit_antigravity_permissions(include_permissions)?;
+
     let json_str = serde_json::to_string_pretty(&Value::Object(hooks_root))
         .map_err(SetupError::SerializationFailed)?;
 
@@ -270,13 +279,8 @@ pub fn try_setup_antigravity_hooks(include_permissions: bool) -> Result<(), Setu
             source: e,
         }
     })?;
-
-    // Agy stores permissions in its own settings.json under `permissions.allow`
-    // using `command(...)` rules (not the gemini-cli TOML policy engine).
-    if include_permissions {
-        setup_antigravity_permissions();
-    } else {
-        remove_antigravity_permissions();
+    if let Some(settings) = settings {
+        settings.save()?;
     }
 
     verify_hooks_at(&hooks_path, include_permissions).map_err(|reason| {
@@ -303,9 +307,10 @@ pub fn verify_antigravity_hooks_installed(check_permissions: bool) -> bool {
 /// hooks.json is missing, unreadable, or invalid \u2014 so a partially broken
 /// install does not leave stale `command(hcom ...)` allow-rules behind.
 pub fn remove_antigravity_hooks() -> bool {
-    antigravity_cleanup_dirs().iter().all(|dir| {
-        remove_hooks_lifecycle_block_at(&antigravity_hooks_path(dir))
-            && remove_antigravity_permissions_at(&antigravity_settings_path(dir))
+    antigravity_cleanup_dirs().iter().fold(true, |ok, dir| {
+        let hooks_ok = remove_hooks_lifecycle_block_at(&antigravity_hooks_path(dir));
+        let permissions_ok = remove_antigravity_permissions_at(&antigravity_settings_path(dir));
+        hooks_ok && permissions_ok && ok
     })
 }
 
@@ -709,82 +714,65 @@ fn antigravity_permission_rules() -> Vec<String> {
     rules
 }
 
-/// Merge hcom permission rules into `~/.gemini/antigravity-cli/settings.json`.
-/// Preserves any other keys and pre-existing entries in `permissions.allow`.
-fn setup_antigravity_permissions() -> bool {
+/// Add or remove hcom's rules in `~/.gemini/antigravity-cli/settings.json`.
+/// Returns the file to save, or `None` when it needs no change.
+fn edit_antigravity_permissions(include: bool) -> Result<Option<SettingsFile>, SettingsFileError> {
     let path = get_antigravity_settings_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-
-    let mut root = if path.exists() {
-        match std::fs::read_to_string(&path) {
-            Ok(s) => serde_json::from_str::<Value>(&s)
-                .ok()
-                .and_then(|v| v.as_object().cloned())
-                .unwrap_or_default(),
-            Err(_) => return false,
-        }
+    let mut settings = SettingsFile::load(&path)?;
+    let changed = if include {
+        add_permission_rules(&mut settings.root, &path)?
     } else {
-        serde_json::Map::new()
+        remove_permission_rules(&mut settings.root)
+    };
+    Ok(changed.then_some(settings))
+}
+
+/// Merge hcom permission rules into `permissions.allow`. Preserves any other
+/// keys and pre-existing entries. Returns whether anything changed.
+fn add_permission_rules(
+    root: &mut serde_json::Map<String, Value>,
+    path: &Path,
+) -> Result<bool, SettingsFileError> {
+    let wrong_type = |key, expected| SettingsFileError::WrongType {
+        path: path.to_path_buf(),
+        key,
+        expected,
     };
 
-    let permissions = root
-        .entry("permissions".to_string())
-        .or_insert_with(|| json!({}));
-    let permissions_obj = match permissions.as_object_mut() {
-        Some(o) => o,
-        None => return false,
-    };
-    let allow = permissions_obj
-        .entry("allow".to_string())
-        .or_insert_with(|| json!([]));
-    let allow_arr = match allow.as_array_mut() {
-        Some(a) => a,
-        None => return false,
-    };
+    let allow = root
+        .entry("permissions")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| wrong_type("permissions", "a JSON object"))?
+        .entry("allow")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| wrong_type("permissions.allow", "an array"))?;
 
-    let wanted = antigravity_permission_rules();
-    let mut existing: std::collections::HashSet<String> = allow_arr
+    let mut existing: std::collections::HashSet<String> = allow
         .iter()
         .filter_map(|v| v.as_str().map(|s| s.to_string()))
         .collect();
-    for rule in &wanted {
+    let before = allow.len();
+    for rule in antigravity_permission_rules() {
         if existing.insert(rule.clone()) {
-            allow_arr.push(json!(rule));
+            allow.push(json!(rule));
         }
     }
-
-    let json_str = match serde_json::to_string_pretty(&Value::Object(root)) {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
-    crate::paths::atomic_write(&path, &json_str)
+    Ok(allow.len() != before)
 }
 
-/// Remove hcom rules from agy settings.json. Cleans `permissions.allow` and
-/// `permissions` if they become empty. Leaves the file otherwise untouched.
-fn remove_antigravity_permissions() -> bool {
-    remove_antigravity_permissions_at(&get_antigravity_settings_path())
-}
-
+/// Remove hcom rules from agy settings.json. Leaves the file otherwise untouched.
 fn remove_antigravity_permissions_at(path: &Path) -> bool {
-    if !path.exists() {
-        return true;
-    }
-    let content = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(_) => return false,
+    let Ok(mut settings) = SettingsFile::load(path) else {
+        return false;
     };
-    let mut val: Value = match serde_json::from_str(&content) {
-        Ok(v) => v,
-        Err(_) => return false,
-    };
-    let root = match val.as_object_mut() {
-        Some(o) => o,
-        None => return false,
-    };
+    !remove_permission_rules(&mut settings.root) || settings.save().is_ok()
+}
 
+/// Remove hcom rules from `permissions.allow`. Cleans `permissions.allow` and
+/// `permissions` if they become empty. Returns whether anything changed.
+fn remove_permission_rules(root: &mut serde_json::Map<String, Value>) -> bool {
     let wanted: std::collections::HashSet<String> =
         antigravity_permission_rules().into_iter().collect();
 
@@ -806,30 +794,16 @@ fn remove_antigravity_permissions_at(path: &Path) -> bool {
             changed = true;
         }
     }
-
-    if !changed {
-        return true;
-    }
-
-    let json_str = match serde_json::to_string_pretty(&val) {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
-    crate::paths::atomic_write(path, &json_str)
+    changed
 }
 
 /// Check that every hcom rule we install is present in agy settings.json.
 fn antigravity_permissions_complete(path: &Path) -> bool {
-    if !path.exists() {
-        return false;
-    }
-    let Ok(content) = std::fs::read_to_string(path) else {
+    let Ok(settings) = SettingsFile::load(path) else {
         return false;
     };
-    let Ok(val) = serde_json::from_str::<Value>(&content) else {
-        return false;
-    };
-    let Some(allow) = val
+    let Some(allow) = settings
+        .root
         .get("permissions")
         .and_then(|p| p.get("allow"))
         .and_then(|a| a.as_array())
@@ -1061,6 +1035,88 @@ mod tests {
 
     #[test]
     #[serial]
+    fn test_setup_keeps_comments_in_settings() {
+        let (_dir, _test_home, _hooks_path, _guard) = antigravity_test_env();
+        let settings_path = get_antigravity_settings_path();
+        std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+        let text = r#"{
+  // mine
+  "permissions": {
+    "allow": [
+      "command(git status)" // safe
+    ]
+  }
+}
+"#;
+        std::fs::write(&settings_path, text).unwrap();
+
+        try_setup_antigravity_hooks(true).unwrap();
+        assert!(verify_antigravity_hooks_installed(true));
+        let installed = std::fs::read_to_string(&settings_path).unwrap();
+        assert!(installed.contains("// mine") && installed.contains("// safe"));
+
+        assert!(remove_antigravity_hooks());
+        let removed = std::fs::read_to_string(&settings_path).unwrap();
+        assert!(removed.contains("// mine") && removed.contains("command(git status)"));
+        assert!(!removed.contains("hcom"), "{removed}");
+    }
+
+    #[test]
+    #[serial]
+    fn test_setup_leaves_unusable_settings_alone() {
+        for text in [
+            r#"{"theme": "dark",}"#,
+            r#"{"theme": "dark""#,
+            r#"["dark"]"#,
+            r#"{"permissions": "none"}"#,
+            r#"{"permissions": {"allow": "none"}}"#,
+        ] {
+            let (_dir, _test_home, hooks_path, _guard) = antigravity_test_env();
+            let settings_path = get_antigravity_settings_path();
+            std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+            std::fs::write(&settings_path, text).unwrap();
+
+            let err = try_setup_antigravity_hooks(true).unwrap_err().to_string();
+            assert!(err.contains(&settings_path.display().to_string()), "{err}");
+            assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), text);
+            assert!(!hooks_path.exists());
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn test_setup_without_permissions_reports_unparsable_settings() {
+        let (_dir, _test_home, hooks_path, _guard) = antigravity_test_env();
+        let settings_path = get_antigravity_settings_path();
+        std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+        let text = r#"{"permissions": {"allow": ["command(hcom send)"]},}"#;
+        std::fs::write(&settings_path, text).unwrap();
+
+        let err = try_setup_antigravity_hooks(false).unwrap_err().to_string();
+        assert!(err.contains(&settings_path.display().to_string()), "{err}");
+        assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), text);
+        assert!(!hooks_path.exists());
+    }
+
+    #[test]
+    #[serial]
+    fn test_setup_adds_no_permissions_when_hooks_write_fails() {
+        let (_dir, _test_home, hooks_path, _guard) = antigravity_test_env();
+        let settings_path = get_antigravity_settings_path();
+        std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+        std::fs::write(&settings_path, r#"{"theme": "dark"}"#).unwrap();
+        // A file where the hooks directory belongs, so hooks.json can't be written.
+        std::fs::write(hooks_path.parent().unwrap(), "").unwrap();
+
+        assert!(try_setup_antigravity_hooks(true).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&settings_path).unwrap(),
+            r#"{"theme": "dark"}"#
+        );
+    }
+
+    #[test]
+    #[serial]
     fn test_verify_detects_missing_hooks() {
         let (_dir, _test_home, _hooks_path, _guard) = antigravity_test_env();
         // File doesn't exist
@@ -1192,6 +1248,40 @@ mod tests {
         std::fs::write(&hooks_path, "{not json").unwrap();
 
         assert!(!remove_antigravity_hooks());
+    }
+
+    #[test]
+    #[serial]
+    fn test_remove_continues_after_invalid_hooks_json() {
+        let _guard = EnvGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let workspace = dir.path().join("workspace");
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::set_var("HCOM_DIR", workspace.join(".hcom"));
+            std::env::remove_var("GEMINI_CLI_HOME");
+        }
+        let gemini_dirs = [home.join(".gemini"), workspace.join(".gemini")];
+        for gemini_dir in &gemini_dirs {
+            let hooks = antigravity_hooks_path(gemini_dir);
+            let settings = antigravity_settings_path(gemini_dir);
+            std::fs::create_dir_all(hooks.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+            std::fs::write(&hooks, "{not json").unwrap();
+            std::fs::write(
+                &settings,
+                r#"{"permissions": {"allow": ["command(hcom send)", "custom"]}}"#,
+            )
+            .unwrap();
+        }
+
+        assert!(!remove_antigravity_hooks());
+
+        for gemini_dir in &gemini_dirs {
+            let settings = SettingsFile::load(&antigravity_settings_path(gemini_dir)).unwrap();
+            assert_eq!(settings.root["permissions"]["allow"], json!(["custom"]));
+        }
     }
 
     #[test]

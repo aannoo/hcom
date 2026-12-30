@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use crate::bootstrap;
 use crate::db::{HcomDb, InstanceRow};
+use crate::hooks::settings_file::{SettingsFile, SettingsFileError};
 use crate::hooks::{HookPayload, HookResult};
 use crate::hooks::{antigravity, common};
 use crate::instance_binding;
@@ -1070,13 +1071,6 @@ pub fn get_gemini_settings_path() -> PathBuf {
     gemini_config_dir().join("settings.json")
 }
 
-/// Load Gemini settings from JSON file.
-fn load_gemini_settings(path: &Path) -> Option<serde_json::Map<String, Value>> {
-    let content = std::fs::read_to_string(path).ok()?;
-    let val: Value = serde_json::from_str(&content).ok()?;
-    val.as_object().cloned()
-}
-
 /// Check if a hook dict is an hcom hook.
 fn is_hcom_hook(hook: &Value) -> bool {
     let command = hook.get("command").and_then(|v| v.as_str()).unwrap_or("");
@@ -1207,10 +1201,10 @@ pub fn ensure_hooks_enabled() -> bool {
         return true; // setup_gemini_hooks will handle it
     }
 
-    let mut settings = match load_gemini_settings(&settings_path) {
-        Some(s) => s,
-        None => serde_json::Map::new(),
+    let Ok(mut settings_file) = SettingsFile::load(&settings_path) else {
+        return false;
     };
+    let settings = &mut settings_file.root;
 
     let needs_migration = settings
         .get("hooks")
@@ -1218,14 +1212,12 @@ pub fn ensure_hooks_enabled() -> bool {
         .and_then(|v| v.as_bool())
         .is_some();
 
-    if is_hooks_enabled(&settings) && !needs_migration {
+    if is_hooks_enabled(settings) && !needs_migration {
         return true;
     }
 
-    set_hooks_enabled(&mut settings);
-
-    let json_str = serde_json::to_string_pretty(&Value::Object(settings)).unwrap_or_default();
-    crate::paths::atomic_write(&settings_path, &json_str)
+    set_hooks_enabled(settings);
+    settings_file.save().is_ok()
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -1279,14 +1271,8 @@ pub enum SetupError {
         detected: (u32, u32, u32),
         required: (u32, u32, u32),
     },
-    #[error("JSON serialization failed: {0}")]
-    SerializationFailed(#[from] serde_json::Error),
-    #[error("atomic write to {} failed: {source}", path.display())]
-    AtomicWriteFailed {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
+    #[error(transparent)]
+    SettingsFile(#[from] SettingsFileError),
     #[error("post-write verify failed for {}: {reason}", path.display())]
     PostWriteVerifyFailed {
         path: PathBuf,
@@ -1341,10 +1327,11 @@ pub fn try_setup_gemini_hooks(include_permissions: bool) -> Result<(), SetupErro
         let _ = std::fs::create_dir_all(parent);
     }
 
-    let mut settings = load_gemini_settings(&settings_path).unwrap_or_default();
+    let mut settings_file = SettingsFile::load(&settings_path)?;
+    let settings = &mut settings_file.root;
 
     // Remove existing hcom hooks (clean slate)
-    remove_hcom_hooks_from_settings(&mut settings);
+    remove_hcom_hooks_from_settings(settings);
 
     // Ensure tools.enableHooks = true
     if !settings.contains_key("tools") {
@@ -1377,7 +1364,7 @@ pub fn try_setup_gemini_hooks(include_permissions: bool) -> Result<(), SetupErro
     let hcom_cmd = crate::runtime_env::build_hcom_command();
 
     // Set hooksConfig.enabled
-    set_hooks_enabled(&mut settings);
+    set_hooks_enabled(settings);
 
     // Ensure hooks dict exists
     if !settings.contains_key("hooks") || !settings["hooks"].is_object() {
@@ -1408,15 +1395,7 @@ pub fn try_setup_gemini_hooks(include_permissions: bool) -> Result<(), SetupErro
         }
     }
 
-    let json_str = serde_json::to_string_pretty(&Value::Object(settings))
-        .map_err(SetupError::SerializationFailed)?;
-
-    crate::paths::atomic_write_io(&settings_path, &json_str).map_err(|e| {
-        SetupError::AtomicWriteFailed {
-            path: settings_path.clone(),
-            source: e,
-        }
-    })?;
+    settings_file.save()?;
 
     // Re-read from disk: catches truncation, FS-layer corruption, and
     // concurrent overwrite by another process between rename and verify.
@@ -1443,8 +1422,9 @@ pub fn verify_gemini_hooks_installed(check_permissions: bool) -> bool {
 }
 
 fn verify_hooks_at(settings_path: &Path, check_permissions: bool) -> Result<(), VerifyFailReason> {
-    let settings =
-        load_gemini_settings(settings_path).ok_or(VerifyFailReason::SettingsUnreadableOrEmpty)?;
+    let settings = SettingsFile::load(settings_path)
+        .map_err(|_| VerifyFailReason::SettingsUnreadableOrEmpty)?
+        .root;
 
     // Check tools.enableHooks or legacy enableHooks
     let enable_hooks = settings
@@ -1577,15 +1557,12 @@ fn remove_hooks_from_path(path: &Path) -> bool {
     if !path.exists() {
         return true;
     }
-    let mut settings = match load_gemini_settings(path) {
-        Some(s) => s,
-        None => return true,
+    let Ok(mut settings_file) = SettingsFile::load(path) else {
+        return true;
     };
 
-    remove_hcom_hooks_from_settings(&mut settings);
-
-    let json_str = serde_json::to_string_pretty(&Value::Object(settings)).unwrap_or_default();
-    crate::paths::atomic_write(path, &json_str)
+    remove_hcom_hooks_from_settings(&mut settings_file.root);
+    settings_file.save().is_ok()
 }
 
 #[cfg(test)]
@@ -2747,6 +2724,60 @@ mod tests {
             // User data should still be readable
             let updated = read_json(&settings_path);
             assert_eq!(updated["ui"]["theme"], "Dark");
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn test_setup_gemini_keeps_comments() {
+        let (_dir, _test_home, settings_path, _guard) = gemini_test_env();
+        std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+        let text = r#"{
+  // work account
+  "security": { "auth": { "selectedType": "oauth-personal" } },
+  "mcpServers": { "db": { "command": "db-mcp" } } /* read-only */
+}
+"#;
+        std::fs::write(&settings_path, text).unwrap();
+        let assert_user_settings_kept = || {
+            let text = std::fs::read_to_string(&settings_path).unwrap();
+            for kept in [
+                "// work account",
+                r#""selectedType": "oauth-personal""#,
+                r#"{ "db": { "command": "db-mcp" } }"#,
+                "/* read-only */",
+            ] {
+                assert!(text.contains(kept), "{kept} missing from {text}");
+            }
+        };
+
+        try_setup_gemini_hooks(false).unwrap();
+        assert_user_settings_kept();
+        assert!(verify_gemini_hooks_installed(false));
+
+        assert!(remove_hooks_from_path(&settings_path));
+        assert_user_settings_kept();
+        let settings = SettingsFile::load(&settings_path).unwrap().root;
+        let violations = independently_verify_no_hcom_hooks(&Value::Object(settings));
+        assert!(violations.is_empty(), "{violations:?}");
+    }
+
+    #[test]
+    #[serial]
+    fn test_setup_gemini_leaves_unparsable_settings_alone() {
+        for text in [
+            r#"{"ui": {"theme": "Dark"},}"#,
+            r#"{"ui": {"theme": "Dark""#,
+            "\u{feff}{\"ui\": {\"theme\": \"Dark\"}}",
+            r#"["Dark"]"#,
+        ] {
+            let (_dir, _test_home, settings_path, _guard) = gemini_test_env();
+            std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+            std::fs::write(&settings_path, text).unwrap();
+
+            let err = try_setup_gemini_hooks(true).unwrap_err().to_string();
+            assert!(err.contains(&settings_path.display().to_string()), "{err}");
+            assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), text);
         }
     }
 
